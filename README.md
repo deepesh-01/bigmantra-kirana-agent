@@ -4,7 +4,7 @@ A Telegram-only conversational agent that runs an Indian kirana store — receiv
 bills, running khata credit, closing the day, and producing GST invoices and analysis decks.
 
 **Bot:** [@gupta_kirana_bot](https://t.me/gupta_kirana_bot) · **Harness:** Claude Agent SDK ·
-**Store:** SQLite (WAL) · **751 tests**
+**Store:** SQLite (WAL) · **926 tests**
 
 ```bash
 uv venv --python 3.12 && uv pip install -e . && cp .env.example .env   # add TELEGRAM_BOT_TOKEN
@@ -50,7 +50,7 @@ image is glibc-based.
 > The control loop is not in this repository. `ClaudeSDKClient` runs observe → reason → call a tool
 > → feed the result back → continue inside the CLI subprocess; `AgentRuntime._run_claimed` sends one
 > message and reads the stream until the `ResultMessage` (`agent/runtime.py:357` →
-> `agent/conversation.py:185-187`), and everything between those two points belongs to the model.
+> `agent/conversation.py:248`), and everything between those two points belongs to the model.
 
 `telegram/bot.py` mints `turn_key = tg:<chat>:<update_id>` and hands the raw text over. **Nothing in
 the transport reads the message** — it branches only on `/start`, `/help`, `/new` and the owner
@@ -64,7 +64,8 @@ window, which is why `/new` cannot lose them.
 ## Skills and tools
 
 **27 tools across 6 skills** — inventory, billing, khata, reporting, documents, preferences — plus
-one tool outside them, `read_skill`, which lets the model pull a skill file in on demand. 16 mutate.
+one tool outside them, `read_skill`, which lets the model pull a skill file in on demand: 28
+registered, 16 of them mutating.
 Full rationale in `docs/TOOLS.md`; the shape of the decision:
 
 - **`find_products` is the only text→SKU path, and it returns candidates rather than a decision.**

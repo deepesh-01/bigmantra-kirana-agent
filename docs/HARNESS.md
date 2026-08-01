@@ -1,10 +1,12 @@
 # The harness
 
-**Bot handle: `@gupta_kirana_bot`** (bot id `8880434806`), registered with BotFather. **It is not
-polling yet** — the token is provisioned and the transport is wired and tested, but no process has
-been left running against Telegram. §8 says what has and has not been exercised; that list is the
-authority, and this line is kept in step with it deliberately, because an earlier draft advertised a
-live bot on one page and admitted on another that it had never been polled.
+**Bot handle: `@gupta_kirana_bot`** (bot id `8880434806`), registered with BotFather. **It has been
+polled live but is not left running** — a 27-minute session on 2026-08-02 drove all seven §3
+scenarios plus ambiguity, typo, wrong-unit and double-send probes through Telegram Web
+(`session-logs/UX_FINDINGS_2026-08-02.md`), and the process was stopped afterwards. Nothing is
+polling as this is written. §8 says what has and has not been exercised; that list is the authority,
+and this line is kept in step with it deliberately, because an earlier draft advertised a live bot
+on one page and admitted on another that it had never been polled.
 
 This document covers the agent runtime and the Telegram transport: how a turn flows, what is in the
 system prompt and what is deliberately not, how a redelivered update is stopped twice over, how the
@@ -89,10 +91,15 @@ turns, one reply. Nothing returns to the owner in between.
 4. **Compose the prompt.** Preferences are read out of `owner_prefs` *now* and prepended as a fenced
    `<store_context>` block; the owner's words follow verbatim and last. (§5)
 5. **Run it.** `conversation.send(prompt, sink)` under an `asyncio.wait_for` ceiling
-   (`KIRANA_TURN_TIMEOUT_S`, default 240 s). Assistant text is flushed to Telegram the moment the
-   model moves on to its next tool call, so a slow turn shows progress instead of a blank screen.
-6. **Collect.** Text, tool names, artifact records scraped from the tool results, and the
-   diagnostics off `ResultMessage`.
+   (`KIRANA_TURN_TIMEOUT_S`, default 240 s). Assistant text is **held** and delivered once, when the
+   turn finishes. It replaced an unconditional flush-before-every-tool-call after the first live run
+   put the model's scratchpad on the owner's phone. A wall-clock escape hatch released it early on a
+   slow turn; the second live run measured that hatch firing on 13 of 41 turns and leaking exactly
+   what the hold exists to suppress, so it now defaults off (`KIRANA_NARRATE_AFTER_S`, negative =
+   never). "Is it still alive?" is answered by the typing indicator and the progress note, neither
+   of which relays anything the model wrote. D122, D173.
+6. **Collect.** Text, tool names, artifact records scraped from the tool results, the turn's
+   candidate set (`ChoiceTracker`, D168), the open draft, and the diagnostics off `ResultMessage`.
 7. **Persist and close the claim.** The SDK `session_id` goes to `agent_sessions` — conditional on
    the epoch from step 2, so a `/new` that landed mid-turn is not undone (§5). The claim is marked
    `done`, or `failed` with the reason.
@@ -184,6 +191,19 @@ the prompt, they enforce nothing. Delete all six and the books stay correct.
 | `cwd` | `$KIRANA_AGENT_CWD` (default `<db dir>/agent-cwd`) | Deliberately not the repository. |
 | `model`, `max_turns` | `$KIRANA_AGENT_MODEL`, `$KIRANA_AGENT_MAX_TURNS` (24) | Model unset = the CLI's default, which is the right behaviour when an alias is retired between now and review. |
 | `resume` | stored `session_id` | §5. |
+
+The chat surface has five knobs of its own, all read in `AgentConfig`/`TelegramConfig` and nowhere
+else. Every default in this table was **set by measurement, on a live Telegram run**, not by
+argument — two of them were reversed after the second run (D171, D173) and one feature was measured
+and rejected outright (D172).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `KIRANA_NARRATE_AFTER_S` | `-1` (never) | How long a turn must already have run before mid-turn assistant text is released. `0` = release before every tool call; a positive value restores the threshold. Defaulted to 8 s; retired after it fired on 13 of 41 turns and leaked a tool name. D122, D173. |
+| `KIRANA_TYPING_INTERVAL_S` | `4` | Seconds between typing indicators. Inside Telegram's ~5 s decay — do not raise it past 5. Never lapsed once across 75 live turns, including a 20.8 s one. |
+| `KIRANA_PROGRESS_AFTER_S` | `5` | When the progress note appears. Was 12 s, which at a measured p50 of 5.3 s fired on almost nothing. The note is edited as the step changes and **deleted when the turn ends**. D129, D170. |
+| `KIRANA_INLINE_CHOICES` | **on** | Inline buttons under a reply that ended on an unresolved choice. Shipped off, driven for 41 live turns, then on once the two things blocking it were closed — a tap now leaves a trace in the transcript, and the candidate set comes from the whole turn rather than its last tool result. D131, D168, D169, D171. |
+| `KIRANA_PIN_DRAFT` | off | Pin the running draft bill to the top of the chat and edit it in place. Measured and **rejected** — it pins ₹0.00 drafts, hijacks the chat-list preview, adds two bubbles per bill and survives `/new`. Kept runnable so the measurement can be repeated. D133, D172. |
 
 ---
 
@@ -516,8 +536,10 @@ What is handled as an actual failure:
 | Turn exceeds the timeout | *"That took too long and I stopped it…"* | same |
 | The whole process died mid-turn, and Telegram redelivered | *"I was part way through that message when I stopped running… I have not run it again"* | claim closed out as `failed`; **no** model call. §4 |
 | `/new` landed mid-turn | *"Your previous message was still running when you started a new chat…"* | the turn's work stands, its session write is refused. §5 |
-| `ResultMessage.is_error` (budget, max turns, API error) | whatever text the turn produced, else the message above | logged with `subtype`, `stop_reason`, `errors` |
+| `ResultMessage.is_error`, `max_turns` | whatever the model managed to say, **and then** *"I ran out of steps part way through that and had to stop. Anything I said above is only part of the job…"* | logged with `subtype`, `stop_reason`, `errors` and the SDK's own `result` text |
+| `ResultMessage.is_error`, anything else | the same, with the generic crash sentence in place of the truncation one | as above |
 | Rate limit | logged as a warning, but only when `status != "allowed"` — the CLI emits an "allowed" event on most turns and warning on those buries everything else | polling continues |
+| A reply Telegram would not accept | *"I had an answer for that but Telegram would not take it…"*, or *"Part of that reply did not get through"* if some of it did | logged at ERROR with the counts; the turn itself already succeeded |
 | Anything that escapes a handler | a short apology | `Application.add_error_handler`; polling continues |
 
 Every one of those sentences goes out through the turn's **sink**, which is the thing that actually
@@ -526,6 +548,20 @@ puts bytes on Telegram. It used to be appended to `TurnResult.texts` and nowhere
 note were written down and never delivered. `test_the_harness_error_actually_reaches_the_owner`
 asserts against a recording sink rather than against the result object, which is the difference
 between testing that we composed a sentence and testing that we sent one.
+
+The two error rows above were, until the milestone audit, a single row reading *"whatever text the
+turn produced, else the message above"* — and that `else` was the defect. A turn the SDK ended in
+error having emitted one narrating sentence was delivered as a normal, complete reply; a turn that
+had emitted none put the SDK's own explanation into `texts` without ever sending it, which then
+suppressed the fallback and left the owner with nothing. An error turn now says so unconditionally.
+`TurnOutcome.result_text` carries the SDK's explanation for the log, and `texts` means only *what
+the owner has been told* — the conflation of those two was the whole bug. D161, D162.
+
+The same distinction runs the other way for delivery. `TelegramSink` counts what it handed to
+Telegram against what Telegram took, because the loop records a chunk in `texts` *before* the sink
+sees it: a failed send otherwise leaves the runtime believing it spoke. Under the held-text
+buffering a whole turn is one send, so one failure is total silence. The repair is in the transport
+because the sink is the thing that failed and the transport is the thing holding it. D166.
 
 The harness error message deliberately does **not** say "nothing was changed". A turn can die after a
 commit, and an over-confident reassurance is worse than an honest one. A `failed` claim is retryable,
@@ -668,15 +704,24 @@ Stated plainly, because a deployment claim that has not been run is not a claim.
   are from the PyPI API, the CLI discovery order is from the installed SDK source — but the image
   itself has not been built. First deploy should expect to iterate on it, and the two things most
   likely to need attention are the two-stage pip install and the healthcheck.
-- **Not run:** the live bot against Telegram. Built, wired and unit-tested; not polled.
+- **Run, twice:** the live bot against Telegram — @gupta_kirana_bot, both times against a disposable
+  database. Round 1 on 2026-08-02: 34 model turns, all seven §3 scenarios plus ambiguity, typo,
+  wrong-unit and double-send probes; zero errors, zero timeouts, nothing silent; p50 5.3 s, p90
+  9.2 s (`session-logs/UX_FINDINGS_2026-08-02.md`, changes D122–D139). Round 2, same day, with both
+  experimental flags on: 41 turns, p50 6.2 s, p90 12.4 s, max 20.8 s, again with no errors and
+  nothing silent (`session-logs/UX_FINDINGS_R2_2026-08-02.md`, changes D168–D174). Round 2 is what
+  set the defaults in §3 and is what reproduced the caption defect from the chat rather than from
+  the code.
+- **Not run:** the bot left polling continuously. The process was stopped after that session, so
+  the deployment story below has been *built* and *exercised once by hand*, not soaked.
 
 ---
 
 ## 9. Tests
 
-`tests/test_agent_*.py` — 95 deterministic, plus 6 live ones behind `KIRANA_LIVE_TESTS=1`. The whole
-suite was 751 passing when this page was last checked against it; the total moves as the other layers
-land, the 95 is the number this document is responsible for.
+`tests/test_agent_*.py` — 187 deterministic, plus 6 live ones behind `KIRANA_LIVE_TESTS=1`. The whole
+suite was 926 passing and 6 skipped when this page was last checked against it; the total moves as
+the other layers land, the 187 is the number this document is responsible for.
 
 The deterministic tests substitute the *model* and keep everything else real. `ScriptedConversation`
 sits exactly where `SdkConversation` sits, passed through the same `conversation_factory` seam, and
@@ -693,23 +738,39 @@ flaky.
 | `test_agent_billing.py` | 5 | a bill across five messages with an edit; a draft surviving a restart; oversell refusal as a usable sentence; two runtimes racing one shelf |
 | `test_agent_transport.py` | 43 | allow-list; stranger never reaches the model; 4096-character splitting; markdown stripping; **prompt hygiene**; no-intent-router source checks; artifact discovery; crash / timeout / retry |
 | `test_agent_runtime.py` | 19 | every `ClaudeAgentOptions` field that matters; console mode; bootstrap and reseed safety; `--check` reporting the binary that will actually be spawned |
+| `test_agent_ux.py` | 92 | everything the chat *looks* like, and the invariant each change could have broken: text held; the reply-quote; document captions **through the whole turn**, not just the scraper; the progress note posted, edited and taken down; the typing indicator; the two-command menu; inline buttons — single tap, per-chat tokens, the echo into the transcript, and the candidate set gathered across the whole turn; the pinned draft; an error turn always saying so; a reply Telegram would not take |
 | `test_agent_live.py` | 6 | the real SDK: grounded answer, a whole bill in one message, a default applied out loud, oversell, `/new` + preference |
 
 The live file asserts on tool calls, not wording, and exists to prove the one thing the others
-cannot: that the options this harness builds actually connect, that the 27 tools are visible under
-`mcp__kirana__*`, and that the loop chains without our help.
+cannot: that the options this harness builds actually connect, that all 28 tools — 27 across six
+skills plus `read_skill` — are visible under `mcp__kirana__*`, and that the loop chains without our
+help.
 
 ### The tests that were wrong, and how it was checked
 
-Two of the fixes above replaced a test that **could not fail**. To make sure the replacements are not
-in the same category, each was run against the old implementation, restored by monkeypatching, before
-being run against the new one:
+Several of the fixes above replaced a test that **could not fail**. To make sure the replacements are
+not in the same category, each was run against the old implementation, restored by monkeypatching,
+before being run against the new one:
 
 - with the old argument-hash keying, `test_a_reworded_rerun_does_not_receive_the_stock_twice` fails
   with `assert 10500 == 3500 + 3500` — the stock moved twice, which is the audit's reproduction;
 - with the old `claim`, `test_a_crashed_process_redelivery_answers_the_owner` fails with
   `- abandoned / + in_flight` and an empty sink;
-- with the old `reset_chat` and an unconditional `save_session`, all three `/new` tests fail.
+- with the old `reset_chat` and an unconditional `save_session`, all three `/new` tests fail;
+- with the double-walk restored, all four caption tests fail — the deck with `caption: None`, the
+  invoice with its total gone;
+- with the permissive registry restored, two taps run two turns, a tap after `/new` runs a turn, and
+  a token from another chat resolves;
+- with `_repair_silence` stubbed out, a refused reply is silence; with the `model_spoke` gate
+  bypassed, a keyboard lands on *"Done — but I have nothing to report back, which is odd."*;
+- with `__aexit__` not clearing, the progress note survives the turn; with `owner_choices(last)`
+  restored, the two-way atta ambiguity gets no buttons; with `pluralise_pack` stubbed, `"1 lines"`.
+
+**A test that is easier on the code than production is the same failure in a different shape.** The
+scripted fixture used to scrape the turn's artifacts in one call where `SdkConversation` made two;
+that single divergence is why 848 passing tests could not see a caption defect that had never once
+worked in the shop. A test now asserts the fixture and the SDK path produce identical records from
+identical envelopes (D159).
 
 A test written after a fix that has never been seen red is a test that agrees with the code, not one
 that checks it.
@@ -726,7 +787,10 @@ src/kirana/agent/
   conversation.py  the thin seam over ClaudeSDKClient — the loop lives inside it
   store.py         durable transport state: update claims (with liveness),
                    session ids, and the /new epoch
-  artifacts.py     finding a turn's generated files from the tool envelopes
+  artifacts.py     finding a turn's generated files from the tool envelopes,
+                   and the caption material beside them
+  choices.py       two presentation facts read out of envelope *structure*:
+                   the turn's unresolved choice set, and the open draft bill
   runtime.py       one turn, from claim to reply
   console.py       the same runtime from a terminal; the tests drive this
 src/kirana/telegram/

@@ -1,6 +1,6 @@
 # The capability surface
 
-27 tools in 6 skills, plus `read_skill` outside them. This document says what each one is, **why it is that
+28 tools: 27 across 6 skills, plus `read_skill` outside them. This document says what each one is, **why it is that
 size**, and **what it refuses**. The reasoning is the deliverable; the code is
 in `src/kirana/tools/`.
 
@@ -82,7 +82,7 @@ to. See D120.
 
 | skill | tools | boundary |
 |---|---|---|
-| **inventory** | `find_products` `get_stock_ledger` `get_low_stock` `receive_stock` `add_product` `adjust_stock` | the catalogue and the stock ledger |
+| **inventory** | `find_products` `get_stock_ledger` `get_low_stock` `list_catalogue` `receive_stock` `add_product` `adjust_stock` | the catalogue and the stock ledger |
 | **billing** | `open_bill` `get_draft_bill` `add_bill_lines` `remove_bill_lines` `discard_draft` `finalize_bill` `void_bill` | one transaction with one customer |
 | **khata** | `find_customers` `create_customer` `record_khata_charge` `record_khata_payment` `get_khata_statement` | the credit book; never touches stock |
 | **reporting** | `get_sales_summary` `get_gst_summary` `close_day` | reading the day, and ending it |
@@ -157,6 +157,65 @@ innermost thing that says no; the tool's job is to turn that into a sentence.
 | an issued invoice is unwound deliberately | `void_bill` + a `void_invoice` token bound to the payable and khata | `CONFIRMATION_REQUIRED` |
 | a remembered note is never a shop fact | `ToolContext.prefs()` excludes `note_*`; only `notes()` returns them | — (structural) |
 | a GSTIN on an invoice is well-formed | `CHECK (pref_value GLOB …)` on `owner_prefs` | `INVALID_ARGUMENT`, translated from the CHECK's own text |
+| an argument outside its declared closed set | `validate_arguments`, in `dispatch`, before the transaction opens | `INVALID_ARGUMENT` naming the valid values |
+
+### The schema is a constraint, not advice
+
+Every tool declares a JSON Schema, and for most of this project's life that
+schema was **read by the model and enforced by nobody**. The in-process MCP
+server hands `args` straight through; there is no validating proxy between the
+model and `spec.fn`. So an `enum` was a comment, and each tool either re-checked
+its own closed set by hand or fell through to a default.
+
+Four of the six enum-valued arguments did not re-check, and each failed
+*quietly*, which is the one failure mode this system is otherwise free of:
+
+| argument | declared | what an unrecognised value did |
+|---|---|---|
+| `add_bill_lines.lines[].mode` | `set` / `increase` | became `set`. `mode="add"` — the most likely wrong value, because the tool is called *add*\_bill_lines — turned "two more Maggi" into "make it two Maggi", with `ok: true` |
+| `adjust_stock.movement` | `damage` / `expiry` / `adjustment` / `return_in` | became `adjustment`, flipping a `return_in` (stock **in**) into a write-off (stock **out**) |
+| `list_artifacts.kind` | four artifact kinds | returned `{"artifacts": [], "count": 0}` — a false statement about the shop, which the model relays as "you have no invoices" |
+| `add_product.sold_by` | `kg` / `l` / `piece` | raised `KeyError` and reached the model as `INTERNAL_ERROR`, "a fault in the till software", blaming us for an argument mistake |
+
+`kirana.tools.validate.validate_arguments` runs in `dispatch`, next to the
+`required` check it is a sibling of, and enforces three things from the schema
+the tool already declared:
+
+* **`enum`** — outside the set, the tool would have to guess, and guessing is
+  the failure.
+* **`minimum`** on integers — `list_catalogue(page_size=0)` used to clamp to 1
+  silently, so the model asked for one thing, got another, and had nothing
+  telling it so.
+* **`additionalProperties: false`** — an unknown key is nearly always a
+  near-miss on a real one (`"Mode"` for `"mode"`), and dropping it silently
+  re-creates the same defect through a typo.
+
+**Why in `dispatch` rather than in each tool.** Two tools already validated
+their own closed sets by hand; four did not. That distribution *is* the
+argument. A rule written per tool is only ever true of the tools somebody
+remembered, and the audit that found this found it in the tool on the multi-turn
+billing path the brief tests directly. Enforcing from the schema covers every
+enum **by construction**, including ones not written yet — and
+`TestTheSchemaIsBinding::test_every_declared_closed_set_is_enforced` is
+parametrized over a walk of every schema in the registry, so an enum added
+tomorrow to a tool written tomorrow is covered without anyone remembering to add
+a test.
+
+**What it deliberately is not.** It is not a JSON Schema validator and must not
+become one. `type` is not enforced: `bill_id` is declared `string` and passed as
+an `int` by the model, the harness and half the suite, and every tool that takes
+one coerces. Refusing those would turn working calls into refusals and gain
+nothing, because an `int` bill id has exactly one meaning. Only the checks whose
+absence changes *meaning* are enforced.
+
+**Normalisation vs refusal.** Whitespace and letter case are normalised;
+anything else refuses. `"Increase"` resolves to exactly one member of the set —
+nothing is being guessed, so a round trip buys no safety — and the normalised
+value is written back into `args` *before* the idempotency key is derived, so
+`"Increase"` and `"increase"` are one call rather than two. `"add"` resolves to
+none of them, and there is no honest way to choose between `set` and `increase`,
+so the tool says so and the model calls again. Case-folding applies only when it
+lands on a single member.
 
 ### The pre-check / guard distinction, stated honestly
 
@@ -307,10 +366,13 @@ Three consequences land on this surface.
 
 **A model-supplied `idempotency_key` is refused, not preferred.** No tool schema
 advertises the property and a test asserts it — but *not advertised* is not *not
-accepted*: the in-process MCP path does no JSON-Schema validation, so a guessed
+accepted*: nothing on the in-process MCP path validated a schema, so a guessed
 argument used to be honoured over the derived key. Inside a turn it is now
 refused twice over, once in `registry.dispatch` before the transaction opens and
-once in `run_idempotent`. Refused rather than silently dropped: dropping would
+once in `run_idempotent`. `validate_arguments` (§3) would now reject it as an
+unknown property too, but `dispatch` pops the key *before* that check runs on
+purpose: *"you passed an unknown field"* is the wrong sentence here, because what
+the model needs to be told is that replay protection is not its job. Refused rather than silently dropped: dropping would
 run the call under the correct key and teach the model that inventing arguments
 works. Outside a turn the explicit path stays open, because a scheduled job or a
 CLI has no transport key to use instead — and that is exactly who it is for.
@@ -378,7 +440,95 @@ stock, and the line asks for 100000 packets"* — and a loose item in kg or g.
 `say_qty()` is the single formatter; `format_base` survives only for things that
 are not stock levels (a pack size, a pricing basis, a loose remainder). See D114:
 this was a real defect, found by driving the oversell scenario by hand, and the
-regression test is a sweep rather than a spot-check.
+regression test is a sweep rather than a spot-check. Pluralisation is
+`units.pluralise_pack`, **called** and not re-implemented — the one branch that
+carried its own copy went on saying "30 pouchs" after the original was fixed, and
+it is the branch that renders the oversell refusal (D156).
+
+### `owner_choices` — the closed set, in the owner's words
+
+Some refusals also carry `owner_choices`: two or three short sentences **the
+owner could have typed**, which the transport may render as inline buttons and,
+on a tap, replays verbatim as an ordinary message through a normal turn.
+
+> `["Bill 100 packets instead", "Leave it off the bill"]`
+
+**It is not a rendering of `next_steps`, and that distinction is why the field
+exists.** `next_steps` are imperatives addressed to *the model* — they name
+tools, arguments and protocol, and they should: *"Ask whether to reduce that line
+(add_bill_lines, mode 'set') or remove it (remove_bill_lines), then finalize
+again."* On a button that sentence is the tool-name leak (F1) turned into
+permanent UI; replayed as the owner's words it would have the transport
+manufacturing the meaning of a confirmation. The inline-keyboard feature shipped
+**disabled** for exactly this reason until the field existed. See D150.
+
+A refusal earns one only if all four hold:
+
+1. the owner faces a **genuine closed decision**;
+2. the tool already knows every branch **from the same numbers it put in
+   `message`**, so a button cannot contradict the prose;
+3. the label **means the same thing standing alone** as it does under the prose;
+4. **every branch is reversible or additive.**
+
+(3) was added after an audit found `BELOW_COST` failing it while passing (2).
+The label read *"Sell at ₹16.00 anyway"* — the line total, a figure the message
+does quote, but only inside the clause that gives it meaning: *"2 packets (70 g
+each) **at** ₹16.00 is below what that stock cost"*. A button loses the clause.
+The owner had asked for 2 Maggi at ₹8; the button showed him ₹16, a number he
+never said and one *above* the catalogue's ₹14. And because a tap replays the
+label verbatim as his own words with the quantity gone, a model re-deriving
+`override_unit_price_rupees=16` from it would change the payload the confirm
+token is MAC'd over and dead-end the handshake with nothing to say.
+
+The label now states the **loss** — *"Sell at a loss of ₹8.00"* — which is the
+decision, is the figure the message ends on, and is the one number that survives
+the loss of its sentence. Rule (2) alone could not catch this, because the
+offending number *was* in the prose. D178.
+
+Rule (3) is about **context** as well as wording, and the second live run found
+the other half. `INSUFFICIENT_STOCK` shipped a static second label, *"Leave it
+off the bill"*, which is right when the item is being put on the bill and wrong
+when a line already on it is being *changed*. On *"actually make it 500 maggi"*
+against a line holding 6, the model wrote *"Bill 100 instead, or leave Maggi as
+is (6)?"* and the button underneath offered to delete the line. The refusal
+already knew — `existing` is read four lines earlier — so the labels, the
+message and the `next_step` are now all built from it, and the set is empty when
+the line is already at the maximum, because "bill that instead" and "leave it"
+would be one option written twice. D185.
+
+(3) excludes five perfectly good closed sets on purpose — `STOCK_WRITE_OFF`,
+`CONFIRMATION_REQUIRED` (day close, void), `KHATA_OVERPAY`, `CREDIT_LIMIT`. The
+tokens and the turn boundary hold either way, so the guard is not weakened by a
+button; but the seconds spent typing "haan" are the last human checkpoint before
+something that cannot be walked back by editing a draft, and a mis-tap while
+scrolling is real. `ONE_WAY_DOOR_CODES` is enforced **inside `refuse()`**, so a
+tool written later cannot attach a keyboard to a write-off. D151.
+
+| carries a set | the closed set |
+|---|---|
+| `INSUFFICIENT_STOCK`, new line | "Bill *n* instead" / "Leave it off the bill" |
+| `INSUFFICIENT_STOCK`, line being amended | "Bill *n* instead" / "Leave it at *m*" |
+| `OVERSELL_REFUSED` | "Bill *n* instead" / "Take it off the bill" |
+| `BELOW_COST` | "Sell at a loss of *₹x*" / "No, keep the usual price" |
+| `BAD_QUANTITY` (pack mismatch) | "7 packets" / "8 packets" |
+| `UNKNOWN_CUSTOMER` | "Open a page for *name*" / "That's the wrong name" |
+
+Constraints, all enforced in `refuse()` rather than at the call sites: 2–3
+options, ≤35 characters each (inside the transport's own 48, so the tool layer
+can never be the thing that gets truncated), no tool name, no SKU code, no field
+name, and no whitespace but the plain space — two of these labels interpolate
+owner-typed text (*"Open a page for {name}"*), so the contents are not all
+author-controlled, and a newline replayed as the owner's own words would put a
+multi-line message in his mouth. Anything malformed drops the **whole** set — a truncated label is a
+sentence the owner did not agree to, replayed as though he typed it — and the
+strictness lives in `TestOwnerChoices` so a developer typo is a red test rather
+than a silently missing keyboard. D152.
+
+The field is **absent** when there is no closed set. Absence is a claim, and an
+empty list on thirty refusal paths would be noise plus a false one. `refuse()`
+also generates the final `next_step` — *"Put exactly these options to the owner,
+in these words…"* — from the surviving set, so the instruction and the buttons
+are created together and cannot drift.
 
 ### inventory
 
@@ -418,6 +568,81 @@ Exists so "sugar can't be down to 8kg" has an answer other than an assertion.
 suggested order rounded up to whole packs and 30-day sales velocity.
 A different question from `find_products`, over a different view.
 
+#### `list_catalogue`
+`page?`, `page_size?`, `category?`, `include_inactive?` → a page of lean rows —
+`sku_code`, name, brand, category, pack size, `priced_per`, shelf price, GST
+rate, HSN, stock on hand, reorder level, state — plus `page_count`,
+`total_count`, `has_more`, `shown` ("1-5 of 15"), the full `categories` menu with
+per-category counts, and `stock_health` (`low` / `out`) **counted over the whole
+filtered list, not the page**, because "3 running low" is a sentence about the
+shop and the model would otherwise say it on page 1 of 8.
+
+The `categories` menu is a **navigation aid**, and the result says so in
+`_categories_are_for`: it is there to narrow a multi-page catalogue and to name
+the real categories inside a refusal. A live run listed all fifteen rows and did
+not recite the counts beside them, which is correct — a breakdown of a list the
+owner can already see is noise.
+
+*Why it exists.* It did not, and a live Telegram run found the hole (UX finding
+F6). *"show me the full stock list with prices and gst"* had no answer:
+`find_products` searches and **refuses an empty query list**, `get_low_stock`
+only returns what is low. The model's reply named two tools and spoke about the
+owner in the third person — the worst-worded sentence of the run, produced by a
+capability gap rather than by bad phrasing. A listing is a distinct question
+(*what do we carry?*) from a lookup (*what did that word mean?*), so it is a
+distinct tool rather than an `all: true` flag on `find_products`, which would
+have made one tool answer two questions with two different return shapes.
+
+*Why this size.* A listing is many rows read shallowly; a lookup is few rows read
+deeply. So the row is **not** `product_card`: `catalogue_row` drops cost, margin,
+MRP, the tax-inclusivity note and the pack breakdown, which is 374 bytes a row
+against roughly 900. Everything dropped is one `find_products` call away, keyed
+by the `sku_code` the row already carries, and a test asserts a listing row stays
+under half a lookup card.
+
+*Why it is paged, and why the default is 20.* This shop has fifteen SKUs; the
+same shop with a wholesale counter has four hundred, and *"show me everything"*
+must not be a single call that spends the context window on a list nobody reads
+and leaves every later turn with less room to think in. There is deliberately no
+`all` argument — a test asserts the schema has exactly four properties. The
+default of **20** is set by the *output medium*, not the database: the
+destination is one Telegram bubble on a phone, and twenty lines of
+"name — pack — price — slab — on hand" is about one screen. The **hard maximum
+of 50** (~18 kB of JSON) is the context guard. An oversized `page_size` is
+**capped with a `PAGE_SIZE_CAPPED` warning rather than silently honoured or
+refused**, because a silently truncated page that looks complete is exactly how
+"that's everything" gets said over page 1 of 8.
+
+The warning fires only when the cap **actually hid a row** (`has_more`). It used
+to fire on `page_size > 50` unconditionally, so on this fifteen-product shop
+`page_size=1000` returned all fifteen with `has_more: false` and still warned
+*"not the whole catalogue"* — a warning that stopped the model saying something
+true. A warning the reader learns to discount is worse than no warning, because
+the case it exists for is the one it then gets discounted in.
+
+The **lower** bound is a different question and gets the opposite answer.
+`page_size=0` and `page=0` are declared `minimum: 1` and now **refuse**, where
+they used to clamp to 1 in silence. There is no reading of "give me zero rows"
+to honour, and a silently corrected argument is a result the model would go on
+to describe wrongly. The asymmetry is deliberate and it is about meaning:
+*"show me everything"* is a reasonable thing to ask and an unreasonable thing to
+answer, so it is capped and reported; *"show me none"* is not a request at all.
+D179.
+
+*Why the ordering is not an argument.* Paging is only coherent under a stable
+total order, so it is fixed at category → name → `sku_code`, which is also how
+the stock sits on the shelf. A `sort` argument would let two pages of one
+listing disagree about what page 2 is.
+
+*Refuses.* `INVALID_ARGUMENT` for a category the shop does not use — **with the
+real categories and their counts**, so the model asks rather than reporting an
+empty shelf. Answering `category: "Dairy Products"` with zero rows would have the
+model tell the owner they carry no dairy, which is a statement about the shop
+manufactured out of a typo; this is the same "return candidates, never guess"
+discipline as an ambiguous product lookup. `INVALID_ARGUMENT` for a page past the
+end, naming the real `page_count`, with a `next_step` that says in as many words
+not to tell the owner the catalogue is empty.
+
 #### `receive_stock`
 `lines: [{sku_code, quantity, cost_rupees?, mrp_rupees?, sell_price_rupees?, confirm_token?}]`,
 `supplier?`, `supplier_invoice_no?`, `note?`
@@ -446,6 +671,25 @@ already there under another name). `NOT_A_GST_SLAB` listing the real slabs.
 already in use in this shop**, each with the SKUs using it. Nothing is invented;
 the model offers real codes and the owner chooses. `INVALID_ARGUMENT` if neither
 `pack_size` nor `sold_by` is given, because without one the shop cannot price it.
+
+*Why `required` is deliberately shorter than what the tool enforces.* The schema
+requires four fields; the body refuses without two more (`hsn_code`, and one of
+`pack_size` / `sold_by`). That looks like a bug and is not. `required` is a
+**shape** check run by `dispatch`, which has no catalogue access, so promoting
+`hsn_code` into it would replace *"here are three HSN codes items in this shop
+already carry, and which item each comes from"* with *"missing required
+argument(s): hsn_code"* — trading the guard that stops an HSN being invented for
+an error message.
+
+What went wrong was that the *guidance* was keyed off `required`. A live run
+asked the owner for the four, got them, hit `HSN_REQUIRED`, asked again, hit the
+pack-size refusal, asked a third time: **four owner turns to add one product**,
+and the pack size had been in his first word ("Colgate Strong Teeth 100g"). The
+list the model must ask against is now the constant
+`inventory.ADD_PRODUCT_MUST_HAVE`, the tool **description is generated from it**
+so the two cannot drift, and a parametrized test drives the real tool with each
+field removed in turn — so the constant is checked against behaviour rather than
+against another string. D186.
 
 Opening stock is posted as a `stock_movements` row, never as a column — the
 schema refuses a product born with stock, precisely because this capability
@@ -517,7 +761,13 @@ a constraint violation, and the obscurity would be its own bug.
 
 #### `discard_draft` · `finalize_bill` · `void_bill`
 `discard_draft(bill_id)` deletes a draft. It refuses a finalized invoice and
-points at voiding, because GST requires the serial to stay accounted for.
+points at voiding, because GST requires the serial to stay accounted for. The
+bill it hands back reads `status: "discarded"`, not `"draft"` — the status
+described the row when it was read and was false one statement later, which made
+anything walking the envelope for open drafts count this one as open. The
+transport's draft tracker was working around it by treating the **key name**
+`discarded` as a close signal: the single place it knew about one specific tool
+rather than about the contract. D154.
 
 `finalize_bill(bill_id, payments?, customer_name?, confirm_token?)` is described
 in §2 and §3. On `payments`: **the model does not compute the total.** Give the
@@ -647,6 +897,17 @@ last five invoices with totals so "that bill" is resolved by asking, not
 guessing. Refuses a draft: no invoice number, no legal total. Calling twice
 returns the existing file, under the same serial.
 
+All **three** success paths — freshly rendered, `reused_existing`, and an
+accepted rebuild — describe the document the same way: `invoice_no`, `payable`
+and `customer`. The transport builds a document caption by lifting sibling keys
+off the envelope, so a key that only some branches carry gives a caption that
+depends on which branch ran; the reuse branch (the one *"send me that bill
+again"* takes) carried neither `payable` nor `customer`, so a reissued invoice
+arrived captioned with a serial and nothing else. `customer` is a plain `str`
+because the transport lifts a value only if it already is one, and `None` for a
+walk-in — which drops the segment rather than printing "Cash Customer", a name on
+a tax invoice that nobody gave. D155.
+
 `regenerate` is for a file that has gone missing or arrived damaged, not for
 refreshing an invoice. The rebuild is written beside the issued document and
 moved into place only once it hashes identical to what was issued; if it would
@@ -671,6 +932,38 @@ and replaces the artifact row rather than adding a second one.
 Read from `owner_prefs` on **every turn**, not carried in the conversation — that
 is what makes them survive `/new`. A per-user row shadows the shop-wide `'*'`
 default.
+
+**Every setting comes back with a `says` sentence, and that is `display` for
+money one domain over.** `{"key": "default_brand_atta", "value": "AASH-ATTA-5KG",
+"says": "When you just say atta, it means Aashirvaad Whole Wheat Atta 5kg."}` —
+plus `read_back.owner_set` / `read_back.shop_setup`, the same sentences split by
+whether the owner chose the row or the shop was seeded with it.
+
+This is the strongest claim in this document that has *evidence* behind it rather
+than an argument. "Start a `/new` chat and show it still remembers" is the
+recording's climax, and it rendered twice as a config file: twelve raw snake_case
+keys, `default_brand_atta = AASH-ATTA-5KG` where a brand name belonged, and
+`low_stock_alert = 1`. The playbook told the model not to do that, in five
+bullets. It was rewritten after the first failure and the second run produced a
+**byte-for-byte identical** wrong answer.
+
+The reason is worth more than a third phrasing. Reading a preference back
+correctly requires *transforming* the datum — key to sentence, SKU code to
+product name, `"1"` to "I'll flag anything running low" — and one of those
+transformations needed a second tool call (`find_products`) in the middle of
+composing a reply. That is exactly where guidance loses to the pressure of the
+turn, and it is the same reason `money()` returns `display`: a tool that hands
+back `5600` and trusts the model to write `₹56.00` will eventually be quoted as
+"5600". The tool already holds the row and the catalogue join. It costs one
+indexed lookup and it is the difference between the model **quoting** and the
+model **rewriting**.
+
+The line this does *not* cross: a tool pre-renders a **phrase** only when the
+datum has no human form except the one the tool computes. It does not pre-render
+a reply. Money `display`, quantity `qty_display` and preference `says` are the
+whole list, and composing them into something a shopkeeper wants to read is the
+model's job — moving that here would be the "model as passenger" failure the
+brief names. D184.
 
 `set_preference` refuses `UNKNOWN_PREFERENCE` and returns the real key list with
 what each one does. The list is short because a preference that cannot change
@@ -746,6 +1039,26 @@ one-liners, under 1.2 kB) in the system prompt, and the model pulls a body with
 format — if that trade ever changes they work unmodified with the built-in
 `Skill` tool.
 
+### The one block that is duplicated in all six
+
+Every playbook ends with the same *"How this reads at the counter"* block, byte
+for byte: never name a tool or a SKU code in something the owner reads, never
+write about the owner in the third person, never narrate a tool call, one
+question per turn asked once, and say what *can* be done rather than which
+capability was missing. All five are things the live run got wrong (F1, F8, F11),
+and none of them is a rule a tool can enforce — nothing in the books goes wrong,
+the message is written for the wrong reader.
+
+The right home is the system prompt, which is always in view. A seventh
+"kirana-voice" playbook was rejected for a concrete reason: the leak happens
+*mid-turn while building a bill*, and a model deep in a bill does not stop to
+open a style guide. So the block is duplicated into all six, where it is in front
+of the model exactly when it is composing a reply about that domain, and
+`TestEveryPlaybookCarriesTheSameVoice` asserts the six extracted copies collapse
+to one string. An include mechanism in `skills.py` would have removed the
+duplication and broken the "these files work unmodified with the built-in `Skill`
+tool" property above, for a saving of about a hundred lines. See D146.
+
 ---
 
 ## 7. Rejected designs
@@ -758,6 +1071,26 @@ format — if that trade ever changes they work unmodified with the built-in
 | resolving `'atta'` by stock / margin / recency / alphabetical | each silently picks a different GST slab and price |
 | auto-applying `default_brand_atta` in the lookup | a default that changes what a word means without saying so |
 | a `price_bill` tool | a third path to numbers every other draft call already returns |
+| `find_products(all: true)`, or letting an empty `queries` list mean "everything" | one tool answering two different questions with two different return shapes — and it would make the empty-query refusal, which is *correct* for a lookup, unreachable |
+| an unpaged `list_catalogue` | fifteen SKUs today, four hundred later; "show me everything" must not be one call that eats the context window |
+| `page_size` with no ceiling, or a ceiling applied silently | a truncated page that looks complete is how "that's everything" gets said over page 1 of 8. Capped **with a warning** instead |
+| refusing an oversized `page_size` outright | costs a round trip for something recoverable; the warning carries the same information without the stall |
+| `product_card` rows in the listing | ~900 bytes a row against 374, most of it cost, margin and MRP that a shelf list never reads. Everything dropped is one `find_products` away by `sku_code` |
+| a `sort` argument on the listing | paging is only coherent under a stable total order; two pages of one listing could then disagree about what page 2 is |
+| an empty list for a category the shop does not use | "you carry no dairy" is a statement about the shop manufactured out of a typo. Refuse with the real categories, same as an ambiguous lookup |
+| a `low_stock_only` flag on the listing | `get_low_stock` already answers that question, and better — shortfall, whole-pack suggestion, 30-day velocity |
+| inline buttons rendered from `next_steps` | they are imperatives addressed to the model and they name tools; on a button that is the F1 leak made permanent, and replayed as the owner's words it manufactures a confirmation (D150) |
+| the transport shortening a `next_step` into a label | string surgery on a sentence written for a different reader; no trimming makes "call add_bill_lines with confirm_token" something a shopkeeper said |
+| the *model* emitting choices in its reply behind a marker | puts a text parser back in the transport, and makes the button set depend on the model remembering a syntax |
+| `owner_choices` on every refusal, empty where there is none | absence is information; an empty list is a claim that a decision was on offer, plus noise on thirty refusal paths |
+| a generic "OK / Cancel" fallback keyboard | a button the model never raised is a menu, which is the intent router with a nicer skin |
+| buttons on the write-off, day close, void, credit limit and overpayment refusals | textbook closed sets, all excluded: the tokens hold either way, but the seconds spent typing are the last checkpoint before an irreversible act (D151) |
+| truncating an over-long choice label | a truncated label is a sentence the owner did not agree to, replayed as though he typed it. Drop the whole set instead |
+| raising on a malformed choice set | turns a cosmetic defect into an `INTERNAL_ERROR` that loses the real refusal — the owner stops hearing about the oversell because a button was too long |
+| letting the model divide 500 g by the 70 g pack itself | quantity arithmetic in the model is money arithmetic in the model, one dimension over (D153) |
+| leaving `discard_draft`'s status reading `"draft"` | it made the transport special-case a *key name*, the one place it knew about a tool instead of the contract (D154) |
+| adding only `customer` to `create_invoice_pdf`, as asked | the tool has three success paths and one of them carried no `payable` either; a caption should not depend on which branch produced the file (D155) |
+| re-copying the pluralisation rule into `say_qty` | it was already a copy, and it went on saying "30 pouchs" for as long as nobody looked (D156) |
 | `remove` as `add` with quantity 0 | obscure, and zero is a constraint violation |
 | partial success in `add_bill_lines` | leaves the model guessing what is on the draft |
 | a boolean `below_cost_ack` with no token | the model can set it before anyone was asked |
@@ -800,13 +1133,13 @@ one database file.
 
 | file | what it pins |
 |---|---|
-| `test_tools_inventory.py` | ambiguity, grounding, the new-product path, the write-off handshake — including that a token cannot be reused for the **same** quantity, and cannot be spent in the turn that issued it |
+| `test_tools_inventory.py` | ambiguity, grounding, the new-product path, the write-off handshake — including that a token cannot be reused for the **same** quantity, and cannot be spent in the turn that issued it; and the catalogue listing: stable paging, the loud cap, the page-past-the-end and unknown-category refusals, and that a listing row stays under half a lookup card |
 | `test_tools_billing.py` | the multi-turn bill, the brief's edit, GST breakup, oversell (including with the tool's own pre-check disabled), below-cost (the handshake cannot be completed inside one turn, and a token is spent once), above-MRP, tender, the void confirmation |
 | `test_tools_khata.py` | the credit cycle, the two refusals that must stay distinct, ad-hoc charge, overpayment, credit limit |
 | `test_tools_idempotency.py` | replay of receipt / finalize / payment / charge, same-key-different-payload, refusals releasing the key |
 | `test_tools_concurrency.py` | two bills racing for the last stock, four concurrent finalizes drawing distinct serials, a sale racing a stock-in, ten writers with no lock errors, thread-local turn state |
 | `test_tools_reporting.py` | asking ≠ closing, the close confirmation and its token expiring when a bill lands mid-handshake, closed-day refusal, GST grouping, preference survival across a new context, preference-format translation, the artifact payloads |
-| `test_tools_surface.py` | schema completeness, the SDK binding, refusal quality, DB-message translation, skill files (including that none of them states a price or a slab beside a real catalogue item), and that this document matches the code |
+| `test_tools_surface.py` | schema completeness, the SDK binding, refusal quality, DB-message translation, the `owner_choices` contract (every label typeable, one-way doors excluded even when a call site asks, malformed sets dropped whole), skill files (including that none of them states a price or a slab beside a real catalogue item, and that all six carry the *same* counter-voice block), and that this document matches the code |
 
 Two are worth calling out. `TestDocsMatchTheCode` fails if a tool is added,
 renamed or removed without updating this file. And

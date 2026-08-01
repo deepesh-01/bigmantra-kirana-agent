@@ -1861,3 +1861,1386 @@ below therefore ends with what can be claimed, in the narrowest form that surviv
   frugal: a second poller would read another instance's in-flight claim as abandoned and tell the
   owner so. Nothing would apply twice — the claim row carries the instance id — but the message
   would be wrong.
+
+---
+
+## Tool layer, third pass (2026-08-02) — closing the gaps the live Telegram run found
+
+Source: `session-logs/UX_FINDINGS_2026-08-02.md`. Findings F1, F3, F4, F6, F8 and half of
+F11 land on this layer. F2, F5, F7, F9, F10 are transport and belong to the harness agent
+(D122–D139). The band D140–D159 is this pass.
+
+### D140. There is a `list_catalogue` tool, and a listing is a different question from a lookup
+
+- **Context (F6).** *"show me the full stock list with prices and gst"* had no answer.
+  `find_products` **refuses an empty `queries` list** (by design — it is a search),
+  `get_low_stock` returns only what is low, and nothing listed. This is a real hole in the capability
+  surface rather than a phrasing problem — and it produced the worst-worded sentence of the
+  run (F1), because the model had to explain a gap to the owner in the middle of a bill.
+- **Alternatives.** (a) `find_products(all: true)`, or letting an empty `queries` list mean
+  "everything". (b) A `limit`-only listing with no paging, like `get_low_stock`. (c) Widen
+  `get_low_stock` with a `include_healthy` flag. (d) A new paged read tool inside inventory.
+- **Why (d).** (a) makes one tool answer two questions with two return shapes, and it would
+  make the empty-query refusal — which is *correct* for a search — unreachable, so a model
+  that forgot to pass names would silently get the whole catalogue instead of being told to
+  ask. (c) is the same fault: the reorder list is sorted by deepest hole and carries
+  shortfall and 30-day velocity, none of which mean anything on a row that is not low.
+  (b) is D141.
+- **Consequences.** Inventory is seven tools. The refusal in F1 becomes unnecessary rather
+  than better-worded, which is the right way to fix a capability complaint.
+
+### D141. The listing is paged, the ceiling is hard, and there is no "everything" argument
+
+- **Context.** This shop has 15 SKUs. The same shop with a wholesale counter has 400. A
+  single call that returns all of them spends the context window on a list nobody reads and
+  leaves every later turn in the conversation with less room to think in.
+- **Alternatives.** (a) No paging, trust the shop to stay small. (b) `limit` with no
+  ceiling. (c) `page` + `page_size` with a hard maximum. (d) A cursor/`after_sku` token.
+- **Why (c).** (a) and (b) both put the context budget in the model's hands, and the model
+  has no way to know how many rows it is about to ask for. (d) is more correct under
+  concurrent writes and buys nothing here: a catalogue is not a feed, rows are not inserted
+  between pages at counter speed, and an opaque cursor is harder for a model to reason about
+  than "page 2 of 3". A test asserts the schema has exactly four properties, so an `all`
+  flag cannot be added without the test noticing.
+- **The default is set by the output medium, not the database.** 20 rows, because the
+  destination is one Telegram bubble on a phone and twenty lines of
+  "name — pack — price — slab — on hand" is about one screen. The **maximum is 50**
+  (~18 kB of JSON at 374 bytes a row, measured) and that one is the context guard.
+- **Consequences.** "Show me everything" on a 400-SKU shop is 20 pages, each of which costs
+  the model a round trip it has to decide to spend. The envelope carries `page_count`,
+  `total_count`, `has_more` and `shown` ("1-5 of 15") so a partial answer cannot be
+  mistaken for a complete one, and the `categories` menu with counts is returned on every
+  page so the model can offer to narrow instead of paging blindly. `stock_health` is
+  counted over the whole filtered list rather than the page for the same reason: a per-page
+  "2 running low" is true and useless, and reads as a statement about the shop.
+
+### D142. An oversized `page_size` is capped **with a warning**, not silently and not by refusing
+
+- **Context.** `page_size: 500` has to do something.
+- **Alternatives.** (a) Clamp silently (the existing `max(1, int(limit))` idiom elsewhere).
+  (b) Refuse with `INVALID_ARGUMENT`. (c) Clamp and emit a `PAGE_SIZE_CAPPED` warning.
+- **Why (c).** (a) is the dangerous one: the model asked for everything, got a page that
+  looks complete, and tells the owner "that's the lot" over page 1 of 8. (b) costs a round
+  trip for something entirely recoverable. The envelope already has a `warnings` channel;
+  this is what it is for. The warning names the page and the page count in the same
+  sentence, so the correction is impossible to skim past.
+
+### D143. An unknown category is refused with the real categories, not answered with an empty list
+
+- **Context.** `category: "Dairy Products"` when the shop's word is "Dairy".
+- **Alternatives.** (a) Substring/fuzzy match to the nearest category. (b) Return zero rows.
+  (c) Refuse with every category the catalogue actually uses, and its count.
+- **Why (c).** (b) has the model tell the owner *"you carry nothing in dairy"* — a statement
+  about the shop manufactured out of a typo, and exactly the class of confidently-wrong
+  answer the grounding rule exists to prevent. (a) is a tie-break, and the same objection
+  applies as to resolving `'atta'` by stock or margin: the tool would be making the owner's
+  decision silently. This is the "return candidates, never guess" discipline applied to a
+  filter argument instead of to a product name.
+
+### D144. The listing row is a **lean** shape, deliberately different from `product_card`
+
+- **Context.** `product_card` is ~20 keys and ~900 bytes. It is fat on purpose (D-era
+  reasoning: one item, deep questions, no second round trip). A listing is the opposite
+  trade — many rows, read shallowly.
+- **Alternatives.** (a) Reuse `product_card`. (b) A new `catalogue_row` with name, pack,
+  `priced_per`, price, slab, HSN, on-hand, reorder level, state. (c) Let the caller pick
+  fields.
+- **Why (b).** (a) costs ~2.4× the context for cost, margin, MRP, the tax-inclusivity note
+  and the pack breakdown — none of which a shelf list reads. (c) is a query language in a
+  tool schema, and it moves a presentation decision into the model's arguments. Everything
+  the row drops is one `find_products` call away, keyed by the `sku_code` the row already
+  carries, and a test asserts a listing row stays under half a lookup card.
+- **What is kept, and why.** `priced_per` survives the diet even though it is derivable,
+  because "₹30.00" against a 250 g packet is the exact place a model would say "per kilo".
+
+### D145. The listing's ordering is fixed, not an argument
+
+- **Why.** Paging is only coherent under a stable total order. A `sort` argument would let
+  page 1 and page 2 of one listing disagree about which rows they contain. The order is
+  category → name → `sku_code`, which is also roughly how stock sits on a shelf, and the
+  `sku_code` tiebreak stops two identically-named rows swapping places between pages.
+
+### D146. The counter-voice block is duplicated verbatim into all six playbooks
+
+- **Context (F1, F8, F11).** The bot told the owner, in the third person and by tool name,
+  *"No tool here gives full catalogue dump — `find_products` needs item names"* and
+  *"owner must state it"*; and answered `add atta` with three question marks, the quantity
+  asked twice. None of this is a rule a tool can enforce — nothing in the books goes wrong.
+  The message is simply written for the wrong reader.
+- **Alternatives.** (a) The system prompt. (b) A seventh `kirana-voice` playbook. (c) The
+  same block, verbatim, in all six existing playbooks, pinned by a test. (d) An include
+  mechanism in `skills.py` so the text lives in one file.
+- **Why (c).** (a) is the *right* home — always in view — but the system prompt belongs to
+  the harness agent, and this pass does not touch `src/kirana/agent/*`. **This is worth
+  revisiting: if the harness ever wants it, the block should move there and the six copies
+  should go.** (b) fails for a concrete reason: the leak happens *mid-turn while building a
+  bill*, and a model deep in a bill does not stop to read a style guide it has to choose to
+  open. (d) would break the property `docs/TOOLS.md` §6 claims — that these files work
+  unmodified with the built-in `Skill` tool — for a saving of about a hundred lines.
+- **Consequences.** Six copies, and drift is the obvious risk;
+  `TestEveryPlaybookCarriesTheSameVoice` asserts all six exist and that the set of extracted
+  blocks has exactly one member. The example SKU code in the block is a made-up
+  `BRAND-ITEM-1KG`, and a test asserts no seeded `sku_code` appears in it — a real code
+  would be a catalogue fact in a playbook, which is D120.
+
+### D147. Guidance for `add_product` asks for all four required fields in one sentence
+
+- **Context (F3).** The bot offered to add a product and asked for pack size, MRP and cost.
+  The owner supplied all three. The bot then demanded the GST slab. `add_product` requires
+  `name`, `gst_rate_percent`, `mrp_rupees`, `cost_rupees` — the offer asked for three of
+  four and one of those (pack size) is optional.
+- **Alternatives.** (a) Make the tool refuse more helpfully — list *all* missing required
+  fields at once. (b) Relax the requirement and infer the slab from a similar item.
+  (c) Playbook guidance to ask for all four in one line, with the slabs inline.
+- **Why (c), and why not (a).** `dispatch` already lists every missing required argument in
+  one refusal (`registry.py:92-99`), so the tool side was never the problem: the model never
+  made the call. This failure is entirely in what the model *offered*, which is exactly what
+  a playbook is for. (b) is forbidden — inferring a slab from a neighbouring product is the
+  invented-tax-rate failure, and two items can share an HSN heading on different slabs.
+- **On listing the slabs inline.** GST slabs are statutory and identical in every shop in
+  India, so naming them is not a catalogue fact and does not violate D120 — the guard's own
+  rule is a figure *beside the name of something this shop stocks*. Which slab applies is
+  still the owner's to state, and the playbook says so in the same breath.
+
+### D148. Preferences are read back in shop language, from the label the tool already returns
+
+- **Context (F4).** Twelve raw snake_case keys went out as a config dump, including a SKU
+  code where a brand name belongs and `low_stock_alert: 1`. `get_preferences` already
+  returns a `what_it_does` label per key (`preferences.py:138-142`); the model dropped it.
+- **Alternatives.** (a) Have the tool render a human sentence per preference. (b) Add a
+  `format: "prose"` argument. (c) Playbook guidance to use the label, resolve
+  `default_brand_*` through `find_products`, and turn a boolean into a sentence.
+- **Why (c).** (a) writes the shopkeeper's sentence in our code — the failure the brief
+  names, in miniature, and it would also have to decide *which* settings matter, which is a
+  judgement about what the owner asked. (b) is (a) with a flag. The data was already
+  correct and complete; only the composition was wrong, and composition is the model's job.
+
+### D149. `add atta` with no open draft is one question, not three
+
+- **Context (F8).** *"No open bill. How much atta — and start new bill? Default brand is
+  Aashirvaad 5kg, quantity?"*
+- **Why the guidance is "open the draft".** Opening a draft is not a decision the owner has
+  to make: it allocates no serial, moves no stock, and `discard_draft` throws it away. The
+  only question that genuinely needs him is which candidate he means. The quantity usually
+  arrives inside his answer.
+- **Not a router.** This is sequencing advice in a playbook the model may ignore; no code
+  branches on the word "atta", and the ambiguity itself still comes from
+  `find_products` returning `resolution: "ambiguous"` with candidates and no tie-break.
+
+---
+
+## Harness/transport, third pass (2026-08-02) — after the live Telegram UX run
+
+Source: `session-logs/UX_FINDINGS_2026-08-02.md`, 34 turns of @gupta_kirana_bot driven through
+Telegram Web. Zero errors and zero silences; every finding is about how the chat *reads*, not
+whether it is correct. That is what makes this block risky rather than cosmetic, and the constraint
+underneath all eighteen decisions is one sentence:
+
+> Every one of these changes had to be built without the transport ever reading a message. A UX
+> improvement that inspects what the owner or the model said, to decide what to do, is the router
+> the brief calls an automatic fail — wearing nicer clothes.
+
+Two of the seven proposals ship **switched off** (D131, D133) and one was **rejected as specified**
+and rebuilt from a different source (D131). Both facts are in here rather than in a summary,
+because a decision log that only records the things that worked is a marketing document.
+
+### D122. Mid-turn assistant text is held, and released on a **clock**, never on its content
+
+- **Context.** F1, the worst finding of the run. `conversation.py` flushed pending assistant text
+  before *every* `ToolUseBlock`, on the reasoning that "the model said something and is now going to
+  work: that sentence is worth sending before the tool runs". Sometimes true. Verbatim on the
+  owner's phone, mid-bill: *"Owner explicitly said "Aashirvaad atta 5kg" — that's AASH-ATTA-5KG,
+  ₹285.00, matches default too. Building bill now."* Then 6.4 s of nothing, then the bill. Twice more
+  it leaked tool names outward: *"No tool here gives full catalogue dump — `find_products` needs item
+  names."* Same root cause as F7, one thought arriving as two bubbles.
+- **Alternatives.** (a) Classify each pending chunk as owner-facing or scratchpad and send only the
+  first. (b) Ask the model in the system prompt not to think out loud. (c) Never flush early; send
+  once at `ResultMessage`. (d) Hold by default, release on a wall-clock threshold.
+- **Why (d).** (a) is a classifier over model output inside the transport — the automatic fail, and
+  the fact that it classifies the *assistant's* text rather than the *owner's* makes it no better.
+  (b) is a business-adjacent instruction in a prompt, which this repository has spent D32 and a test
+  refusing to do, and it would not hold anyway: the leak is the model narrating, and prompts do not
+  reliably suppress narration. (c) is right for the measured distribution — p50 5.3 s, p90 9.2 s —
+  and wrong for the tail: a 40 s turn saying nothing is the failure mode the flush existed to
+  prevent. (d) keeps both: `narrate_after_s` (default 8 s, `KIRANA_NARRATE_AFTER_S`) suppresses
+  narration on the ~90% of turns that finish inside it and restores it on the ones where silence
+  actually hurts.
+- **The property that matters.** `slow_enough_to_narrate()` reads exactly two things: a monotonic
+  clock and a float from config. It cannot see the text, and a test asserts that its body contains
+  no reference to one. The no-router guarantee is untouched, which is the only reason this was a
+  legitimate fix at all.
+- **Consequences.** On a fast turn the owner gets one message instead of two, and gets it slightly
+  later — the first sentence now waits for the last. That is a real cost and it is the trade: the
+  live run showed the early sentence was as often noise as signal. `0` restores the old behaviour
+  exactly and a negative value never narrates, both tested, so the next UX round can move the dial
+  rather than re-argue the design. The typing indicator, which covered every one of those silences
+  and is the single best thing in the run, is untouched.
+
+### D123. The progress benefit moves from prose to the indicator and the note
+
+- **Context.** D122 removes the only reason the mid-turn flush existed. Something has to carry
+  "I am working" on a 6-second turn, because the reply now arrives at the end of it.
+- **Why this is not a regression.** `sink.on_tool` still fires the instant the model calls a tool —
+  D122 only changed what happens to *text* at that boundary. So the transport learns about every
+  step in real time and can say so without quoting anything the model wrote. D129 is what it says.
+- **Consequences.** Progress is now something the transport composes from facts it owns (elapsed
+  time, tool name) rather than something it forwards from the model. That is the correct ownership:
+  a sentence about the shop belongs to the model, and a sentence about the *bot* belongs to the bot.
+
+### D124. The reply-quote is attached only when the message being answered is no longer the newest
+
+- **Context.** F-adjacent, and it cut both ways in the run. Every reply quoted the message above it,
+  which doubles the height of the chat and tells the owner nothing — except in the one case where
+  two messages were in flight (6.1 s and 11.0 s), where the quotes were the only thing that paired
+  answers to questions.
+- **Alternatives.** (a) Never quote. (b) Always quote (the previous behaviour). (c) Quote when a
+  second message arrived while the first was running.
+- **Why (c).** It keeps the value and drops the noise. The bookkeeping is one integer per chat — the
+  newest inbound `message_id` — and it is a *message id*, not a message: `_ChatTraffic` cannot read
+  text even in principle.
+- **The subtlety that made it work.** The decision is taken when the reply is **sent**, not when the
+  turn starts. The case the quote exists for is precisely one where the second message arrives
+  *during* the first turn, so a decision made at turn start would always answer "no". This is why
+  `TelegramSink` holds a reference to the traffic record instead of a pre-computed `reply_to`.
+- **Consequences.** In the two-in-flight case the *older* reply is quoted and the newer is not,
+  which reads correctly (the unquoted one is the answer to the last thing the owner sent) but is not
+  symmetric. Rejected the symmetric version — quote both once any overlap is detected — because it
+  needs a second piece of state and buys one bubble of clarity in a rare case.
+
+### D125. Document captions are lifted from the envelope, and are a **join** and never a format
+
+- **Context.** F2. `send_document` was called with no `caption=`, so an invoice arrived as a bare
+  file: no total, no customer, no period, and the chat-list preview for the whole conversation
+  became "📎 INV-2026-27-00001.pdf". The data was already in the envelope and was being thrown away
+  — `documents.py:501` returns `invoice_no` and `payable` beside `kind`/`path`, `:620` returns
+  `period` and `headline`, and `artifacts._walk` kept five keys and dropped the rest.
+- **Alternatives.** (a) Have the model write the caption. (b) Compute a caption in the transport
+  from the paise integers, which are right there in the same dict. (c) Lift the pre-formatted
+  `display` strings and join them.
+- **Why (c).** (a) reintroduces the courier problem that `artifacts.py` exists to avoid — the
+  caption would vanish the first time the model paraphrased. (b) is the one that had to be refused
+  loudly: `payable` carries `{"paise": 49300, "display": "₹493.00"}`, and reading `paise` would make
+  the transport a place where money is rendered. It would work, and it would be the beginning of
+  rupee formatting living in two places.
+- **How the rule is enforced rather than promised.** `_lift()` returns a value **only if it is
+  already a `str`**, so an integer cannot reach a caption by accident. `caption()` does nothing but
+  `" · ".join(...)`. A test asserts that every non-separator part of a caption occurs *verbatim,
+  quoted, inside the JSON of the envelope it came from* — so if the tool layer changed how it renders
+  rupees, the caption would change with it and no code here would need editing.
+- **Consequences.** An invoice reads `INV/2026-27/00001 · ₹493.00`; a deck reads
+  `2026-07-27 to 2026-08-02 · ₹4,120.00`. The UX report's example included the customer name
+  (`… · Ramesh`) and that is **not** shipped, because `create_invoice_pdf`'s envelope does not carry
+  one. Adding it is a tool-layer change and is written into the hand-back rather than faked here.
+- **⚠ Superseded in part by D158 and D160.** Two claims above are no longer true of the code.
+  The customer name **does** ship — D155 put it on all three of `create_invoice_pdf`'s success
+  paths in the same pass this was written, so the hand-back was already closed when the paragraph
+  was recorded; D160 adds the lift that reads it. And the worked examples were aspirational: the
+  turn scraped the records correctly and then re-walked them, so until D158 a live deck arrived with
+  **no caption at all** and a live invoice with only its serial. The mechanism described here is
+  right; what shipped was not.
+
+### D126. Captions are paired to files by **path**, not by position
+
+- **Context.** Small, and the kind of thing that only shows up in the recording. `artifact_paths()`
+  drops records whose file is missing from disk; zipping that filtered list against the unfiltered
+  record list would put the deck's total under the invoice.
+- **Consequences.** One dict comprehension, and a test that sends two documents in one turn and
+  checks each caption landed on its own file.
+
+### D127. The progress note is **one message, edited**, not a new message per step
+
+- **Context.** F-adjacent. The note said "Working on it…" once, at 12 s.
+- **Alternatives.** (a) Post a fresh note per step. (b) Keep the first note's `message_id` and
+  `edit_message_text` it.
+- **Why (b).** Three "still working" bubbles in a row is the shape of a bot in trouble, and it
+  pushes the actual answer off the screen on a phone. Editing keeps the whole turn to one line of
+  chat that changes as the work moves.
+- **Consequences.** The note stays visible after the turn, showing the last step ("Cutting the
+  bill…"). Deleting it on completion was considered and left alone: a small honest trace of a slow
+  turn is worth more than a perfectly clean transcript, and a failed delete is worse than a stale
+  line. Revisit with the second UX round.
+
+### D128. The step phrase comes from a static `tool_name → phrase` map, and the map decides nothing
+
+- **Context.** This is the one in the block that most resembles the thing the brief forbids, so it
+  is worth being exact about why it is not.
+- **Why it is not routing.** Routing is *choosing* the tool from the message. This map is read
+  **after** the model has chosen a tool and the tool is already running, and its output is a string
+  that goes on screen. Delete the whole map and every turn behaves identically with
+  `GENERIC_STEP` on the note; change a phrase and one word on a screen changes. Nothing branches on
+  it. A test asserts that an unknown tool name falls back cleanly, so the map is never authoritative
+  and a new tool needs no entry in it.
+- **Alternatives.** The honest fallback in the UX report was a generic "Working on it…" at 5 s
+  edited to "Still on it…" at 15 s, and it was genuinely tempting. Rejected because it is *less*
+  informative for the same mechanism and the same code path, and because the argument against the
+  map ("a lookup on a name") proves too much — `STEP_PHRASES` is the same category of object as the
+  log line that already prints tool names.
+- **Consequences.** 28 phrases to keep vaguely current. No phrase names a tool and none is a
+  question, both asserted, so the note cannot be mistaken for the model talking.
+
+### D129. `progress_after_s` drops 12 s → 5 s, and the activity loop ticks at 0.5 s
+
+- **Context.** Measured: p50 5.3 s, p90 9.2 s, max 14.5 s. At a 12 s threshold the note fired on
+  essentially nothing, and on the turns where it did fire it arrived when the work was nearly done.
+- **Consequences.** The loop had to be decoupled from the typing cadence to show a step change
+  promptly, so it now wakes every 0.5 s and sends a typing action every `typing_interval_s` as
+  before. **The typing indicator's behaviour is unchanged and that was the constraint**: the tick is
+  clamped to never exceed the typing interval, and a test drives the loop for 1.1 s at a 0.2 s
+  interval and counts the actions. The live run had the indicator continuously visible on every
+  single turn; regressing it to fix a note nobody had seen would have been a bad trade.
+
+### D130. Exactly two commands are published to BotFather, and a test enumerates the ones that are not
+
+- **Context.** F5: nothing was registered, so the composer had no commands button and a shopkeeper
+  who scrolled past the greeting could not discover `/new`.
+- **Why only `/new` and `/help`.** Both are transport-level: one clears the conversation, one prints
+  static text, and neither reaches the model. A `/bill` or a `/stock` in that menu would be an intent
+  router with Telegram's own autocomplete drawn on it — and would be worse than a router in code,
+  because it teaches the owner to use it.
+- **Consequences.** `register_commands` runs in `post_init` on every start, so the menu cannot drift
+  from `BOT_COMMANDS`. A `TelegramError` there is logged and swallowed: a bot that will not come up
+  because a command menu could not be published is a worse bot. A test asserts the tuple is length
+  two and intersects an explicit list of thirteen domain words at zero.
+
+### D131. Inline buttons are built, sourced from **ambiguity candidates**, and ship **off** — the report's `next_steps` mechanism was refuted by the code
+
+- **Context.** P6, and the one proposal whose preferred mechanism did not survive contact with the
+  tool layer. The report specified: render buttons from the structured `next_steps` field that
+  refusal envelopes already carry, `callback_data` being an opaque id resolving to *"the literal
+  sentence the model wrote"*.
+- **What reading the code showed.** Five things, any one of which is disqualifying.
+  1. `next_steps` are **imperatives addressed to the model**, not options addressed to the owner.
+     Verbatim from `billing.py`: *"Ask whether to reduce that line (add_bill_lines, mode 'set') or
+     remove it (remove_bill_lines), then finalize again."*
+  2. They **name tools** — `add_bill_lines`, `remove_bill_lines`, `discard_draft`, `confirm_token` —
+     which is F1's exact failure mode, promoted from a stray sentence to a permanent tappable UI
+     element.
+  3. They run 80–160 characters. A Telegram inline label is legible to roughly 35 on a phone.
+  4. They are written by the **tool author**, so the premise "the literal sentence the model wrote"
+     is unsatisfiable from them.
+  5. Worst: feeding one back into `run_turn` as if the owner had typed it would have the transport
+     manufacturing *"call add_bill_lines again with the same line plus confirm_token"* in the
+     owner's voice. The nonce would still hold — it is a different turn — but the **meaning** of a
+     confirmation would have been composed by the transport. That is a business rule migrating out
+     of the tool layer, which is the other automatic fail.
+- **What was built instead.** `kirana.agent.choices.owner_choices` reads the one owner-facing,
+  closed, short, pre-formatted option set the envelope contract actually has: the `candidates` of an
+  ambiguous lookup (`resolution: "ambiguous"`, `ok: true`) or of an `AMBIGUOUS_PRODUCT` /
+  `AMBIGUOUS_CUSTOMER` refusal. A label is a catalogue row's `name` — grounded, ≤48 characters,
+  something the owner would plausibly have typed, and never a capability name. `'atta'` matching
+  both Aashirvaad 5 kg and loose chakki atta is the brief's own worked example.
+- **The rule that answers "but did the model actually ask?"** Choices are taken from the **last tool
+  result of the turn only**. If the model resolved the ambiguity it went on to call something else,
+  so the ambiguous block is no longer last and a finished bill cannot sprout "which atta?" buttons.
+  This is structural and reads no text. Two ambiguities in one result yields *no* buttons, because a
+  keyboard mixing "which atta?" with "which dal?" answers neither and the transport is not allowed
+  to write a caption saying which is which. Both tested against the real tool layer.
+- **The constraints, and how each is structural rather than remembered.** Max three: a hard constant
+  in `choices.py`, not a config value, because a cap that can be raised in an `.env` is not a cap.
+  Buttons only on a message that already contains the question in prose: they are attached with
+  `edit_message_reply_markup` to the reply the sink has **already sent**, so there is no other
+  message they could go on and stripping the keyboard leaves the chat reading correctly. The
+  composer is never replaced: only `InlineKeyboardMarkup` is used and a test greps the module for
+  `ReplyKeyboardMarkup`, `ReplyKeyboardRemove` and `ForceReply`.
+- **Why it still ships off.** The mechanism is sound and the *source* is narrower than the report
+  imagined — buttons appear on ambiguity and on nothing else, so the oversell refusal ("Bill 100
+  instead, or keep at 6?") and the wrong-unit recovery ("7 packets or 8?") do **not** get them.
+  Widening it needs an explicit owner-facing choice field in the envelope, which is a tool-layer
+  change and is in the hand-back. Shipping a keyboard that appears on one question in five, with no
+  way for the owner to predict which, is a worse experience than none; `KIRANA_INLINE_CHOICES` lets
+  the second UX round see it and decide.
+- **⚠ Superseded in part by D150–D153, and by D163–D165 and D167.** The hand-back in the last
+  bullet was taken in the *same* pass: `owner_choices` (D150) is exactly the explicit envelope field
+  it asks for, and both refusals named there — oversell and wrong-unit — now do get keyboards. Read
+  as written, this entry describes a narrower feature than the one that shipped. Three of the
+  constraints it calls structural also were not: single tap rested on a network call (D163), a token
+  outlived the conversation that drew it and resolved in any chat (D164), and "buttons only on a
+  message that already contains the question in prose" held only when the model wrote prose (D167).
+  All three are structural now; none of them was when this was written.
+
+### D132. A tapped button is an ordinary update, which is exactly why D117 survives it
+
+- **Context.** The audit finding D117 closed is that a confirmation token may not be redeemed in the
+  turn that issued it, because in that turn the owner has not been asked yet. A button is the
+  obvious way to break that, if the tap is handled as a continuation of the issuing turn.
+- **Decision.** `CallbackQueryHandler` mints `turn_key = tg:<chat>:<update_id>` from the **callback
+  query's own** `update_id` and calls `run_turn` with the resolved sentence as the text, through the
+  same `_turn` method a typed message uses. Nothing in the tool layer knows a button was involved.
+- **Verified rather than asserted.** Checked against `src/kirana/tools/confirm.py` itself: `verify`
+  refuses when `row["issued_turn_key"] == _scope(turn_key)`. A test issues a real `BELOW_COST` token
+  under `tg:5:41`, shows redemption in that same turn is refused with *"has not answered it yet"*,
+  shows redemption under `tg:5:42` — the shape the callback handler mints — succeeds, and shows a
+  third turn is refused with *"already used"*. A second test drives `KiranaBot` end to end and
+  asserts the two turn keys are `["tg:5:41", "tg:5:42"]`.
+- **Consequences.** Redelivery works unchanged, because a redelivered callback update carries the
+  same `update_id` and therefore the same turn key, and hits the persisted claim. This is why the
+  token registry deliberately does **not** pop on use: popping would turn a redelivery into "that
+  button expired", which is a lie about why nothing happened. Single-tap is enforced by taking the
+  keyboard away instead.
+
+### D133. The pinned running draft is built and ships **off**
+
+- **Context.** P7, and the report was explicit that its value is uncertain.
+- **Decision.** Built behind `KIRANA_PIN_DRAFT`, default off: create-and-pin on the first draft
+  view, `edit_message_text` on each amendment, unpin and delete when a bill view comes back
+  finalised or discarded.
+- **Why off.** Three real costs against one real benefit. Pinning emits a service message into the
+  conversation; the header gains a permanent bar that is useful on a phone mid-bill and clutter in a
+  two-minute screen recording; and it needs the transport to hold a per-chat "which message is the
+  draft", which is the first piece of *durable-feeling* state the transport has ever owned and it is
+  in memory, so a restart orphans a pinned message.
+- **Honest limitation, recorded rather than hidden.** `discard_draft` returns the deleted bill under
+  a `discarded` key with its status still reading `draft`, so `draft_summary` treats that key name
+  as a close signal. That is the one place the extractor knows something about a specific tool's
+  envelope rather than about the contract, and it is a second reason this is off by default.
+- **⚠ The limitation above was superseded by D154 in the same pass.** `discard_draft` returns
+  `status: "discarded"`, the key-name special case is gone from `choices.py`, and the test that
+  pinned the workaround now pins the contract. The *decision* — pinning ships off — stands, on the
+  three costs in the bullet above it; only the "second reason" is stale.
+
+### D134. Presentation facts are extracted from the envelope **structure**, in one place, beside the artifact scraper
+
+- **Context.** Three things are now read out of tool results without the model repeating them:
+  artifact records (existing), ambiguity candidates and the draft view (new).
+- **Alternatives.** (a) Ask the model to report them. (b) Query the database from the transport.
+  (c) Walk the decoded envelope.
+- **Why (c).** (a) is the courier problem `artifacts.py` was written to avoid, and the failure is
+  silent. (b) puts a second, differently-timed reader on the shop's data inside the transport, and
+  it would answer questions about *now* when the turn is about *what just happened*. (c) uses what
+  is already streaming past.
+- **Consequences.** `_payloads_in_block` decodes each `ToolResultBlock` once and all three consumers
+  read the same object, so they cannot disagree about what a tool returned. `kirana.agent.choices`
+  is a new module rather than more of `artifacts.py`, because that module's whole docstring is about
+  files. Both are structure-driven: a tool added next week that returns candidates is picked up with
+  no change here, and one that does not is ignored.
+
+### D135. The choice-token registry is **in memory**, and a stale tap says so
+
+- **Context.** `callback_data` is 64 bytes, which is not a sentence, so a button carries an opaque
+  token that has to resolve to one somewhere.
+- **Alternatives.** (a) A `transport_choices` table beside `transport_updates`. (b) A bounded
+  in-process dict. (c) Pack the label into `callback_data` itself.
+- **Why (b).** A keyboard is chat UI, and a process that has restarted is entitled to have forgotten
+  which one it drew — the question it belonged to is three messages up in a conversation the model
+  has also lost. (a) buys durability for something whose context is not durable, and adds a table to
+  the schema for a feature that ships off. (c) would work for short names and truncate silently for
+  long ones, which is the worst failure mode available.
+- **Consequences.** A tap after a restart gets one line: *"That button is from before I was
+  restarted, so I no longer know what it meant. Just type it and I will pick it up."* No model call,
+  no guess. Bounded at 512 entries, FIFO. This is a deliberate constraint on the feature, not an
+  oversight, and it is the third reason D131 ships off.
+
+### D136. The callback handler has no `pattern=`, and the allow-list runs first
+
+- **Context.** `CallbackQueryHandler` accepts a `pattern` that filters on the payload.
+- **Decision.** Not used. The handler takes every callback query and resolves its token. Filtering
+  on the payload would be a dispatch table over button data — the same mistake as a dispatch table
+  over message text, and harder to spot because the payloads are ours.
+- **Consequences.** Authorisation runs before resolution, so a stranger tapping a button reaches
+  neither the registry nor the model. Tested.
+
+### D137. `ALLOWED_UPDATES` is exported from the transport, and `__main__` has to use it
+
+- **Context.** `python -m kirana` calls `run_polling(allowed_updates=["message",
+  "edited_message"])`. A `callback_query` update is therefore **not delivered**, and a tapped button
+  would do nothing at all.
+- **Decision.** The tuple lives in `kirana.telegram.bot` as `ALLOWED_UPDATES` — the transport is the
+  thing that knows which update kinds it has handlers for — and a test asserts `callback_query` is
+  in it. `src/kirana/__main__.py` was outside this piece of work's file ownership, so the one-line
+  change to consume it is written into the hand-back rather than made.
+- **Consequences.** Until `__main__` passes `ALLOWED_UPDATES`, `KIRANA_INLINE_CHOICES=1` draws
+  buttons that never fire. Since the flag ships off this is not a live defect, but it is the one
+  outstanding wire in this block and it must not be forgotten. Subscribing to `callback_query`
+  unconditionally costs nothing when the feature is off: with no buttons sent there are no callback
+  queries to receive.
+- **⚠ Superseded: the wire was connected.** `src/kirana/__main__.py:150` calls
+  `run_polling(drop_pending_updates=False, allowed_updates=list(ALLOWED_UPDATES))`. Nothing else was
+  widened by it — the tuple is the same three kinds the transport has handlers for — and the caveat
+  in the last bullet no longer applies. This entry is left standing because the *reason* the tuple
+  lives in the transport rather than in `__main__` is still the reason.
+
+### D138. A superseded turn offers no buttons
+
+- **Context.** `/new` can land while a turn is running. The turn's committed work stands and its
+  conversation does not (D-block for `/new`, `runtime.py`).
+- **Decision.** `result.choices` is cleared on the superseded path, in the runtime, next to the
+  `superseded` flag rather than in the transport.
+- **Why there.** A question the owner ended the conversation on is not a question any more, and the
+  transport should not have to remember that. Same reasoning as `_MutableSink`: text leaves this
+  process from one place, so there is one thing to get right.
+
+### D139. Every UX change is tested against the invariant it could have broken, not against itself
+
+- **Context.** The risk in this whole block is not that a caption is ugly. It is that a plausible UX
+  change quietly relocates a decision. Seven features, seven ways to do that.
+- **Decision.** `tests/test_agent_ux.py` (51 tests) pairs each feature with the guarantee it is
+  nearest to breaking: P1 with "the release decision reads no message content"; P3 with "every
+  character of a caption occurs verbatim in the envelope" and "no caption carries a paise integer";
+  P4 with "the step map decides nothing" and "the typing indicator is unchanged"; P5 with "no domain
+  command is registered"; P6 with the real `confirm.py` nonce rule and with "`next_steps` are never
+  used as a label"; and the existing no-router grep is re-run over both new modules.
+- **Consequences.** 826 tests pass, up from 774 at the start of this pass (751 before the parallel
+  tool-layer work landed). Three of these tests are the kind that fail a build rather than a
+  take-home, which is the point of writing them.
+
+### D150. `owner_choices` is a separate envelope field from `next_steps`, not a rendering of it
+
+- **Context.** P6 (inline buttons) shipped **disabled**. The UX report proposed rendering
+  buttons from `next_steps`; the harness agent refuted that against the code (D131) and the
+  refutation is right. Verbatim from `billing.py`: *"Ask whether to reduce that line
+  (add_bill_lines, mode 'set') or remove it (remove_bill_lines), then finalize again."* On a
+  button that is the F1 tool-name leak turned into permanent UI, and replayed as the owner's
+  words it would have the transport manufacturing the meaning of a confirmation.
+- **Alternatives.** (a) Buttons from `next_steps`. (b) Let the transport shorten a
+  `next_step` into a label. (c) Let the *model* emit choices in its reply, in a marker the
+  transport parses. (d) A separate `owner_choices` list on the refusal, authored by the tool.
+- **Why (d).** (b) is (a) with string surgery: the sentence is written for the model, and no
+  amount of trimming makes "call add_bill_lines again with confirm_token" a thing a
+  shopkeeper said. (c) puts a parser on model output — the transport would be reading text
+  again, which is the property `choices.py` was written to avoid, and it makes the button
+  set depend on the model remembering a syntax. (d) keeps the knowledge where it already
+  is: only `finalize_bill` knows the bill needs 500 and the shelf has 100, so only it can
+  write *"Bill 100 packets instead"*.
+- **The two fields are different in kind, and that is the whole point.** `next_steps` are
+  imperatives addressed to the model; they may name tools, arguments and protocol.
+  `owner_choices` are sentences **the owner could have typed**: no tool name, no SKU code,
+  no field name, ≤35 characters. `test_next_steps_and_owner_choices_are_different_in_kind`
+  asserts the oversell refusal still names `add_bill_lines` in one and never in the other.
+- **Consequences.** It changes no state and enforces no rule — it is the tool telling the
+  transport what the closed set *is*. On a tap the transport replays the label verbatim
+  through a normal turn, so a tapped option and a typed one are the same input, and D117's
+  "redeeming turn must differ from the issuing turn" holds unchanged because a callback
+  query is its own update.
+
+### D151. The field is absent unless a genuine closed set exists — and one-way doors never get one
+
+- **Alternatives.** (a) `owner_choices` on every refusal, empty where there is nothing.
+  (b) Only where a closed set exists. (c) Everywhere, with a generic "OK / Cancel" fallback.
+- **Why (b).** (c) is UI furniture: a button the model never raised is a menu, which is the
+  automatic-fail intent router wearing a nicer skin. (a) reads as a claim — *"a decision was
+  on offer and it happened to have no options"* — and adds a line of noise to thirty refusal
+  paths the model has to read. Absence is information.
+- **The test a refusal has to pass to carry one.** (i) the owner faces a genuine closed
+  decision; (ii) the tool already knows every branch of it *from the same numbers it put in
+  `message`*, so a button cannot contradict the prose; (iii) **every branch is reversible or
+  additive**.
+- **(iii) is the interesting one, and it excludes things I first intended to include.**
+  `KHATA_OVERPAY` ("take the full ₹500 and hold ₹200 as advance") and `CREDIT_LIMIT` ("allow
+  it this time") are textbook closed sets — and both were dropped, along with
+  `STOCK_WRITE_OFF` and the `CONFIRMATION_REQUIRED` behind `close_day` and `void_bill`. A
+  payment is immutable, a finalized invoice draws a serial, a write-off destroys stock. The
+  tokens and the turn boundary hold either way, so the *guard* is not weakened by a button —
+  but the few seconds of typing "haan" is the last human checkpoint before an act that
+  cannot be walked back by editing a draft, and a mis-tap while scrolling is a real thing on
+  a phone. `BELOW_COST` survives the same test because it only changes a draft.
+- **Consequences.** `ONE_WAY_DOOR_CODES` is enumerated in `envelope.py` and enforced **in
+  `refuse()`**, not by call-site discipline: a tool written next year by someone who never
+  read this decision cannot attach a keyboard to a write-off.
+  `test_the_exclusion_holds_even_if_a_tool_author_asks_for_one` pins it, and a sweep proves
+  no reachable one-way-door refusal acquires one by accident.
+
+### D152. A malformed choice set is dropped whole at runtime, and is a red test at build time
+
+- **Context.** Labels are authored by us, so a bad one is a developer defect. It still has to
+  do something sane in production.
+- **Alternatives.** (a) Truncate a long label. (b) Raise. (c) Drop the whole set, and keep
+  the strictness in tests.
+- **Why (c).** (a) is the worst outcome available: a truncated label is a sentence the owner
+  did not agree to, replayed as though he typed it. (b) turns a cosmetic defect into an
+  `INTERNAL_ERROR` refusal that loses the *real* refusal — the owner would stop being told
+  about the oversell because a button was too long. (c) degrades to "no buttons", and the
+  composer always works. `refuse()` strips, de-duplicates, and drops the set entirely if any
+  label is over 35 characters or if fewer than two or more than three survive.
+- **35 characters, against the transport's own 48.** Strictly inside the outer cap, so the
+  tool layer's contract can never be the thing that gets truncated.
+- **Keeping prose and buttons in step.** `refuse()` also *generates* a final `next_step` —
+  *"Put exactly these options to the owner, in these words, and end your turn there: …"* —
+  from the surviving set, so the instruction and the set are created together and cannot
+  drift. A tool cannot enforce prose it does not write; this is the strongest thing it can
+  do, and the transport's half is structural (buttons are attached to the reply that was
+  already sent, never posted alone).
+
+### D153. The wrong-unit refusal does the pack arithmetic
+
+- **Context.** The live run: `500 gram maggi bill karo` → *"only as 70g packets… 7 packets
+  (490g, closest) or 8?"*. The model divided 500 by 70 itself. It got it right.
+- **Why that is still wrong.** Quantity arithmetic in the model is the same mistake as money
+  arithmetic in the model, one dimension over — and the shop's own rule is that no figure in
+  a reply may be one the model worked out. The two flanking whole-pack counts are the entire
+  closed set, and only the tool knows the pack size.
+- **Consequences.** `BAD_QUANTITY` now carries `details.nearest_whole_packs` (label plus
+  `qty_base`, so the model can bill one without re-deriving it) and the same two labels as
+  `owner_choices`. Conversion goes through `units.to_base` rather than a second unit table:
+  every path that cannot produce an exact answer returns empty, and empty means no buttons.
+  Below one pack only "1 packet" survives, and one option is not a choice — so no keyboard,
+  which is correct, because "0 packets" is not something anyone can act on.
+
+### D154. `discard_draft` reports `status: "discarded"`
+
+- **Context.** It returned the deleted bill under `discarded` with its status still reading
+  `draft`. True of the row at the moment it was read, and false of the world one statement
+  later. The transport's draft tracker worked around it by treating the **key name** as a
+  close signal — the single place it knew about one specific tool instead of the contract.
+- **Alternatives.** (a) Leave it; the workaround works. (b) Drop the bill view entirely and
+  return only an id. (c) Overwrite the status on the way out.
+- **Why (c).** (a) leaves a name-based special case that any new tool returning a bill under
+  a different key would silently defeat. (b) throws away the read-back the model needs to
+  tell the owner what was on the bill it just threw away. (c) makes the envelope true.
+- **Consequences.** `status` is `"discarded"` both on the view and at the top level, plus
+  `bill_id`. `draft_summary` now resolves it to `closed: True` from the status alone; the
+  transport's key-name branch is redundant and can be deleted. A tools-layer test asserts
+  that cross-layer outcome deliberately, because this field exists for exactly one reader.
+
+### D155. `create_invoice_pdf` describes the same document the same way on all three paths
+
+- **Context.** The requirement was one key, `customer`, on the success envelope. Reading the
+  code found the tool has **three** success returns — freshly rendered, `reused_existing`,
+  and the accepted rebuild — and the reuse branch carried neither `payable` nor `customer`.
+  That is the branch *"send me that bill again"* takes, so the caption a reissued invoice
+  arrived with was a serial and nothing else, while a freshly cut one carried the total.
+- **Why the whole set rather than the one key asked for.** The transport builds a caption by
+  lifting sibling keys off the envelope. A key that only some branches carry produces a
+  caption that depends on which branch ran — which is not a caption bug, it is an envelope
+  that describes the same document two different ways.
+- **`customer` is a plain `str` or `None`.** A string because the transport lifts a value
+  only if it already is one, and must never reach into a nested shape or format anything.
+  `None` for a walk-in, which drops the segment rather than printing "Cash Customer" — a
+  name on a tax invoice that nobody gave.
+
+### D156. `say_qty` calls `units.pluralise_pack` instead of re-implementing it
+
+- **Context.** The `with_pack_size=False` branch of `say_qty` carried its own `+ "s"`. When
+  `units.py` was fixed to say "30 pouches" and "20 dozen", that branch went on saying
+  **"30 pouchs"** and **"20 dozens"** — and it is the branch that renders the quantities in
+  the *oversell refusal*, the single sentence most likely to be read out in a demo, plus the
+  reorder column of every `list_catalogue` row.
+- **Why it is worth a decision entry.** It is the same failure as duplicating a validation
+  rule, which this module's own header warns against: a rule written in two places is a rule
+  that will disagree with itself, and the copy is invisible until someone fixes the original.
+  The fix is to call the function, not to re-copy it.
+
+### D157. D146's caveat, resolved as shipped: the voice block stays in six copies
+
+- **Context.** D146 said the system prompt was the right home for the counter-voice block and
+  that this pass could not put it there. The harness pass has since closed without taking it.
+- **What reading `prompt.py` actually shows, including the part that cuts against D146.**
+  `SYSTEM_PROMPT` already has a **"How you write"** section — terse Indian English, plain
+  text only, quote display strings verbatim, never read out a file path — and a grounding
+  bullet that says *"ask one short question instead of guessing"*. So the claim I was about
+  to record here, that voice rules do not belong in the prompt, is false: some already live
+  there, and the block would sit naturally beside them.
+- **The evidence that decides it is in the live transcript.** That prompt line was in force
+  during the run, and `add atta` still came back as three question marks with the quantity
+  asked twice (F8). A general instruction, read once at the top of a long conversation,
+  loses to the concrete pressure of the turn. The playbook paragraph is read *at the moment
+  of composition*, next to the tool the model is about to call, and it names the exact
+  failure — which is a different and stronger thing than a rule in a preamble.
+- **Alternatives now, with the harness closed.** (a) Move it to `prompt.py`. (b) Duplicate it
+  into the prompt as well as the playbooks. (c) Leave the six copies.
+- **Why (c).** (a) trades a paragraph that fires at composition time for one that fires at
+  conversation start, which is the thing the transcript shows failing. (b) is both, and the
+  prompt is paid for on every turn including the ones that are pure arithmetic — 1.2 kB
+  against a benefit the same transcript suggests is small.
+- **Consequences.** Six copies stand, held identical by
+  `TestEveryPlaybookCarriesTheSameVoice`. The trade is now a decision rather than a
+  deferral: duplication guarded by a test, against a rule that fires later and weaker.
+  D146's "revisit this" is closed. **If a future UX round shows the leak recurring in turns
+  where no playbook was read, that is the signal to reopen it** — that is the case the
+  playbook placement genuinely cannot cover.
+
+---
+
+## Harness/transport, fourth pass (2026-08-02) — after the milestone audit
+
+The audit of the UX pass found one defect that no test in an 848-test suite could see, three
+that were visible only from the owner's seat, and a decision log that had drifted from the code
+it described. Everything in this block is a correction, so each entry says what was believed,
+what was actually running, and what makes the new version checkable rather than merely intended.
+
+### D158. Deduplicating a turn's artifacts is its own operation, and never a second scrape
+
+- **Context.** The document-caption feature (D125) did not work in production at all. The stream
+  loop scraped each tool result correctly — `outcome.artifacts.extend(artifact_records(payload))` —
+  and then, at the end of the turn, ran `outcome.artifacts = artifact_records(outcome.artifacts)`
+  to drop repeats. `artifact_records` walks an *envelope*: on the second pass the "envelope" is the
+  flat record it built on the first, where `payable.display` has already become `payable_display`,
+  so every nested lift resolved to `None`. Only `invoice_no`, a one-element path, survived. A live
+  invoice arrived captioned `INV/2026-27/00001` with the total gone, and a live deck — whose
+  caption material is *entirely* nested — arrived with no caption at all.
+- **Why no test caught it.** Every caption test called `artifact_records` once. Production called
+  it twice. `tests/agent_fixtures.py`, which stands in for `SdkConversation` in ~100 harness tests,
+  also called it once, over the whole result list. Three code paths, two of them tested, and the
+  untested one was the one the shop runs.
+- **Alternatives.** (a) Make `artifact_records` idempotent — detect an already-built record and pass
+  it through. (b) Deduplicate as the records are appended. (c) Split deduplication out as its own
+  function that never inspects a record's contents.
+- **Why (c).** (a) makes a function's behaviour depend on guessing what it was handed, which is the
+  class of cleverness that produced the bug. (b) hides an O(n) set in a hot loop and still leaves
+  the dangerous call available to the next caller. (c) makes the mistake unavailable: `artifact_records`
+  takes an envelope, `dedupe_records` takes records, and the type of the argument now says which one
+  you want. The docstring of each states what the other is for.
+- **Made checkable.** Four tests, all of which were run **red against the shipped code first**:
+  a caption through `SdkConversation.send` itself; a deck's caption through the same; the dedupe
+  still dropping a repeated path; and `tests/agent_fixtures.py` asserted to produce byte-identical
+  records to the SDK path over the same envelopes. That last one is the one that matters — see D159.
+
+### D159. The scripted fixture does what production does, step for step, or it is not a stand-in
+
+- **Context.** The fixture is the whole basis for testing this harness deterministically, and it had
+  quietly become an easier implementation than the one it stands in for: one call to the scraper
+  where production makes two. That is not a simplification, it is a third code path, and it agreed
+  with neither of the others.
+- **Decision.** `ScriptedConversation.send` now accumulates records result by result and calls
+  `dedupe_records` once at the end — the same two steps in the same order as `SdkConversation.send`.
+- **Consequences.** A test asserts the two produce identical output for the same envelopes, so a
+  future divergence fails in CI rather than in the shop's chat. The general rule, worth stating
+  because this is the third green-suite miss in this project: **a double may fake the model's
+  choices and nothing else.** Any other simplification is a place a defect can live.
+
+### D160. The invoice caption names the customer, and a walk-in drops the segment
+
+- **Context.** D125 recorded the customer name as not shipped "because the envelope does not carry
+  one". D155 — the same session — put `customer` on all three of `create_invoice_pdf`'s success
+  paths, and `_customer_label`'s docstring says it is returned as a plain `str` *specifically* so a
+  caption can lift it. The key existed and nothing read it.
+- **Decision.** One row in `_CAPTION_LIFTS`. Order is caption order: serial, customer, total.
+- **Why nothing else was needed.** The string-only rule in `_lift` already does the two things this
+  key needs. `None` for a walk-in is not a string, so the segment is absent rather than rendered as
+  a placeholder — no "Cash Customer", no empty separator. And if the tool ever returned the nested
+  `{"name": …}` shape the renderer uses, it would be dropped rather than stringified. Both are
+  tested, the second against a shape the tool does not currently produce.
+- **Consequences.** `INV/2026-27/00001 · Ramesh Kumar · ₹493.00`, or `INV/2026-27/00001 · ₹493.00`
+  for a cash sale. The verbatim-substring test that guards D125 now covers the named case too.
+
+### D161. An error turn always says it failed — "the model already said something" is not a reason not to
+
+- **Context.** `conversation.py` dropped `ResultMessage.result` whenever the model had emitted any
+  text, and `runtime.py` then declined to send `HARNESS_ERROR` for the same reason. So an `is_error`
+  turn that had written one narrating sentence was delivered as a normal, complete reply: the owner
+  read *"Let me check the stock…"* and then got silence, while the server logged
+  `turn … ended in error (error_max_turns)`. Reachable at `max_turns=24` with a long bill.
+- **The half the audit did not reach, which was worse.** With *no* model text, `message.result` was
+  appended straight to `outcome.texts` — recorded as spoken, never handed to the sink — and the
+  runtime then saw a non-empty `texts` and suppressed its own fallback. The owner got nothing at
+  all. Reproduced before fixing: `sink: [] | outcome.texts: ['Reached the maximum number of turns
+  (24).']`. This is the same family as the prior session's worst defect, where harness sentences
+  were composed into `result.texts` and never delivered.
+- **Root cause, and the fix that follows from it.** `texts` was being used for two different
+  questions — *what has the owner been told* and *what did the turn produce* — and the second
+  meaning is what suppressed the first. `TurnOutcome.result_text` now holds the SDK's explanation
+  verbatim, `texts` holds only what went through the sink, and on an error turn the runtime speaks
+  unconditionally.
+- **Why the SDK's own explanation is not read out on an error turn.** *"Reached the maximum number
+  of turns (24)"* is a diagnostic about the harness's configuration, not an answer about the shop.
+  It goes to the log, where it is useful. The owner gets a sentence in shop language instead.
+- **Not double-sending.** `_say_once` compares whole strings against what the turn has already said
+  and skips an exact repeat. It is a string equality check and must never become a similarity check.
+- **Consequences.** A truncated turn now reads: the model's partial sentence, then *"I ran out of
+  steps part way through that and had to stop. Anything I said above is only part of the job, and
+  some of it may already have gone through…"* Like `HARNESS_ERROR`, it does not promise nothing
+  happened, because a turn can die after a commit.
+
+### D162. The error sentence is chosen by SDK `subtype`, from a map that decides nothing
+
+- **Context.** "Something broke on my side" is wrong for a turn that did not break — it ran out of
+  steps — and the difference matters, because in the truncation case the owner is usually looking at
+  half an answer he is about to act on.
+- **Decision.** `ERROR_NOTES: dict[str, str]`, keyed by `ResultMessage.subtype`, defaulting to
+  `HARNESS_ERROR`. One entry today: `error_max_turns`.
+- **Why this is not the routing the brief forbids.** A `subtype` is SDK metadata attached to a turn
+  that has *already* ended, in a code path reached only after the failure. No message content is
+  read, no capability is selected, and deleting the map leaves every turn behaving identically with
+  the fallback. It is the same shape, and the same justification, as `STEP_PHRASES` in the transport.
+
+### D163. Single tap is enforced in the registry, locally and synchronously — not by a network call
+
+- **Context.** D132 stated *"Single-tap is enforced by taking the keyboard away instead."* What that
+  is, in the code, is `edit_message_reply_markup(None)` inside `contextlib.suppress(TelegramError)`
+  — a round trip to Telegram, racing a thumb, whose failure is swallowed by design. Two taps are two
+  updates with two different `update_id` values, so both resolved the token cleanly and both ran a
+  full turn. The audit watched the model receive the same product name twice.
+- **Alternatives.** (a) Correct D132 to say "attempted, not enforced". (b) Pop the token on use.
+  (c) Record on the token *which update* spent it.
+- **Why (c).** (a) is honest and leaves a real defect in a shop's till. (b) breaks redelivery, which
+  is the reason the registry deliberately never popped: Telegram retries a callback query with the
+  *same* `update_id`, and that retry has to reach the runtime's persisted claim table — the one
+  thing entitled to say "already answered". Popping would turn Telegram's own retry into "that
+  button expired", which is a lie about why nothing happened. (c) distinguishes the two cases by
+  the only fact that separates them. Same update id: re-claim, run, get deduped downstream by the
+  mechanism built for it. Different update id: refused here, before anything is awaited.
+- **Consequences.** The keyboard is still stripped, because the owner should not be invited to tap
+  something that would now be refused — but nothing depends on it succeeding. A second tap is
+  answered with Telegram's own toast (*"You already picked that one."*) rather than a chat message,
+  because it is feedback about a tap, not a turn. Tested both ways: two different updates run one
+  turn; the same update twice reaches the runtime, which dedupes it — asserted against the real
+  runtime, not a double.
+
+### D164. A choice token belongs to one chat and one conversation
+
+- **Context.** Two defects with one cause: `_ChoiceRegistry` was one dict per process, keyed by
+  token alone. A token minted in the owner's private chat resolved in a group; `on_choice` never
+  looked at which chat the tap came from. And `reset_chat` did not clear it, so after `/new` a tap
+  on a keyboard from the ended conversation **ran a full turn**, injecting a product name as the
+  first message of a conversation with no context for it. That was the worst behaviour the audit
+  observed, and it is one the owner causes himself with a documented command.
+- **Decision.** A token records the chat that minted it, and `claim()` refuses a chat mismatch as
+  if the token did not exist. `KiranaBot.new` calls `forget_chat(chat_id)` alongside
+  `runtime.reset_chat(chat_id)`.
+- **Why "as if it did not exist".** A cross-chat tap and an unknown token are indistinguishable from
+  the tapping chat's point of view, and they should stay that way: any other answer tells one chat
+  something about another.
+- **Consequences.** `/new` now clears conversation in both layers that hold any — the model's
+  session in the runtime, and the buttons drawn into it in the transport. Durable store knowledge is
+  still untouched by either; that separation is what `/new` is for and nothing here weakens it.
+
+### D165. The stale-button sentence is true of all three ways a token can vanish
+
+- **Context.** *"That button is from before I was restarted"* is false when the token was evicted
+  from the bounded registry with the process alive, and false after `/new` — which is the case the
+  owner causes himself, and the one where being told about a restart that did not happen is most
+  confusing.
+- **Decision.** *"I do not have that button any more — it belongs to a conversation I have since
+  forgotten. Just type it and I will pick it up."* True of a restart, of FIFO eviction and of `/new`,
+  and it says the same thing to the owner in every case: type it.
+- **Made checkable.** A test drives all three paths — eviction at `capacity=2`, `forget_chat`, and a
+  fresh empty registry — and asserts all three produce the same `unknown` claim; a second assertion
+  greps the sentence for "restart". A wording claim that is not exercised is a wording claim that
+  drifts.
+
+### D166. Undelivered text is repaired in the transport, because it is the only layer that knows
+
+- **Context.** `SdkConversation.flush` appends a chunk to `outcome.texts` and *then* hands it to the
+  sink; `TelegramSink.on_text` logs a `TelegramError` and continues. So a send that fails leaves the
+  runtime believing it spoke, which suppresses its own "I have nothing to report" fallback. This was
+  survivable when a turn was several messages. Under D122's buffering the whole turn is one send,
+  so a single failure is now total silence.
+- **Alternatives.** (a) Let the sink raise, and let the runtime's generic exception handler answer.
+  (b) Change `TurnSink.on_text` to return whether it delivered. (c) Count attempts and deliveries in
+  the sink and repair from the transport.
+- **Why (c).** (a) tears down the chat runtime for a transient Telegram error and then tries to
+  deliver `HARNESS_ERROR` through the same sink that just failed. (b) changes a Protocol every
+  implementation and every test double implements, to carry a fact only one of them can produce.
+  (c) keeps the knowledge where it is: the sink is the thing that failed and the transport is the
+  thing holding it.
+- **Consequences.** Two sentences, and the counts distinguish them: nothing delivered says the answer
+  did not get through and nothing more will run from that message; a partial loss says which way
+  round it was, because a long GST breakup that lost one piece of four is worse than useless if the
+  owner reads it as whole. A turn muted by `/new` attempted nothing and is correctly silent — that
+  is why the trigger is `attempted > delivered` and not `not delivered`.
+
+### D167. A keyboard needs the model's own prose to sit on, and that is now structural
+
+- **Context.** D131 claims "buttons only appear on a message that already contains the question in
+  prose", made structural by attaching them with `edit_message_reply_markup` to the reply already
+  sent. It holds only when the model wrote a reply. A turn whose last tool call came back ambiguous
+  but which said nothing produces exactly one message — the harness's own *"Done — but I have
+  nothing to report back, which is odd."* — and the candidates were being hung off that.
+- **Decision.** `TurnResult.model_spoke` is set in `_absorb`, before any harness-authored sentence
+  can be appended, so it means *the model wrote prose* rather than *something was said*. The
+  transport requires it, and requires `result.ok`, before attaching a keyboard.
+- **Why a flag rather than inspecting the text.** The transport cannot tell the model's sentence from
+  the harness's by looking, and it must not try — that is reading message content to make a
+  decision. The runtime knows the difference for free, because it is the thing that appended the
+  harness line.
+- **Consequences.** An error turn gets no buttons either, which is right for the same reason: on a
+  failed turn the last message sent is the harness saying so. The test for this drives the real
+  runtime and the real catalogue, because a silent double also sends nothing for a keyboard to
+  attach *to* — it would have passed with the fix removed, which is the failure mode this whole
+  block exists to stop.
+
+### D175. The tool schemas are enforced in `dispatch`, from the schema, rather than in each tool body
+
+- **Context.** Every tool declares a full JSON Schema and the model reads it, but nothing enforced
+  it: the in-process MCP server hands `args` straight to `spec.fn`, with no validating proxy in
+  between. So an `enum` was advice. Two of the six enum-valued arguments re-checked their own closed
+  set by hand (`PAYMENT_MODES` in billing, `SETTLEMENT_MODES` in khata). Four did not, and each
+  failed **quietly**, which is the one failure mode the rest of this system does not have:
+  `add_bill_lines.lines[].mode` took anything but `"increase"` as `"set"`, so `mode="add"` — the most
+  likely wrong value, because the tool is named *add*\_bill_lines — turned "two more Maggi" into
+  "make it two Maggi" with `ok: true`; `adjust_stock.movement` took anything unrecognised as
+  `"adjustment"`, flipping a `return_in` (stock in) into a write-off (stock out);
+  `list_artifacts.kind` returned an empty list, which reads as "you have no invoices";
+  `add_product.sold_by` raised `KeyError` and reached the model as `INTERNAL_ERROR`, "a fault in the
+  till software", blaming us for an argument mistake.
+- **Decision.** `kirana.tools.validate.validate_arguments`, called from `dispatch` immediately after
+  the `required` check it is a sibling of, and before the transaction opens. It walks the schema the
+  tool already declared — including array-item objects, because the argument that caused the damage
+  lives at `lines[].mode` — and enforces `enum`, integer `minimum` and `additionalProperties: false`.
+- **Alternatives rejected.**
+  - *(a) Fix the four tools.* This is the instance, not the class. The distribution is the argument:
+    a rule written per tool is only ever true of the tools somebody remembered, and the one that was
+    forgotten sits on the multi-turn billing path the brief tests directly. The next enum added
+    would be uncovered by construction.
+  - *(b) Validate at registration time, by wrapping `fn`.* Same coverage, but it hides the check
+    from anyone reading `dispatch`, which is the seam the tests and the SDK share and the place a
+    reader goes to find out what a tool call is guaranteed.
+  - *(c) Use `jsonschema`.* A dependency, and full structural validation would newly refuse calls
+    that work and mean exactly one thing — see D176.
+  - *(d) Put the closed sets in the system prompt.* An automatic fail under the brief, and it would
+    not have worked: the schema already told the model, and the model is not the thing that was
+    wrong. The tool was.
+- **Consequences.** `TestTheSchemaIsBinding::test_every_declared_closed_set_is_enforced` is
+  parametrized over a walk of every schema in the registry and drives real `dispatch`, so an enum
+  added tomorrow to a tool written tomorrow is covered without anyone remembering to add a test. Six
+  enum sites are covered today. The two hand-written checks stay as second guards, unreachable
+  through `dispatch` and correct for a direct caller.
+
+### D176. `type` is deliberately not enforced, and that line is pinned by a test
+
+- **Context.** Once `dispatch` is validating from the schema, the cheap move is to validate all of
+  it.
+- **Decision.** Enforce only the three checks whose absence changes *meaning*: `enum`, `minimum`,
+  `additionalProperties`. Do not enforce `type`.
+- **Why.** `bill_id` is declared `string` and is passed as an `int` by the model, by the harness and
+  by half the suite; every tool that takes one coerces. An `int` bill id has exactly one meaning, so
+  refusing it would convert working calls into refusals and buy nothing. The same is true of
+  `"7"` for an integer `limit`. The distinction that survives review is *"could this argument have
+  been read two ways?"* — an enum outside its set could (that is the bug), a stringly-typed id could
+  not.
+- **Consequences.** `test_type_is_deliberately_not_enforced` asserts the boundary rather than
+  leaving it as a gap someone closes later without noticing what it costs.
+
+### D177. Case and whitespace are normalised; anything else refuses — and the normalisation lands before the idempotency key
+
+- **Context.** `mode="Increase"` and `mode="add"` were both silently taken as `"set"`. They are not
+  the same mistake.
+- **Decision.** `" Increase "` is stripped, case-folded against the set, and accepted **only if it
+  lands on exactly one member**. `"add"` refuses, with the valid values, a `did_you_mean` and the
+  argument's own schema description. The accepted value is written back into `args` in place.
+- **Why not refuse both.** Every other guard in this system fails loudly, and the instinct is to
+  make this one match. But loudness is a means: it exists because the alternative is a guess. `"Increase"`
+  has exactly one honest reading, so refusing it costs a round trip — against a real `max_turns`
+  budget — and buys no safety. `"add"` has none, and choosing between `set` and `increase` on the
+  owner's behalf is precisely the failure. It also makes the codebase consistent with itself:
+  `_resolve_payments` already lower-cased tender modes.
+- **Why in place, and why before `derive_key`.** If the validator returned a corrected copy, then
+  outside a turn scope (a job, a CLI) `"Increase"` and `"increase"` would fingerprint as two
+  different calls and a redelivery could apply the same amendment twice.
+  `test_the_normalised_value_is_what_the_idempotency_key_sees` pins the ordering.
+- **Consequences.** An enum whose members differ only in case would refuse rather than pick. None
+  exists; the rule is written so that adding one is safe rather than silently wrong.
+
+### D178. A button label must mean the same thing standing alone as it does under the prose
+
+- **Context.** D151 set three tests for a refusal that carries `owner_choices`, the second being
+  that *"the tool already knows every branch from the same numbers it put in `message`, so a button
+  cannot contradict the prose."* `BELOW_COST` passed it and was still wrong. The label read
+  *"Sell at ₹16.00 anyway"*, built from `lt.gross_paise` — the **line total**. The message reads
+  *"2 packets (70 g each) at ₹16.00 is below what that stock cost (₹24.00)"*, so ₹16.00 is genuinely
+  in the prose — but only inside the clause *"2 packets … at"*, which is exactly what a button drops.
+  Owner asks for 2 Maggi at ₹8 each; the button shows him ₹16, a number he never said and one
+  *above* the catalogue's ₹14, read on a phone without the quantity that makes it mean anything.
+- **Decision.** A fourth test: the label must mean the same thing standing alone. `BELOW_COST` now
+  reads *"Sell at a loss of ₹8.00"*.
+- **Why the loss and not the unit price.** The loss is the decision, it is the figure the message
+  ends on, and it is the one number in the refusal that cannot be misread as a price to bill at.
+  There is a second, harder reason: on a tap the transport replays **only the label** as the owner's
+  own words, so the model receives a sentence with the quantity stripped. A label carrying a price
+  invites a model to re-derive `override_unit_price_rupees` from it — and a changed price changes
+  the payload the `BELOW_COST` confirm token is MAC'd over, so the handshake dead-ends with nothing
+  to tell the owner. A label with no price in it cannot start that.
+- **Alternatives rejected.** *"Sell at ₹8.00 each anyway"* — correct for a packed SKU, wrong for a
+  loose one where the price is per kg, and it puts a price back on the button. *"Yes, sell it"* —
+  safe but drops the number the owner needs to weigh, and D151's whole point is that the button
+  carries the same figures as the prose.
+- **Consequences.** Two tests, deliberately of different kinds.
+  `test_a_label_quotes_no_figure_the_message_does_not` sweeps every reachable refusal and is the
+  generic half; it would **not** have caught this one, because the offending number was in the
+  message. `test_the_below_cost_label_states_the_loss_not_a_price` reconstructs the exact scenario
+  and asserts the line total is absent from the labels. The generic test cannot subsume the specific
+  one, and saying so is the point: the property "every number came from the prose" is weaker than
+  "every label survives losing its sentence".
+  `INSUFFICIENT_STOCK`, `OVERSELL_REFUSED`, `BAD_QUANTITY` and `UNKNOWN_CUSTOMER` were re-read
+  against the stricter test and pass. The two stock refusals use different second labels on purpose
+  — *"Leave it off the bill"* at draft time, when the line is not on the bill yet, and *"Take it off
+  the bill"* at finalize, when it is; they are not two dialects of one sentence.
+
+### D179. `PAGE_SIZE_CAPPED` fires only when the cap hid a row — and the lower bound refuses instead of clamping
+
+- **Context.** The warning fired on `requested_size > 50` regardless of outcome. On this
+  fifteen-product shop, `page_size=1000` returned all fifteen with `has_more: false` and still warned
+  *"This is page 1 of 1, not the whole catalogue"*. Separately, `page_size=0` and `page=0` clamped
+  silently to 1, although both declare `minimum: 1`.
+- **Decision.** The warning is conditioned on `has_more`. The lower bounds refuse, via D175.
+- **Why the two bounds get opposite treatment.** It is about whether the request has an honest
+  reading. *"Show me everything"* is a reasonable thing to ask and an unreasonable thing to answer,
+  so it is honoured as far as the context guard allows and the shortfall is reported — that is D142
+  and it stands. *"Show me zero rows"* is not a request at all, so there is nothing to honour and a
+  silent 1 is a result the model would go on to describe wrongly.
+- **Why the over-firing mattered.** The warning has exactly one job: stop the model saying "that's
+  everything" over page 1 of 8. Firing when nothing was hidden made it stop the model saying
+  something **true**. A warning the reader learns to discount is worse than no warning, because the
+  case it was written for is the one it then gets discounted in.
+- **Consequences.** The truncation test needed a catalogue that can actually be truncated, so it
+  pads the products table past 50 rows; the old test asserted the bug on a shop where the cap could
+  not hide anything. Both branches are now tested, in tests named for which is which.
+
+### D180. A choice label may contain no whitespace but the plain space
+
+- **Context.** `_clean_choices` checked length and emptiness. Two labels interpolate owner-typed
+  text — *"Open a page for {name}"* on both unknown-customer refusals — so label contents are not
+  wholly author-controlled.
+- **Decision.** Any label containing a tab or a newline drops the **whole** set, on the existing "a
+  mangled button is worse than no button" rule.
+- **Why.** A newline renders as a squashed or truncated button, and on a tap the label is replayed
+  verbatim as the owner's own words — a multi-line message put into his mouth. Length was checked;
+  this was not.
+- **Consequences.** Two more cases in the existing malformed-set parametrize. Unreachable through
+  Telegram today, since a name arrives inside one message; it is cheap, and the guard is at the
+  layer that authors the label rather than at the one that renders it.
+
+### D181. A refused argument hands back the argument's own schema description
+
+- **Context.** `record_khata_payment` refused `mode="khata"` with a good domain sentence:
+  *"A khata cannot be settled with more khata."* Once D175 validates first, the generic refusal gets
+  there before the tool's, and that sentence would have been lost.
+- **Decision.** The refusal carries `details.argument_means`, which is the `description` string from
+  the schema — and the descriptions that carried a reason were rewritten to keep carrying it.
+  `list_artifacts.kind`, whose description was the single word *"Filter."*, now says what a kind is.
+- **Why not a new schema keyword.** A per-argument `enum_error` would be an unknown keyword in a
+  schema that goes to the API, and it would split the explanation from the description that already
+  exists for exactly this purpose — `schema.py` opens by saying the per-argument description "is
+  where a tool tells the model what it may and may not supply". This makes that literally true at
+  refusal time, not only at call time.
+- **Consequences.** The domain sentence is now in one place instead of two, and it reaches the model
+  whether the refusal comes from the generic check or the tool's own.
+
+### D182. Capping ambiguity-candidate label lengths belongs to the harness, not the tool layer
+
+- **Context.** `envelope._clean_choices` drops an authored set **whole** if any label exceeds 35
+  characters. `agent/choices.py` drops labels **individually** at 48. Authored sets are therefore
+  safe, but `AMBIGUOUS_PRODUCT` candidate names never pass through `_clean_choices` at all — they
+  are catalogue rows read out of `details.candidates` — so a three-way ambiguity with one long name
+  would render two buttons under prose listing three options.
+- **Decision.** Not fixed in the tool layer. Recorded here and handed to the harness.
+- **Why.** The tool layer cannot fix it without breaking the design. Emitting `owner_choices` on an
+  ambiguity would make candidates into an authored set — they are *data*, and the whole point of an
+  ambiguous lookup is that the tool did not choose — and it would also make `choices.py` see two
+  groups where there is one question, which its own rule turns into no buttons at all. The
+  all-or-nothing rule is right in both places; it is the deriving layer's job to apply it to
+  derived labels.
+- **Consequences.** Not reachable on this data: the longest seeded product name is 41 characters,
+  under the transport's 48. It becomes reachable the moment a real shop adds a longer name, and the
+  fix is one line in `choices.py` — drop the group rather than the label.
+
+### D183. The comment claiming the stock buttons cannot contradict the prose was overstated, and now names the invariant it rests on
+
+- **Context.** `billing.py` carried *"`billable` is the same figure the message quotes, so the
+  button cannot contradict the prose."* It is not the same figure: the message quotes `on_hand` and
+  the button quotes `(on_hand // pack) * pack`.
+- **Decision.** Fix the comment, not the behaviour — the strings do render identically — and state
+  why: `qty_on_hand_base` is always a whole multiple of `pack_qty_base` for a packed SKU, because
+  `resolve_qty` refuses a part-pack on every inbound path (receive, adjust, stocktake), so a
+  non-multiple cannot be created through the tool layer; and for a loose SKU `pack` is `None` and
+  `billable == on_hand`. Verified by attempting `500g`, `65 g`, `1.5 packets` and `0.5 packets`
+  against a 70 g pack — all four refuse with `BAD_QUANTITY`.
+- **Why this is worth a decision.** A comment that overstates its guarantee is how the invariant it
+  silently depends on gets broken by someone who did not know it existed. The same shape sits on the
+  oversell refusal with no comment at all, which is why the corrected one says *why* rather than
+  merely being softened.
+
+---
+
+## Harness/transport, fifth pass (2026-08-02) — after the second live Telegram run
+
+41 turns, both experimental flags on, on a disposable database
+(`session-logs/UX_FINDINGS_R2_2026-08-02.md`). It independently reproduced C1 from the chat itself
+— the deck arrived with no caption, the invoice with a serial and no total — which is the same
+defect the audit found by reading, confirmed from the owner's seat.
+
+Two things this run is good for that no test is: it **measured** the two features that shipped off
+and it **measured** a mechanism that had only ever been reasoned about. Three of the seven entries
+below are reversals of earlier decisions on the strength of that.
+
+### D168. A turn's choices come from all of its tool results, minus any candidate something used
+
+- **Context.** `outcome.choices = owner_choices(last_payload)` read the **last** tool result only,
+  on the reasoning that a model which resolved an ambiguity went on to call something else. True —
+  but so did a model that has *not* resolved it. Three live cases, each a genuine either/or asked in
+  prose and each with no keyboard: `find_products("atta")` came back ambiguous and `open_bill` ran
+  after it; an `INSUFFICIENT_STOCK` refusal authored *"Bill 98 kg instead / Leave it off"* and the
+  model then called `find_products` to quote the stock; the unknown-customer case likewise. The
+  critic's words: *from the counter, buttons appear at random.*
+- **The complication.** "Keep the last non-empty group" — the obvious fix, and what was proposed —
+  breaks the rule D131 sells and a test that exists to protect it: a model that looks up `atta`,
+  picks one and bills it must not leave a finished bill carrying "which atta?" buttons.
+- **Alternatives.** (a) Last non-empty group, and accept the false positives. (b) Drop the group if
+  any tool ran after it — the status quo, restated. (c) Drop the group if something after it
+  **consumed one of its candidates**.
+- **Why (c).** It is the only one that separates the two cases by what actually distinguishes them.
+  In the live cases nothing used a candidate: `open_bill` returns a draft with no lines, and a
+  refusal-authored set has no rows behind it at all. In the protected case the winning
+  `add_bill_lines` result quotes `sku_code: "AASH-ATTA-5KG"` — the model used a candidate, so the
+  question is answered by the work rather than by the owner.
+- **How it stays inside the rules.** Consumption is set membership between `sku_code` strings the
+  *tool layer* minted and the string values of a later envelope. No prose is read, from the owner or
+  from the model; nothing is interpreted, only compared. `ChoiceTracker` is fed one decoded payload
+  at a time by the stream loop, so a tool added next week is covered without this knowing it exists.
+- **Consequences.** `ChoiceTracker` replaces the `last_payload` variable in `SdkConversation.send`
+  and the equivalent line in the test fixture, so both paths agree (D159). Four tests, including the
+  two live cases and the protective one, and one that greps the class for text inspection.
+
+### D169. A tapped button is written into the transcript, by editing the question it answers
+
+- **Context.** `on_choice` answered with a toast, stripped the keyboard and ran the turn. Nothing
+  put the choice in the chat. Verbatim after a tap that followed `/new`: *"New chat. I have
+  forgotten what we were talking about…"* immediately followed by *"Chakki Fresh Atta (loose) —
+  ₹42.00/kg…"*, with **no owner message between them**. After the oversell tap, a ₹6,118.00 bill
+  line appeared with no visible instruction from the owner. A shop's chat is its audit trail, and a
+  keyboard that empties it is worse than no keyboard.
+- **Alternatives.** (a) Send the resolved sentence as its own message before the turn. (b) Edit the
+  offering message to append `→ <choice>`.
+- **Why (b).** It costs no bubble, on a surface where the same run showed bubble count matters
+  (D170). It puts the answer against the question it answers, which is what a reader needs three
+  screens later. And `edit_message_text` with no `reply_markup` **removes the keyboard in the same
+  round trip**, so the echo and the single-tap belt are one call instead of two. (a) is the
+  fallback, taken when the offering message is unknown or the edit is refused: a trace in the wrong
+  shape beats no trace.
+- **What the transport is allowed to write.** `"→ "` and the label. The label is a string the tool
+  layer authored — a catalogue row's `name`, or a refusal's own `owner_choices` entry — so the
+  transport contributes a separator and nothing else. A test asserts exactly that: strip the prefix
+  and what is left is an element of `result.choices`.
+- **Consequences.** The registry entry now carries the offering message's id and text, which is the
+  first time the transport holds a message *body*. It is held for one purpose, never inspected, and
+  it dies with the token — including on `/new` (D164).
+
+### D170. The progress note is deleted when the turn ends
+
+- **Context.** `_Activity.__aexit__` cancelled the ticker and nothing took the note down. With
+  `progress_after_s` at 5 s and a p50 of 6.2 s, **about half of all turns** left a permanent
+  *"Booking the stock in…"* or *"Cutting the bill…"* above the answer; the double-send probe
+  produced four bot bubbles for one question with two of them corpses. The most visible regression
+  of the pass, and the cheapest to fix.
+- **Alternatives.** (a) Delete it. (b) Edit it into the final answer. (c) Leave it as a record of
+  what happened.
+- **Why (a).** (b) means the transport composing the shape of the model's answer, and the note would
+  have to survive as the *first* line of a reply it did not write. (c) is what shipped and it is not
+  a record, it is litter — a progress note is a statement about *now*, and the moment it stops being
+  true it is a lie sitting above the truth.
+- **Consequences.** One `delete_message` in `__aexit__`, suppressed on failure, and `_shown` reset
+  so a re-entered activity re-posts rather than trying to edit a message that is gone. Three tests,
+  including one where Telegram refuses the delete and the turn is unaffected. The typing indicator
+  and the note's cadence are untouched.
+
+### D171. Inline buttons ship **on**
+
+- **Context.** D131 shipped them off with three stated reasons, and said the second UX round should
+  see them and decide. It did — 41 turns with `KIRANA_INLINE_CHOICES=1`.
+- **What the run found working, which is what changed the verdict.** The mechanism held: labels are
+  self-contained catalogue rows, so a tap still read correctly **after the conversation had moved
+  on** and **after `/new`** — the critic called labels-as-nouns rather than "yes"/"option 2" a
+  genuinely good call. The cap held at two. The composer was never replaced. One-way doors were
+  correctly bare: `close_day` asked for confirmation with no keyboard and redeemed on the next typed
+  turn. Every tap ran as an ordinary turn in 3–8 s.
+- **What blocked it, and is now closed.** No trace in the transcript (D169) and buttons appearing at
+  random (D168). The critic's verdict was explicit: with the echo, ship on; without it, the feature
+  makes the chat log worse than having no buttons.
+- **The residual risk, named rather than buried.** The same run caught a tool-authored label
+  contradicting the model's prose: on *"actually make it 500 maggi"* the reply read *"Bill 100
+  instead, or leave Maggi as is (6)?"* while the button said **"Leave it off the bill"** — a
+  different and destructive action, because the static label assumes the line is being *added*
+  rather than amended. The model rescued it; that was luck. The fix is in the tool layer, where the
+  numbers are (`billing.py`, the refusal already knows `line_index`), and it is the one thing that
+  could still argue for turning this back off. `KIRANA_INLINE_CHOICES=0` is one environment
+  variable.
+
+### D172. The pinned running draft is **rejected**, and the code is kept anyway
+
+- **Context.** D133 shipped it off and said its value was genuinely uncertain. The second run turned
+  it on for 41 turns to find out. This is the entry that entry was waiting for.
+- **The good part, which is real.** On amendments it edits in place — no new bubble, no service
+  message — and it unpins cleanly on both finalise and discard.
+- **The verdict: no.** Six costs, five of which are only visible live.
+  1. **It pins empty drafts.** *"1 kilo atta chahiye bill mein"* opened a bill before the owner had
+     chosen which atta, so *"Draft bill · ₹0.00"* sat across the top for three turns.
+  2. **It hijacks the chat-list preview.** The conversation's sidebar preview became
+     `gupta_kirana pinned "Draft bill · ₹0...."`. On a phone that is what the owner sees of this bot.
+  3. **Two extra bubbles per bill** — the pinned message and Telegram's own "pinned" service message.
+  4. **It survives `/new`**, so the reset line sat directly under a stale *"Draft bill · 2 lines ·
+     ₹6,118.00"* bar.
+  5. **With two drafts open it tracked the wrong one**, silently re-pinning to a newer empty bill.
+  6. `"1 lines"` (D174).
+- **What decides it.** The reply text already carries the running total on every amendment, in the
+  owner's own language, from the tool's own `display` string. The pin duplicates that and adds six
+  failure modes — and in a two-minute screen recording it is a permanent grey bar over the top of
+  the chat.
+- **Why the code stays.** Deleting it would leave this entry as an anecdote. A rejected feature that
+  is still runnable behind `KIRANA_PIN_DRAFT=1` is a measurement anyone can repeat, and the two
+  defects worth fixing if it were ever revived — the `/new` survival and the two-draft tracking —
+  are recorded here rather than rediscovered.
+
+### D173. The mid-turn text release is retired: the default is now "never"
+
+- **Context.** D122 held assistant text until the end of the turn and released it early on a turn
+  that had already run past `KIRANA_NARRATE_AFTER_S` (8 s), on the argument that on a slow turn any
+  sentence beats silence. That argument had never been measured.
+- **What the run measured, and it cuts both ways.** The release **fired on 13 of 41 turns** — p90
+  had risen from 9.2 s to 12.4 s, so 8 s was not the rare path it was designed against — and what it
+  released was precisely what D122 exists to suppress: *"15 items hain, cost/margin ke liye
+  **find_products** se pull karta hoon — **list_catalogue** mein wo fields nahi aate."* Meanwhile
+  the risk it insures against **did not occur once**: the typing indicator was continuously visible
+  from ~1.4 s to the reply on every model turn including a 20.8 s one, and the progress note names
+  the current step in the shop's own language — and, after D170, is taken down afterwards.
+- **Alternatives.** (a) Raise the threshold to ~20 s. (b) Default it off and keep the knob.
+  (c) Delete the mechanism.
+- **Why (b).** (a) is the worst of the three: the turns that would still cross a 20 s threshold are
+  the long multi-tool ones, which are exactly the turns with the most scratchpad to leak, so it
+  keeps the cost and loses most of the benefit. (c) throws away a mechanism whose measurement is of
+  *this* shop on *this* model — a slower model, or a shop where a turn routinely runs a minute,
+  would want it back, and `KIRANA_NARRATE_AFTER_S=8` restores it exactly.
+- **The reasoning stated plainly, because it is the general shape.** Two mechanisms already cover
+  "the owner thinks it died", and neither of them can leak a tool name, because neither of them
+  relays anything the model wrote. A third mechanism that covers the same risk *by* relaying what
+  the model wrote is strictly worse insurance. D122's held-by-default half stands unchanged and is
+  now the whole of the behaviour.
+- **Consequences.** `narrate_after_s` defaults to `-1.0`. Every turn speaks once, at the end. The
+  three tests that exercise the threshold's two ends still pass because they set it explicitly,
+  which is the point of a knob.
+
+### D174. Two small ones: `"1 lines"`, and the keyboard on a split reply
+
+- **`"1 lines"`.** `_draft_line` did `f"{line_count} lines"`, observed live as *"Draft bill · 1
+  lines · ₹285.00"*. `kirana.units.pluralise_pack` already holds this rule and already handles the
+  `count == 1` case; it is now called rather than re-implemented. The third copy of a rule is the
+  one that disagrees with the other two.
+- **F12, examined and left alone.** The report flags that `_offer_choices` attaches the keyboard to
+  `sink.last_message_id`, so on a reply long enough to split the buttons land on the second chunk
+  "while the question is in the first". The premise does not hold here: a question is written at the
+  *end* of a reply and `chunk()` splits on paragraph boundaries, so the question is in the last
+  piece. Independently of that, the last piece is the one directly above the composer — the message
+  the owner is looking at — which is where a keyboard belongs whatever the prose does. Choosing any
+  other piece would mean finding the question mark, which is reading the text to make a decision.
+  Pinned by a test with the assumption written into it, so the next reviewer can disagree knowingly.
+
+### D184. `get_preferences` returns a pre-rendered `says` sentence per setting — because guidance lost to this twice
+
+- **Context.** "Start a `/new` chat and show the shop still remembers" is the §6 recording's climax.
+  Two live runs asked *"mere standing preferences kya kya set hain?"* and got a config file back:
+  twelve raw snake_case keys, `default_brand_atta = AASH-ATTA-5KG` where a brand name belonged, and
+  `low_stock_alert = 1`. The `kirana-preferences` playbook had five bullets telling the model exactly
+  not to do that. It was rewritten after the first failure, and the second run produced a
+  **byte-for-byte identical** wrong answer.
+- **Decision.** Every setting now comes back with a `says` field — *"When you just say atta, it means
+  Aashirvaad Whole Wheat Atta 5kg."*, *"Payments are taken as UPI unless you say otherwise."* — plus
+  `read_back.owner_set` / `read_back.shop_setup`, the same sentences split by whether the owner chose
+  the row or the shop was seeded with it. `set_preference` returns the same sentence for its
+  confirmation, so the confirmation and the later recall cannot be two different phrasings of one
+  setting.
+- **Why guidance failed, which is the part worth keeping.** Reading a preference back correctly
+  requires *transforming* the datum: key to sentence, SKU code to product name, `"1"` to "I'll flag
+  anything running low". One of those transformations needed a **second tool call**
+  (`find_products`) in the middle of composing a reply. That is precisely where a rule loses to the
+  pressure of the turn. It is also exactly why `money()` returns `display`: a tool that hands back
+  `5600` and trusts the model to write `₹56.00` will eventually be quoted as "5600". `says` is
+  `display` one domain over, and the join it does is one indexed lookup the tool was already
+  positioned to make.
+- **Alternatives rejected.**
+  - *(a) A third rewrite of the playbook.* Two identical failures is evidence, not noise. A third
+    attempt with no new mechanism is a hope.
+  - *(b) Drop `key` and `value` from the result.* They are what `set_preference` takes; removing them
+    would force a second lookup to change a setting. Kept, and demoted in the description the same
+    way `paise` is.
+  - *(c) Have the harness render the sentence.* It would work and it would be in the wrong place:
+    the catalogue join belongs to the layer that owns the database, and the harness would need a
+    second copy of the SKU lookup.
+  - *(d) Pre-render the whole reply.* Refused, and the line is stated in `TOOLS.md`: a tool
+    pre-renders a **phrase** only when the datum has no human form except the one the tool computes.
+    Money `display`, quantity `qty_display` and `says` are the whole list. Composing them into
+    something a shopkeeper wants to read is the model's job, and moving that here is the "model as
+    passenger" failure the brief names.
+- **Consequences.** Six tests, including one asserting the `set_preference` confirmation and the
+  `get_preferences` recall are the *same string*, and one asserting a setting pointing at a delisted
+  SKU says it is not being applied rather than going silent — silence there reads as "no default",
+  which is a different fact. A `note_*` row deliberately gets **no** `says`: a note is quoted as
+  "you told me…", which is the model's framing to choose, not the tool's.
+
+### D185. The short-stock labels are built from whether the line already exists
+
+- **Context.** `INSUFFICIENT_STOCK` shipped a static second label, *"Leave it off the bill"*. Live,
+  on *"actually make it 500 maggi"* against a line already holding 6, the model wrote *"Bill 100
+  instead, or leave Maggi as is (6)?"* and the button underneath read *"Leave it off the bill"* — a
+  different and destructive action, replayed on a tap as the owner's own words. The model rescued it
+  by writing better prose than the tool gave it; that was luck.
+- **Decision.** `_short_stock_choices(product, billable, current)`. When the line pre-exists the
+  second label is *"Leave it at 6 packets"*, the message gains the clause *"The line is at 6 packets
+  now and this would take it to 500 packets"*, the `next_step` matches, and `details` gains
+  `already_on_bill_base` / `already_on_bill_display` — **absent**, not null, when the line is new, so
+  the model reads "is this an amendment?" off the presence of a key.
+- **Why the set is sometimes empty.** Three cases have no honest pair to offer: nothing can be
+  billed at all; the line is already at the maximum, so "bill that instead" and "leave it" are one
+  option written twice; and the line already exceeds what is on the shelf, where "leave it as it is"
+  would be offering a state the finalize guard will refuse. No keyboard means the composer, which
+  always works.
+- **Why it generalises.** This is D178's rule (3) — *a label must mean the same thing standing
+  alone* — applied to **context** rather than to wording. The same refusal raised from two
+  situations is two different questions, and a label authored for one of them is wrong in the other.
+  The re-audit that produced D178 checked wording across every `owner_choices` site; it did not
+  check *situations*, and that is what the second live run found.
+- **Consequences.** `OVERSELL_REFUSED` keeps *"Take it off the bill"*, and the difference from
+  *"Leave it off the bill"* is not dialect: at finalize the line **is** on the bill, at draft time it
+  is not yet, and there is no "leave it as is" at finalize because as-is is exactly what the guard
+  refused.
+
+### D186. `add_product`'s `required` stays shorter than what it enforces, and the guidance is keyed off the longer list
+
+- **Context.** The schema requires four fields; the body hard-refuses without two more — `hsn_code`,
+  and one of `pack_size` / `sold_by`. The playbook's "ask for all four at once" was written from
+  `required`. A live run asked for four, got them, hit `HSN_REQUIRED`, asked again, hit the pack-size
+  refusal, asked a third time: **four owner turns to add one product**, and the pack size had been in
+  his first word ("Colgate Strong Teeth **100g**"). F3, re-broken by a different mechanism.
+- **Decision.** Do **not** promote `hsn_code` into `required`. Introduce
+  `inventory.ADD_PRODUCT_MUST_HAVE`, **generate the tool description from it**, and key the playbook
+  to the description rather than to `required`.
+- **Why not just add it to `required`, which is the obvious fix.** `required` is a *shape* check run
+  by `dispatch`, and `dispatch` has no catalogue access. The `HSN_REQUIRED` refusal's whole value is
+  that it comes back with HSN codes items in this shop already carry and which item each comes from —
+  it lets the owner *recognise* instead of *recall*, and it is what stops an HSN being invented.
+  Promoting the field would replace that with "missing required argument(s): hsn_code", trading a
+  grounding guard for an error message. The same argument covers `pack_size` | `sold_by`: it is an
+  either/or, which `required` cannot express at all.
+- **Consequences.** The two lists are now different *on purpose* and a test asserts `required` is a
+  strict subset, with the failure message explaining what would have been lost if it caught up. A
+  parametrized test drives the real tool with each must-have removed in turn, so the constant is
+  checked against **behaviour** rather than against another string — which is what `required` was
+  informally being used for. The playbook also now says to subtract what the owner has already typed,
+  because the pack size was in the name.
+
+### D187. `list_catalogue`'s category counts are a navigation aid, and the doc now says which
+
+- **Context.** A live reviewer read `TOOLS.md` as promising per-category counts in the answer and
+  found none in a fifteen-row listing.
+- **Decision.** The counts are returned and always were; nothing was added. The result gains
+  `_categories_are_for`, and `TOOLS.md` says the menu is for narrowing a multi-page catalogue and for
+  naming the real categories inside a refusal.
+- **Why not make the model recite them.** A category breakdown of a complete list the owner is
+  already looking at is noise. The live run listed all fifteen rows without the counts and was right
+  to. The defect was the document implying otherwise, so the document changed.
+
+### D188. The tool-name and SKU-code leak cannot be closed from the skill layer, and saying so is the decision
+
+- **Context.** Across two live runs the agent named tools and machine identifiers in messages to the
+  owner: *"cost/margin ke liye **find_products** se pull karta hoon"*, *"**receive_stock** se delivery
+  aane par bata dena"*, `COLGAT-STRONG-TEETH`, `default_payment_mode`. The voice block forbidding
+  exactly this is in all six playbooks (D146, D157).
+- **Decision.** Fix structurally the one sub-case where the tool layer was *causing* it, state
+  plainly that the rest is not a skill-layer problem, and hand it to the prompt.
+- **The structural half.** The leak is worst where the tool gave the model no human alternative.
+  `default_payment_mode` and `default_brand_atta = AASH-ATTA-5KG` were leaked because the tool
+  returned nothing else to say — that is D184, and it is now fixed at the source. Where the tool
+  already returns a `name` beside the `sku_code`, the model has the alternative and chose the code:
+  that is a composition choice, and no return shape prevents it.
+- **Why the skill layer cannot close the rest.** A skill file is read **once**, when the skill is
+  loaded. The tool definitions — including every tool's name — are re-sent on **every** turn. A rule
+  that must be applied to every sentence, competing on each turn against text that is re-read on
+  every turn, is in the wrong document. D157 already recorded that a rule read once at conversation
+  start loses to the pressure of the turn, and proposed the playbook paragraph as the fix; round two
+  shows the playbook paragraph losing too. The only text re-read on every turn is the system prompt,
+  which is `src/kirana/agent/*` — not this band. **Routed, not fixed.**
+- **What was changed anyway, and its confidence.** The voice block now carries the three real leaked
+  sentences as counter-examples, with what each should have said. This is a different *mechanism* —
+  exemplar rather than rule — not a third rephrasing of the same one, which is why it was worth
+  doing. It is still low confidence, and it is not offered as the fix.
+- **Rejected.** A seventh "voice" skill: the coordinator ruled it out, and it would fail for the same
+  reason — one more document read once. Reordering the block to the top of each file: no evidence
+  position matters within a single context block, and an unevidenced change to six files is noise
+  that would later be mistaken for a fix that was tried.
