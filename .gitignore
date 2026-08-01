@@ -1,0 +1,25 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Runtime data — the store DB is durable but machine-local
+data/*.db
+data/*.db-wal
+data/*.db-shm
+artifacts/
+
+# OS / editor
+.DS_Store
+*.swp
+
+# Claude Code local settings
+.claude/settings.local.json

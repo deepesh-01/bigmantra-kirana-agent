@@ -1,0 +1,35 @@
+[project]
+name = "kirana-agent"
+version = "0.1.0"
+description = "Telegram-only conversational agent that runs an Indian kirana store end to end"
+requires-python = ">=3.12"
+dependencies = [
+    "claude-agent-sdk>=0.1.0",
+    "python-telegram-bot>=21.0",
+    "reportlab>=4.2",
+    "python-pptx>=1.0",
+    "matplotlib>=3.9",
+    "python-dotenv>=1.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kirana"]
