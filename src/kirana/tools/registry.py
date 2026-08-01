@@ -35,7 +35,7 @@ from ..db import read_only
 from .common import translate_db_error
 from .context import ToolContext
 from .envelope import RefusalCode, ToolResult, refuse, to_mcp
-from .idempotency import derive_key, run_idempotent
+from .idempotency import derive_key, run_idempotent, scope_for
 
 __all__ = ["REGISTRY", "ToolSpec", "dispatch", "register", "specs_for_skill"]
 
@@ -98,6 +98,9 @@ def dispatch(ctx: ToolContext, name: str, args: dict[str, Any] | None = None) ->
             next_steps=["Ask the owner for the missing detail rather than assuming one."],
         )
 
+    # Popped before anything else sees it, so an invented `idempotency_key`
+    # cannot reach the tool function or the argument fingerprint even on the
+    # paths below that go on to refuse it.
     explicit_key = args.pop("idempotency_key", None)
     conn = ctx.connection()
 
@@ -108,6 +111,35 @@ def dispatch(ctx: ToolContext, name: str, args: dict[str, Any] | None = None) ->
         if not spec.mutating:
             with read_only(conn):
                 return body(conn)
+
+        # Positional keying only applies inside a turn scope. The harness opens
+        # one; this makes every other entry point — a CLI, a job, a test driving
+        # dispatch — get the same discipline instead of silently falling back to
+        # argument-fingerprint keys, which a re-worded re-run defeats. No-op when
+        # the harness already owns the scope. See ToolContext.ensure_turn_scope.
+        ctx.ensure_turn_scope()
+
+        if explicit_key is not None and scope_for(ctx.turn_key) is not None:
+            # Inside a turn, replay protection is the transport's and is already
+            # correct; an explicit key here can only be one the model invented,
+            # since no tool schema advertises the argument and the in-process MCP
+            # path does no JSON-Schema validation. Refused rather than dropped:
+            # dropping would run the call under the right key and teach the model
+            # that inventing arguments works. `run_idempotent` refuses the same
+            # thing independently — this is the earlier of two guards, not the
+            # only one, and it fires before the transaction opens.
+            return refuse(
+                name, RefusalCode.INVALID_ARGUMENT,
+                "That call carried an idempotency key. Replay protection belongs to "
+                "the transport, not to a tool argument, so the call was not run and "
+                "nothing was changed.",
+                details={"tool": name, "rejected_key": str(explicit_key),
+                         "turn_key": ctx.turn_key},
+                next_steps=[
+                    "Call the tool again with its documented arguments only.",
+                    "Do not pass an idempotency_key; it is not in any tool's schema.",
+                ],
+            )
 
         key = explicit_key or derive_key(ctx.turn_key, name, args)
         ctx.current_idempotency_key = key

@@ -78,7 +78,7 @@ and all correct on the day they were written; the day the owner changes a price
 they become confidently wrong and nothing fails.
 `TestSkillFilesCarryNoCatalogueFacts` now greps every playbook for a money
 figure or a slab percentage sitting next to a word the real catalogue answers
-to. See D69.
+to. See D120.
 
 | skill | tools | boundary |
 |---|---|---|
@@ -278,50 +278,90 @@ that they never collapse into one code.
 
 ---
 
-## 4. Idempotency
+## 4. Idempotency, from the tool layer's side
+
+**The mechanism is documented once, in `docs/HARNESS.md` §4**, which covers both
+defences — the transport claim and the tool-layer keys — and states the
+guarantee. This section is only what the *tool surface* contributes, and it does
+not restate the design. Two documents describing one mechanism is how they end
+up describing two.
+
+> **Rewritten after audit #2.** The version of this section that stood here was
+> wrong on every point below, and wrong in the direction that matters: it
+> promised more than the code delivered. It said the key was
+> `"<turn_key>#<tool_name>#<sha256(canonical args)>"`, that "the model never sees
+> a key and cannot supply one", and that collapsing two identical calls was a
+> cost we had accepted. The first is superseded, the second was falsified, and
+> the third turned out not to be a cost at all.
 
 `ToolContext.turn_key` is set by the transport from the Telegram update id
-(`tg:<chat_id>:<update_id>`). The tool layer derives the per-call key:
+(`tg:<chat_id>:<update_id>`). Inside a turn scope the per-call key is
+**positional** — `"<turn_key>#<tool_name>#n<ordinal>"` — so the Nth call of a
+tool in a turn has the same key on the original and on any re-run, *however
+differently the model phrases the arguments the second time*. Argument hashing
+did not have that property, because the arguments come from a sampling model:
+`"50 packets"` and `"50"` are the same delivery and hashed differently, and the
+shelf moved twice.
 
-```
-key = "<turn_key>#<tool_name>#<sha256(canonical args)[:16]>"
-```
+Three consequences land on this surface.
 
-**The model never sees a key and cannot supply one** — a test asserts no tool
-schema has an `idempotency_key` property. A model-minted key is not replay
-protection, because a retrying model would simply mint a fresh one.
+**A model-supplied `idempotency_key` is refused, not preferred.** No tool schema
+advertises the property and a test asserts it — but *not advertised* is not *not
+accepted*: the in-process MCP path does no JSON-Schema validation, so a guessed
+argument used to be honoured over the derived key. Inside a turn it is now
+refused twice over, once in `registry.dispatch` before the transaction opens and
+once in `run_idempotent`. Refused rather than silently dropped: dropping would
+run the call under the correct key and teach the model that inventing arguments
+works. Outside a turn the explicit path stays open, because a scheduled job or a
+CLI has no transport key to use instead — and that is exactly who it is for.
 
-*Why the argument fingerprint and not a call counter.* A counter must be reset
-exactly once per turn; if the transport ever forgets, replay protection silently
-disappears. The fingerprint needs no coordination, survives a process restart,
-and is robust to the model reordering its calls between the original and the
-replay.
+**`begin_turn` is the turn boundary for keys, not just for the key's prefix.**
+Positional keying only applies inside a scope, and `AgentRuntime` was the only
+thing that opened one; anything reaching `dispatch` directly fell back to
+fingerprint keying and the double-apply came back. `ToolContext.begin_turn` now
+closes any scope it owned and `dispatch` opens one if nobody else has, so the
+next entry point somebody writes gets the discipline without knowing to ask for
+it. It *arms* rather than *opens* because the runtime opens its own scope for the
+same key immediately after calling `begin_turn`, and a duplicate raises — the
+harness keeps ownership where it was already correct.
 
-*The cost of that choice.* Two **deliberately identical** mutating calls in one
-turn collapse into one. That is the safe direction for a till, and the tools
-that might want repetition (`receive_stock`, `add_bill_lines`) take lists, so
-the repetition belongs inside one call. The one visible edge is `open_bill`
-twice with no arguments in a single message, which returns the same draft with
-`replayed: true`.
+**Two deliberately identical calls in one message now both run.** The previous
+design collapsed them and this document called that "the safe direction for a
+till". It was the *forced* direction, not the safe one: with the payload inside
+the key there was no way to tell a redelivery from a repetition. Positional
+keying can, and `open_bill` twice in one message is now two drafts — which is
+what two customers at a counter actually means.
 
-*Same key, different payload.* On the derived path this is impossible: the
-payload is inside the key. It is reachable on the **explicit** path, where a
-scheduled job, a CLI or a test passes `idempotency_key` itself. That is a client
-bug or a collision, not a redelivery, and it is refused with
-`IDEMPOTENCY_KEY_REUSED`. We deliberately **do not** return the stored result:
-it answers a different question, and handing it back would report success for
-work that was never done. Fail closed, and tell the model to re-read state
-before saying anything to the owner.
+Unchanged, and still the tool layer's:
 
 *Only successes are recorded.* A structured refusal leaves no effect, so it
 releases the key. This is what lets the confirmation handshake work: "sell below
 cost?" refuses, the owner says yes, and the retry proceeds instead of being
-answered with the stored refusal.
+answered with the stored refusal. (§3 covers the *other* reason a retry may
+still be refused — the token itself is single-use and turn-bound.)
 
 *Defence in depth.* The derived key is also stamped onto `stock_receipts`,
 `payments`, `bills`, `khata_entries`, `day_closures` and `artifacts`, each of
 which has its own `UNIQUE idempotency_key`. A redelivery collides on the row
 itself even if the central table were bypassed.
+
+### What is *not* claimed
+
+Repeated here rather than left in `HARNESS.md`, because the failure mode both
+audits found was documentation promising more than the code:
+
+- **A re-run is not a faithful replay.** If the model's second pass differs, the
+  reworded call is *refused* rather than answered with the stored result. The
+  books stay right; the reply becomes "that message was already processed, here
+  is where things stand", not a re-enactment. That is a deliberate choice —
+  handing back a result that answers a different question would report success
+  for work never done — but it is a weaker promise than "replay", and calling it
+  replay would be the same overclaim again.
+- **Ordinals are per process.** The scope lives in memory; the *effects* are
+  durable. A process that dies mid-turn does not get to re-run at all (the
+  transport claim sees it), which is what keeps the two halves consistent.
+- **Outside a turn, keying is only as stable as the arguments.** The key carries
+  `#h` instead of `#n` so this is legible in the table rather than assumed.
 
 ---
 
@@ -336,7 +376,7 @@ the model. A test asserts no refusal path reachable by the suite has empty
 unit. A packeted item is counted in packets — *"only 50 packets (70 g each) in
 stock, and the line asks for 100000 packets"* — and a loose item in kg or g.
 `say_qty()` is the single formatter; `format_base` survives only for things that
-are not stock levels (a pack size, a pricing basis, a loose remainder). See D63:
+are not stock levels (a pack size, a pricing basis, a loose remainder). See D114:
 this was a real defect, found by driving the oversell scenario by hand, and the
 regression test is a sweep rather than a spot-check.
 
@@ -636,7 +676,7 @@ default.
 what each one does. The list is short because a preference that cannot change
 anything is worse than none: `round_off_invoice_total` was seeded and exposed
 until we noticed `bills` has `CHECK (total_payable_paise % 100 = 0)`, making a
-non-rounded total unrepresentable. It is deleted rather than enabled — see D64.
+non-rounded total unrepresentable. It is deleted rather than enabled — see D115.
 The namespace is closed on purpose, with two openings: `default_brand_<word>`
 (the value must resolve to a real SKU — refused with candidates otherwise) and
 `note_<word>` for free text under 500 characters. Without that boundary the model
@@ -666,7 +706,7 @@ picks up on Fridays". It is to keep the two kinds of row apart at the source:
 `prefs()` excludes `note_*` outright, so no consumer can render one as a shop
 fact by forgetting to filter — a filter every caller has to remember is a filter
 one caller will forget. The `description` column records the turn that produced
-the note, so a row traces back to a message. See D67.
+the note, so a row traces back to a message. See D118.
 
 Format validation is **not** duplicated here: a malformed GSTIN is refused by the
 schema's GLOB CHECK. A validation rule written twice is a validation rule that
@@ -722,14 +762,17 @@ format — if that trade ever changes they work unmodified with the built-in
 | partial success in `add_bill_lines` | leaves the model guessing what is on the draft |
 | a boolean `below_cost_ack` with no token | the model can set it before anyone was asked |
 | requiring the model to echo the loss amount instead of a token | brittle if the price legitimately moves; the MAC binds the same fields more cleanly |
-| ~~a database table for confirmation nonces~~ — **reversed, D65** | the original objection was "needs a migration and leaks state across turns". The migration is cheap; and *leaking exactly one fact across turns* — this token was issued in turn X and has not been spent — is the whole point. A stateless MAC can know neither |
+| ~~a database table for confirmation nonces~~ — **reversed, D116** | the original objection was "needs a migration and leaks state across turns". The migration is cheap; and *leaking exactly one fact across turns* — this token was issued in turn X and has not been spent — is the whole point. A stateless MAC can know neither |
 | relying on the payload's own figures to make a token self-invalidate | works for overpayment and credit limit (both carry `balance_paise`) and not for a stock write-off, which has no such state. Safety by coincidence is not a design |
 | requiring the model to pass "I asked the owner: true" | the same prompt-trust failure as a boolean ack, one level up |
 | requiring the model to echo the owner's reply text back into the tool | the model writes both sides of that; it proves nothing a tool can check |
 | a `reopen_day` tool so `close_day` needs no confirmation | makes the books rewritable to avoid asking one question. The one-way door is the correct behaviour; the fix is to knock |
 | a token on `discard_draft` too, for symmetry | a draft has no serial, no stock movement and no legal existence. A token that guards nothing teaches the model that tokens guard nothing |
-| model-supplied idempotency keys | a retrying model mints a fresh one and double-bills |
-| a per-turn call counter for keys | must be reset exactly once per turn; if the transport forgets, protection vanishes silently |
+| model-supplied idempotency keys | a retrying model mints a fresh one and double-bills. Refused inside a turn, in two places |
+| *silently dropping* a model-supplied key instead of refusing it | the call would run correctly under the derived key and the model would learn that inventing arguments works |
+| ~~a per-turn call counter for keys~~ — **reversed, harness D53** | rejected as "must be reset exactly once per turn; if the transport forgets, protection vanishes silently". Both halves were answered: the reset is a `with` block, and forgetting degrades to fingerprint keying marked `#h` rather than to nothing |
+| argument-fingerprint keys | the arguments come from a sampling model; `"50 packets"` and `"50"` are one delivery and two keys |
+| `ToolContext.begin_turn` opening the scope eagerly | `AgentRuntime` opens its own for the same key straight afterwards, and a duplicate raises. Arm at `begin_turn`, open at first dispatch |
 | returning the stored result on same-key-different-payload | reports success for work that was never done |
 | recording refusals in `idempotency_keys` | blocks the confirmation retry, which is the whole point of the handshake |
 | one `close_day` that also answers "today's sales?" | asking would lock the books |
@@ -739,13 +782,13 @@ format — if that trade ever changes they work unmodified with the built-in
 | async tools on a thread pool | multiplies connections to hide latency that does not exist; `BEGIN IMMEDIATE` is per connection |
 | `db.get_connection()` for the tool layer | it ignores its `path` argument after the first call per thread |
 | plain attributes for `turn_key` | two concurrent turns on one context would swap keys |
-| `format_base` for stock levels | renders packets as kilograms: "only 3.5 kg of Maggi" (D63) |
+| `format_base` for stock levels | renders packets as kilograms: "only 3.5 kg of Maggi" (D114) |
 | letting the model convert base units to packets | unit conversion in the model is the same mistake as money arithmetic |
-| relaxing `total_payable_paise % 100 = 0` to make a preference meaningful | inverts which one is load-bearing (D64) |
-| dropping `note_*` altogether to stop it laundering prices | the owner really does say "remember that". Removing the capability to fix an attribution bug is the wrong trade (D67) |
+| relaxing `total_payable_paise % 100 = 0` to make a preference meaningful | inverts which one is load-bearing (D115) |
+| dropping `note_*` altogether to stop it laundering prices | the owner really does say "remember that". Removing the capability to fix an attribution bug is the wrong trade (D118) |
 | keeping `note_*` in `prefs()` and filtering it at each render site | one caller will forget. The exclusion belongs at the source |
 | a content filter refusing a `note_*` value containing "₹" or "%" | brittle and wrong-headed: "Ramesh usually takes about ₹500 of stock" is a legitimate note. The problem was never the text, it was the attribution |
-| worked examples in skill files using the real seeded prices | correct on the day written, silently wrong the day the owner changes a price — and a skill body is a tool result, so the model will quote it (D69) |
+| worked examples in skill files using the real seeded prices | correct on the day written, silently wrong the day the owner changes a price — and a skill body is a tool result, so the model will quote it (D120) |
 
 ---
 

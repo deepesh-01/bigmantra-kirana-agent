@@ -1090,6 +1090,64 @@ someone can see what was believed and when it stopped being true.
   items are already there" advice on the next line — to something the shop
   genuinely does not stock.
 
+### D121. The tool layer's half of the idempotency rework — refuse, and arm the scope
+
+- **Context.** Harness D53 replaced argument-fingerprint keys with positional
+  ones (`<turn_key>#<tool>#n<ordinal>`), because the arguments come from a
+  sampling model and `"50 packets"` / `"50"` are one delivery with two hashes.
+  Two ends of that change land in files this layer owns, and one of them is the
+  reason it is written up separately rather than folded into D53.
+- **Refuse a model-supplied key; do not drop it.** `registry.dispatch` accepted
+  an explicit `idempotency_key` and *preferred* it over the derived one. No tool
+  schema advertises the argument, and a test asserts that — but the in-process
+  MCP path does no JSON-Schema validation, so "not advertised" was never "not
+  accepted". The routed request was to drop it on the floor inside a turn. We
+  refuse instead: dropping runs the call under the correct positional key, so
+  the books stay right *and* the model is quietly told that inventing an
+  argument worked. It is the same outcome `run_idempotent` already produces, one
+  layer earlier and before the transaction opens, which makes it two independent
+  guards rather than one guard and one silent correction. Outside a turn the
+  explicit path is untouched: a scheduled job or a CLI has no transport key to
+  use instead, and that is who it was always for.
+- **Arm the scope at `begin_turn`, open it at first dispatch.** The strong keying
+  only applies inside `turn_scope`, which `AgentRuntime` opens — so anything
+  reaching `dispatch` directly still got fingerprint keying and the old
+  double-apply. Not a live hole, since production goes through the runtime, but
+  a footgun aimed at whoever writes the next entry point.
+  - **Alternatives.** (a) Leave it; document the boundary. (b) `begin_turn` opens
+    a `turn_scope` eagerly. (c) `begin_turn` arms; `dispatch` opens if nobody
+    else has. (d) `dispatch` opens a scope per call.
+  - **Why (c).** (b) is what was asked for and it cannot work: `AgentRuntime`
+    calls `begin_turn(turn_key)` and *then* opens `turn_scope(turn_key)` itself,
+    and `turn_scope` raises on a duplicate key — so eager opening would break the
+    one caller that was already correct, and fixing that means editing
+    `runtime.py` or `idempotency.py`, neither of which this pass owns. (d) gives
+    every call ordinal 0 and every call of one tool the same key. (c) gives the
+    identical guarantee with no cross-file conflict: `begin_turn` closes whatever
+    scope this context owned, and `ensure_turn_scope` — called by `dispatch`
+    before it derives a key — opens one only when `scope_for(turn_key)` is empty.
+    The harness keeps ownership exactly where it had it.
+- **The leak that fell out of it.** Scopes live in a module-level dict keyed by
+  `turn_key`, and the concurrency tests call `begin_turn` from worker threads. A
+  thread-local record of "the scope I opened" would leave those in the registry
+  for the life of the process, and a later turn reusing that key would find a
+  stale scope, decline to open its own and continue its ordinals — divergent keys
+  for a reason nobody would ever find. `ToolContext` therefore keeps its open
+  scopes in a lock-guarded dict by thread id, and `close()` releases all of them.
+- **Consequences, including one refund.** Two *deliberately identical* mutating
+  calls in one message no longer collapse. D53's predecessor recorded that
+  collapse as an accepted cost and called it "the safe direction for a till"; it
+  was the **forced** direction — with the payload inside the key there was no way
+  to tell a redelivery from a repetition. `open_bill` twice in one message is now
+  two drafts, which is what two customers at a counter means.
+  `TOOLS.md` §4 was rewritten to point at `HARNESS.md` §4 for the mechanism and
+  to carry only the tool-surface consequences, because the previous §4 described
+  a mechanism that no longer existed and did so in the direction that has now
+  been the most serious finding in two consecutive audits: **claiming more than
+  the code delivers.** Its "what is not claimed" list is repeated there rather
+  than referenced, so a reader of one document cannot miss it — in particular
+  that a re-run is *not* a faithful replay.
+
 ---
 
 ## Harness layer (2026-08-01)

@@ -15,9 +15,16 @@ from here and nothing else::
     ctx.begin_turn(f"tg:{chat_id}:{update.update_id}", owner_id=...)
 
 ``begin_turn`` is the only per-message call, and it is what makes idempotency
-work: the turn key is derived from the Telegram update id by the transport, so
-a redelivered update produces the same key and the effect is not applied twice.
-The model never sees a key and cannot mint one.
+work: the turn key is derived from the Telegram update id by the transport, and
+the mutating calls inside a turn are numbered against it, so a redelivered update
+produces the same keys and the effects are not applied twice — even if the model
+words itself differently on the second pass. It is also the turn boundary for the
+counter itself: ``begin_turn`` releases the previous turn's scope, so a counter
+cannot outlive the turn it counts.
+
+No tool schema advertises ``idempotency_key``, and a key the model supplies
+anyway is refused rather than honoured. Replay protection is the transport's to
+set. Full account in ``docs/HARNESS.md`` §4.
 
 Skills, in the order a request usually touches them:
 

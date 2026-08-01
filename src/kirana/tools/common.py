@@ -416,8 +416,8 @@ _DB_RULES: tuple[tuple[str, RefusalCode, str, tuple[str, ...]], ...] = (
      "letter Z, and a checksum character — e.g. 27AAAAA0000A1Z5. An invoice carrying "
      "a malformed one is not a valid tax invoice, which is why this is refused rather "
      "than saved."),
-     ("Read the GSTIN back to the owner character by character and ask them to "
-      "confirm it.",
+     (("Read the GSTIN back to the owner character by character and ask them to "
+       "confirm it."),
       "Do not pad, reformat or guess at the missing characters.")),
     (r"pref_key <> 'shop_state_code'",
      RefusalCode.INVALID_ARGUMENT,
@@ -439,8 +439,8 @@ _DB_RULES: tuple[tuple[str, RefusalCode, str, tuple[str, ...]], ...] = (
      ("That preference is supposed to point at a product and the sku_code it names is "
      "not in the catalogue, so the default would silently do nothing every time the "
      "owner used the word."),
-     ("Resolve the product with find_products and set the preference to its exact "
-      "sku_code.",)),
+     (("Resolve the product with find_products and set the preference to its exact "
+       "sku_code."),)),
     (r"sell_price_paise <= mrp_paise|unit_price_paise <= mrp_paise_snapshot",
      RefusalCode.ABOVE_MRP,
      ("The selling price would be above MRP. Selling above MRP is an offence under "

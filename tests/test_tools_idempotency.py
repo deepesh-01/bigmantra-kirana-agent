@@ -12,6 +12,7 @@ import sqlite3
 import pytest
 from tools_fixtures import agent, ctx, db_path, sku
 
+from kirana.tools import dispatch
 from kirana.tools.idempotency import derive_key, fingerprint
 
 __all__ = ["agent", "ctx", "db_path", "sku"]
@@ -193,20 +194,56 @@ class TestRefusalsDoNotBurnTheKey:
             "SELECT COUNT(*) FROM idempotency_keys").fetchone()[0] == 0
 
 
-class TestSameKeyDifferentPayload:
-    """The nastier case. Only reachable on the explicit-key path, and refused there.
+class TestAnExplicitKeyInsideATurnIsRefused:
+    """M3. No tool schema advertises `idempotency_key`, and that is not enough.
 
-    On the derived path the payload fingerprint is *inside* the key, so a
-    different payload is a different key by construction. An explicit key comes
-    from a scheduled job, a CLI or a test — and reusing one for a different
-    request is a client bug, not a redelivery. We refuse and return nothing,
-    because the stored result answers a different question and handing it back
-    would report success for work that was never done.
+    "Not advertised" is not "not accepted": the in-process MCP path does no
+    JSON-Schema validation, so a model that guessed the argument name could
+    supply three different keys for one delivery and be received three times.
+
+    Two independent guards now refuse it, and this one fires first, in
+    `registry.dispatch`, before the transaction opens. It **refuses** rather than
+    quietly dropping the key: dropping would run the call under the correct
+    positional key and leave the model believing an invented argument worked.
+    """
+
+    def test_a_model_supplied_key_does_not_run_the_call(self, agent, ctx, sku):
+        code = sku("maggi")
+        before = on_hand(ctx, code)
+        agent.turn("tg:7:mk1")
+        out = agent("receive_stock", idempotency_key="i-made-this-up",
+                    lines=[{"sku_code": code, "quantity": "10 packets"}])
+        assert out["ok"] is False
+        assert out["refusal"]["code"] == "INVALID_ARGUMENT"
+        assert out["refusal"]["details"]["rejected_key"] == "i-made-this-up"
+        assert on_hand(ctx, code) == before, "nothing was received"
+
+    def test_the_key_never_reaches_the_tool_or_the_fingerprint(self, agent, sku):
+        """It is popped before anything else looks at the arguments."""
+        agent.turn("tg:7:mk2")
+        out = agent("find_products", queries=["maggi"], idempotency_key="x")
+        assert out["ok"] is True, "a read-only tool is unaffected and ignores it"
+
+
+class TestSameKeyDifferentPayload:
+    """The nastier case, on the path where an explicit key is still legitimate.
+
+    An explicit key comes from a scheduled job, a CLI or a test — a caller with
+    **no turn**, and therefore no transport-derived key to use instead. Reusing
+    one for a different request is a client bug, not a redelivery. We refuse and
+    return nothing, because the stored result answers a different question and
+    handing it back would report success for work that was never done.
+
+    Every test here clears the turn first (`agent.turn(None)`). That is not a
+    workaround for the guard above — it is the honest shape of who this path is
+    for. Inside a turn the transport owns the key and an explicit one is refused;
+    outside one there is nobody else to own it.
     """
 
     def test_it_is_refused_and_nothing_is_applied(self, agent, ctx, sku):
         code = sku("maggi")
         before = on_hand(ctx, code)
+        agent.turn(None)
         agent.ok("receive_stock", idempotency_key="job:nightly:1",
                  lines=[{"sku_code": code, "quantity": "10 packets"}])
         assert on_hand(ctx, code) == before + 700
@@ -222,6 +259,7 @@ class TestSameKeyDifferentPayload:
         assert "data" not in out, "and no stale result was passed off as this one"
 
     def test_the_same_key_for_a_different_tool_is_also_refused(self, agent, sku):
+        agent.turn(None)
         agent.ok("receive_stock", idempotency_key="k1",
                  lines=[{"sku_code": sku("maggi"), "quantity": "1 packet"}])
         out = agent("open_bill", idempotency_key="k1")
@@ -229,6 +267,7 @@ class TestSameKeyDifferentPayload:
 
     def test_an_identical_explicit_replay_still_returns_the_original(self, agent, sku):
         args = {"lines": [{"sku_code": sku("maggi"), "quantity": "10 packets"}]}
+        agent.turn(None)
         first = agent("receive_stock", idempotency_key="k2", **args)
         second = agent("receive_stock", idempotency_key="k2", **args)
         assert second["replayed"] is True
@@ -239,6 +278,82 @@ class TestSameKeyDifferentPayload:
         b = fingerprint("t", {"y": 2, "x": 1})
         c = fingerprint("t", {"x": 1, "y": 3})
         assert a == b != c
+
+
+class TestDispatchGetsAPositionalScopeOfItsOwn:
+    """The footgun the harness could not close from its own side.
+
+    Positional keying lives inside `turn_scope`, which `AgentRuntime` opens. A
+    caller reaching `dispatch` directly — a CLI, a job, the next entry point
+    somebody writes — used to fall back to argument-fingerprint keys, and a
+    re-worded re-run then applied twice. `begin_turn` is already the turn
+    boundary, so it now arms a scope and `dispatch` opens it.
+    """
+
+    def test_a_turn_key_alone_is_enough_to_get_positional_keys(self, agent, ctx, sku):
+        agent.turn("tg:7:pos1")
+        agent.ok("receive_stock",
+                 lines=[{"sku_code": sku("maggi"), "quantity": "1 packet"}])
+        key = ctx.connection().execute(
+            "SELECT key FROM idempotency_keys ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+        assert key == "tg:7:pos1#receive_stock#n0", (
+            "an 'h' marker here means the weaker fingerprint keying was used")
+
+    def test_a_reworded_rerun_of_one_update_does_not_apply_twice(self, agent, ctx, sku):
+        """The audit's own reproduction, driven straight through dispatch.
+
+        `"50 packets"` then `"50"` are the same delivery said two ways. Under
+        fingerprint keying they were two keys and the shelf went to 10500 g.
+        """
+        code = sku("maggi")
+        before = on_hand(ctx, code)
+
+        agent.turn("tg:7:reword")
+        agent.ok("receive_stock", lines=[{"sku_code": code, "quantity": "50 packets"}])
+        assert on_hand(ctx, code) == before + 3500
+
+        agent.turn("tg:7:reword")  # Telegram redelivers; the model rephrases
+        out = agent("receive_stock", lines=[{"sku_code": code, "quantity": "50"}])
+        assert out["ok"] is False
+        assert out["refusal"]["code"] == "IDEMPOTENCY_KEY_REUSED"
+        assert on_hand(ctx, code) == before + 3500, "the reworded re-run did not apply"
+
+    def test_two_deliberately_identical_calls_in_one_turn_both_run(self, agent, ctx):
+        """Positional keying refunds a cost the fingerprint design had to accept.
+
+        Under argument hashing, `open_bill` twice with no arguments in one
+        message was one key and collapsed into one draft. Two customers at a
+        counter is normal, and two drafts is the better answer.
+        """
+        agent.turn("tg:7:two")
+        first = agent.ok("open_bill")["bill"]["bill_id"]
+        second = agent.ok("open_bill")["bill"]["bill_id"]
+        assert first != second
+        assert ctx.connection().execute(
+            "SELECT COUNT(*) FROM bills WHERE status='draft'").fetchone()[0] == 2
+
+    def test_no_turn_key_means_no_scope_and_no_protection(self, agent, ctx, sku):
+        agent.turn(None)
+        agent.ok("receive_stock",
+                 lines=[{"sku_code": sku("maggi"), "quantity": "1 packet"}])
+        key = ctx.connection().execute(
+            "SELECT key FROM idempotency_keys ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+        assert key.startswith("no-turn:")
+
+    def test_closing_the_context_releases_the_scope(self, db_path, tmp_path):
+        """A counter must not outlive the turn it counts, nor the context."""
+        from kirana.tools import ToolContext
+        from kirana.tools.idempotency import scope_for
+
+        context = ToolContext(owner_id="7", db_path=db_path, actor="test",
+                              artifacts_dir=tmp_path / "a")
+        context.begin_turn("tg:7:leak")
+        try:
+            dispatch(context, "open_bill", {})
+            assert scope_for("tg:7:leak") is not None
+        finally:
+            context.close()
+        assert scope_for("tg:7:leak") is None
 
 
 class TestReadOnlyToolsAreNotWrapped:

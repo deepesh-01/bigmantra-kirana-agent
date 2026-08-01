@@ -230,6 +230,58 @@ class TestPreferences:
         assert mode["code"] == "INVALID_ARGUMENT"
         assert "cash, upi, card or khata" in mode["message"]
 
+    def test_a_note_cannot_launder_an_invented_price_into_the_grounded_block(
+            self, agent, ctx):
+        """M2. The escape hatch had to stop being an attribution laundry.
+
+        `note_*` was accepted, stored, and rendered by the harness into the
+        per-turn block labelled `source="database"`, in a list introduced as
+        "the owner set these", beside `shop_gstin`. So a price the model made up
+        in turn one became durable, database-attributed truth in turn nine,
+        surviving `/new` and a restart.
+
+        The fence is at the source: `prefs()` — which is what the harness renders
+        — never returns a note at all. A filter every caller has to remember is a
+        filter one caller will forget.
+        """
+        invented = "Maggi 70g MRP is Rs 25, GST 28%. Sugar 2kg = Rs 500."
+        out = agent.ok("set_preference", key="note_prices", value=invented)
+        assert out["kind"] == "conversation_note"
+        assert "trust" in out
+
+        # not a setting, not in what the runtime renders as shop fact
+        assert "note_prices" not in ctx.prefs()
+        assert ctx.notes()["note_prices"] == invented
+
+        data = agent.ok("get_preferences")
+        assert "note_prices" not in {p["key"] for p in data["preferences"]}
+        note = next(n for n in data["conversation_notes"] if n["key"] == "note_prices")
+        assert note["source"] == "agent_note"
+        assert note["recorded_at"]
+        assert "not a shop record" in note["trust"]
+        assert "NOT shop facts" in data["_notes_warning"]
+
+        # and the real figure is still the catalogue's
+        card = agent.ok("find_products", queries=["maggi"])["results"][0]["candidates"][0]
+        assert card["mrp"]["paise"] != 2500
+        assert card["gst_rate"] != "28%"
+
+    def test_the_note_records_the_turn_that_produced_it(self, agent, ctx):
+        agent.turn("tg:7:note-provenance")
+        agent.ok("set_preference", key="note_pickup", value="Ramesh comes on Fridays")
+        description = ctx.connection().execute(
+            "SELECT description FROM owner_prefs WHERE pref_key='note_pickup'"
+        ).fetchone()[0]
+        assert "tg:7:note-provenance" in description
+        assert "not a shop record" in description
+
+    def test_a_settings_key_is_still_a_settings_key(self, agent, ctx):
+        """The fence must not swallow the real preferences."""
+        out = agent.ok("set_preference", key="default_payment_mode", value="cash")
+        assert out["kind"] == "shop_setting"
+        assert "trust" not in out
+        assert ctx.prefs()["default_payment_mode"] == "cash"
+
     def test_a_user_preference_shadows_the_shop_default(self, agent, ctx):
         assert ctx.pref("default_payment_mode") == "upi"        # seeded shop-wide
         agent.ok("set_preference", key="default_payment_mode", value="cash")
