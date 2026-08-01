@@ -39,7 +39,7 @@ Not a working demo. Three things, in this order:
 
 ## The agent team
 
-Five subagents in `.claude/agents/`. Spawn them for the work they own rather than doing it inline:
+Six subagents in `.claude/agents/`. Spawn them for the work they own rather than doing it inline:
 
 - **kirana-domain-modeler** — schema, GST/HSN slabs, units, khata semantics. The "did they think
   about it" layer.
@@ -47,9 +47,14 @@ Five subagents in `.claude/agents/`. Spawn them for the work they own rather tha
 - **agent-harness-engineer** — Claude Agent SDK loop, Telegram transport, idempotency, concurrency.
 - **artifacts-engineer** — GST invoice PDF and PPTX analysis deck with real charts.
 - **adversarial-auditor** — tries to break all nine hard parts. Read-only. Run before every milestone.
+- **telegram-ux-critic** — drives the live bot through Telegram Web with the Kimi WebBridge and judges
+  the conversation as a shopkeeper experiences it: latency, silences, message shape, attachments, and
+  which Telegram affordances would remove friction. Needs the bot actually polling; console mode hides
+  everything it exists to evaluate.
 
 Order that works: domain-modeler → skills-tools-architect → harness-engineer → artifacts-engineer,
-with adversarial-auditor run at each checkpoint rather than once at the end.
+with adversarial-auditor run at each checkpoint rather than once at the end. telegram-ux-critic comes
+last, because it needs a running bot — but run it *before* the recording, not after.
 
 ## Working rules
 
