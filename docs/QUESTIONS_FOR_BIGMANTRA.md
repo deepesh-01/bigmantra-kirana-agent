@@ -83,6 +83,35 @@ because a kirana occasionally bills a customer registered in another state and
 retrofitting IGST later would reshape the schema. The task is intra-state only, so
 this is dead code today. **Worth demonstrating, or noise?**
 
+**Q10 — What is `put ₹500 on Ramesh's credit`, exactly?**
+Taken literally it is goods leaving on the book with no invoice cut, so we model it
+as a first-class `charge` entry in the khata ledger: no bill, no tender row,
+mandatory reason, its own idempotency key. **But that means ₹500 of stock walks out
+untracked** — no `bill_items`, so no stock decrement, no GST, no HSN line. The
+alternatives were (a) require a one-line bill, which forces a GST document for
+something the owner did not invoice, or (b) treat it as an opening-balance style
+adjustment. **Which do you mean — a pure ledger entry, or a bill that happens to be
+paid on credit?** If it is the latter the example message is misleading, because
+"put ₹500 on his credit" names an amount, not goods.
+
+**Q11 — Should a write-off need confirmation, or just a reason?**
+The brief's guardrail list says *"don't delete stock — confirm or refuse"*, so we
+made damage / expiry / negative stocktake require an explicit acknowledgement flag
+at the schema level, the same shape as the below-cost and overpayment guards. That
+means every stocktake correction costs an extra confirmation turn. **Is a mandatory
+reason enough for a routine stocktake, with the confirmation reserved for
+damage/expiry?** We chose the stricter reading because two of the three guardrails
+were already structural and the third being convention read as an oversight.
+
+**Q12 — Which GST regime should the demo be in?**
+Raised in Q1 for the *rates*; the same question applies to the *slab set*. We
+restricted the storable slabs to the pre-22-Sep-2025 structure
+(0 / 0.25 / 3 / 5 / 12 / 18 / 28) and deliberately excluded the post-reform 40%
+demerit rate, because 28% and 40% have never been simultaneously lawful and a set
+containing both would accept a combination that cannot exist. **If you would rather
+see the current regime, it is a three-line change** — one constant and two CHECKs —
+plus re-slabbing butter, biscuits and detergent in the seed.
+
 ## Asked
 
 - (date, question, answer)

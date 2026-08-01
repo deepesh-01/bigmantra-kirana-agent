@@ -96,7 +96,14 @@ __all__ = [
 #: Stored as integers because a "rate" that is a float is a rounding bug waiting
 #: to happen, and because 2.5% (the CGST half of the 5% slab) is exactly
 #: representable as 250 bp but not as a two-decimal percentage in binary float.
-GST_SLABS_BP: frozenset[int] = frozenset({0, 25, 300, 500, 1200, 1800, 2800, 4000})
+#:
+#: This is the **pre-22-September-2025** slab structure, which is the regime the
+#: brief describes and the regime ``seed.py`` follows (docs/DECISIONS.md D10).
+#: The 40% demerit rate introduced by that rationalisation is deliberately
+#: absent: the two regimes never coexisted, so a set containing both 28% and 40%
+#: would accept a combination that has never been lawful. Switching regime is a
+#: one-line change here plus one CHECK in ``schema.sql``.
+GST_SLABS_BP: frozenset[int] = frozenset({0, 25, 300, 500, 1200, 1800, 2800})
 
 _BP_DENOMINATOR = 10_000  # 100% == 10_000 bp
 
@@ -209,13 +216,24 @@ class LineTax:
         return self.taxable_paise + self.tax_paise
 
     def assert_reconciles(self) -> None:
-        assert self.taxable_paise + self.tax_paise == self.line_total_paise
+        """Raise :class:`ValueError` if this line does not add up.
+
+        Deliberately **not** an ``assert``: ``python -O`` strips assertions, and a
+        tax engine whose only correctness check disappears under an interpreter
+        flag is not a tax engine. Same reasoning in :meth:`BillTax.assert_reconciles`.
+        """
         if self.price_is_tax_inclusive:
-            assert self.line_total_paise == self.gross_paise, (
-                "inclusive line must total exactly the price the customer was quoted"
+            if self.line_total_paise != self.gross_paise:
+                raise ValueError(
+                    f"line {self.line_no}: inclusive line must total exactly the price "
+                    f"quoted — taxable {self.taxable_paise} + tax {self.tax_paise} "
+                    f"!= gross {self.gross_paise}"
+                )
+        elif self.taxable_paise != self.gross_paise:
+            raise ValueError(
+                f"line {self.line_no}: exclusive line's taxable value "
+                f"{self.taxable_paise} must equal its gross {self.gross_paise}"
             )
-        else:
-            assert self.taxable_paise == self.gross_paise
 
 
 def compute_line(line: TaxLineInput, treatment: TaxTreatment) -> LineTax:
@@ -305,24 +323,55 @@ class BillTax:
     def total_tax_paise(self) -> int:
         return self.total_cgst_paise + self.total_sgst_paise + self.total_igst_paise
 
-    def assert_reconciles(self) -> None:
-        """The invariant the auditor will check. Cheap; call it on every finalize."""
-        assert self.total_cgst_paise == sum(x.cgst_paise for x in self.lines)
-        assert self.total_sgst_paise == sum(x.sgst_paise for x in self.lines)
-        assert self.total_igst_paise == sum(x.igst_paise for x in self.lines)
-        assert self.total_taxable_paise == sum(x.taxable_paise for x in self.lines)
-        assert self.grand_total_paise == self.total_taxable_paise + self.total_tax_paise
-        assert self.total_payable_paise == self.grand_total_paise + self.round_off_paise
-        assert -49 <= self.round_off_paise <= 50
-        assert self.total_payable_paise % 100 == 0, "payable must be a whole rupee"
+    def assert_reconciles(self, *, require_whole_rupee: bool = True) -> None:
+        """Raise :class:`ValueError` unless every invoice identity holds.
+
+        **Not an ``assert``.** ``python -O`` removes assertions, and this was the
+        only runtime check standing between a malformed bill and a PDF that goes
+        to a customer and a figure that goes into GSTR-1; under ``-O`` a garbage
+        bill passed. It now raises, so the check exists in every interpreter
+        mode.
+
+        ``require_whole_rupee=False`` is for ``compute_bill(round_to_rupee=False)``
+        — a credit note or B2B document issued to the paisa. Everything else is
+        checked either way. Note that a bill computed that way can never be
+        *finalized*: ``bills`` carries ``CHECK (total_payable_paise % 100 = 0)``.
+        """
+        def _need(condition: bool, message: str) -> None:
+            if not condition:
+                raise ValueError(f"bill does not reconcile: {message}")
+
+        _need(self.total_cgst_paise == sum(x.cgst_paise for x in self.lines),
+              "total CGST is not the sum of the line CGST figures")
+        _need(self.total_sgst_paise == sum(x.sgst_paise for x in self.lines),
+              "total SGST is not the sum of the line SGST figures")
+        _need(self.total_igst_paise == sum(x.igst_paise for x in self.lines),
+              "total IGST is not the sum of the line IGST figures")
+        _need(self.total_taxable_paise == sum(x.taxable_paise for x in self.lines),
+              "total taxable value is not the sum of the line taxable values")
+        _need(self.grand_total_paise == self.total_taxable_paise + self.total_tax_paise,
+              f"grand total {self.grand_total_paise} != taxable "
+              f"{self.total_taxable_paise} + tax {self.total_tax_paise}")
+        _need(self.total_payable_paise == self.grand_total_paise + self.round_off_paise,
+              f"payable {self.total_payable_paise} != grand total "
+              f"{self.grand_total_paise} + round-off {self.round_off_paise}")
+        _need(-49 <= self.round_off_paise <= 50,
+              f"round-off {self.round_off_paise} is outside [-49, +50] paise")
+        if require_whole_rupee:
+            _need(self.total_payable_paise % 100 == 0,
+                  f"payable {self.total_payable_paise} paise is not a whole rupee")
         if self.treatment is TaxTreatment.INTRA_STATE:
-            assert self.total_igst_paise == 0
-            assert abs(self.total_cgst_paise - self.total_sgst_paise) <= len(self.lines)
+            _need(self.total_igst_paise == 0, "an intra-state bill cannot carry IGST")
+            _need(abs(self.total_cgst_paise - self.total_sgst_paise) <= len(self.lines),
+                  "CGST and SGST differ by more than one paisa per line")
         else:
-            assert self.total_cgst_paise == 0 and self.total_sgst_paise == 0
+            _need(self.total_cgst_paise == 0 and self.total_sgst_paise == 0,
+                  "an inter-state bill cannot carry CGST or SGST")
         # slab summary must re-add to the invoice totals
-        assert sum(s.taxable_paise for s in self.slab_summary) == self.total_taxable_paise
-        assert sum(s.tax_paise for s in self.slab_summary) == self.total_tax_paise
+        _need(sum(s.taxable_paise for s in self.slab_summary) == self.total_taxable_paise,
+              "the HSN summary's taxable values do not re-add to the invoice total")
+        _need(sum(s.tax_paise for s in self.slab_summary) == self.total_tax_paise,
+              "the HSN summary's tax does not re-add to the invoice total")
 
 
 def compute_bill(
@@ -335,7 +384,10 @@ def compute_bill(
 
     ``round_to_rupee=False`` disables the round-off line (kept as a switch
     because a credit note or a B2B invoice may be issued to the paisa); the
-    default for a retail kirana bill is True.
+    default for a retail kirana bill is True. The reconciliation check runs
+    either way — only the whole-rupee clause is relaxed. Previously the whole
+    check was skipped in that mode, so the function happily returned a total
+    that ``bills`` then rejected with an unrelated constraint message.
     """
     computed = tuple(compute_line(line, treatment) for line in lines)
 
@@ -361,8 +413,7 @@ def compute_bill(
         total_payable_paise=grand_total + round_off,
         slab_summary=_slab_summary(computed),
     )
-    if round_to_rupee:
-        bill.assert_reconciles()
+    bill.assert_reconciles(require_whole_rupee=round_to_rupee)
     return bill
 
 

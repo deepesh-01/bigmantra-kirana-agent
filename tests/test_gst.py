@@ -6,10 +6,16 @@ implementation. If the implementation changes, these should fail.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
 import pytest
 
 from kirana.gst import (
     GST_SLABS_BP,
+    BillTax,
     TaxLineInput,
     TaxTreatment,
     bp_to_percent_str,
@@ -17,6 +23,8 @@ from kirana.gst import (
     compute_line,
     treatment_for,
 )
+
+SRC = Path(__file__).resolve().parents[1] / "src"
 
 INTRA = TaxTreatment.INTRA_STATE
 INTER = TaxTreatment.INTER_STATE
@@ -334,3 +342,79 @@ class TestInputValidation:
                                          (1200, "12%"), (2800, "28%")])
     def test_percent_rendering(self, bp, text):
         assert bp_to_percent_str(bp) == text
+
+
+# ---------------------------------------------------------------------------
+# Reconciliation must be a real check, not an assertion
+# ---------------------------------------------------------------------------
+
+
+class TestReconciliationIsEnforced:
+    """`assert` statements vanish under `python -O`. A tax engine's only runtime
+    correctness check must not depend on an interpreter flag."""
+
+    def _garbage(self) -> BillTax:
+        good = compute_bill(
+            [TaxLineInput(280, 1400, 70, 1200, True, 0, "1902", "Maggi", 1)], INTRA)
+        return replace(good, total_cgst_paise=good.total_cgst_paise + 500)
+
+    def test_a_bad_bill_raises_value_error_not_assertion_error(self):
+        with pytest.raises(ValueError, match="does not reconcile"):
+            self._garbage().assert_reconciles()
+
+    def test_it_still_raises_with_assertions_disabled(self):
+        """Run the same check in a subprocess started with -O."""
+        source = (
+            f"import sys; sys.path.insert(0, {str(SRC)!r})\n"
+            "from dataclasses import replace\n"
+            "from kirana.gst import TaxLineInput, TaxTreatment, compute_bill\n"
+            "good = compute_bill([TaxLineInput(280,1400,70,1200,True,0,'1902','Maggi',1)],"
+            " TaxTreatment.INTRA_STATE)\n"
+            "bad = replace(good, total_cgst_paise=good.total_cgst_paise + 500)\n"
+            "assert False, 'assertions are enabled — this subprocess is not running -O'\n"
+        )
+        # prove -O really is in effect: the bare `assert False` above must NOT fire
+        run = subprocess.run([sys.executable, "-O", "-c", source],
+                             capture_output=True, text=True, check=False)
+        assert run.returncode == 0, run.stderr
+
+        checked = source.replace(
+            "assert False, 'assertions are enabled — this subprocess is not running -O'\n",
+            "try:\n"
+            "    bad.assert_reconciles()\n"
+            "except ValueError as exc:\n"
+            "    print('RAISED', exc)\n"
+            "else:\n"
+            "    print('ACCEPTED')\n",
+        )
+        run = subprocess.run([sys.executable, "-O", "-c", checked],
+                             capture_output=True, text=True, check=False)
+        assert run.returncode == 0, run.stderr
+        assert run.stdout.startswith("RAISED"), run.stdout
+
+    def test_a_paisa_exact_document_is_still_checked(self):
+        """`round_to_rupee=False` used to skip the whole check and return a total
+        that the `bills` CHECK then rejected with an unrelated message."""
+        bill = compute_bill(
+            [TaxLineInput(333, 6200, 1000, 0, True, 0, "1006", "Rice", 1)],
+            INTRA, round_to_rupee=False)
+        bill.assert_reconciles(require_whole_rupee=False)
+        assert bill.total_payable_paise % 100 != 0
+        with pytest.raises(ValueError, match="not a whole rupee"):
+            bill.assert_reconciles()
+
+    def test_a_bad_line_raises_too(self):
+        good = compute_line(
+            TaxLineInput(280, 1400, 70, 1200, True, 0, "1902", "Maggi", 1), INTRA)
+        with pytest.raises(ValueError, match="must total exactly the price quoted"):
+            replace(good, cgst_paise=good.cgst_paise + 1).assert_reconciles()
+
+
+class TestSlabSet:
+    def test_the_slab_set_is_one_regime_not_a_union_of_two(self):
+        """40% is post-22-Sep-2025; 28% is pre. They never coexisted, and the seed
+        follows the pre-reform regime (DECISIONS.md D10), so 40% is not storable."""
+        assert 4000 not in GST_SLABS_BP
+        assert sorted(GST_SLABS_BP) == [0, 25, 300, 500, 1200, 1800, 2800]
+        with pytest.raises(ValueError, match="not a GST slab"):
+            TaxLineInput(1, 100, 1, 4000)

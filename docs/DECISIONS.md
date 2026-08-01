@@ -40,10 +40,14 @@ Full write-up in `docs/DOMAIN.md`. These are the calls, compressed.
   not exactly representable in binary float. (b) requires parsing before every
   computation. (c) cannot express 2.5% or the 0.25% slab. (d) is a join for a
   value that never changes shape; the fixed set is enforced instead by
-  `CHECK (gst_rate_bp IN (0,25,300,500,1200,1800,2800,4000))`, which makes "7% GST"
+  `CHECK (gst_rate_bp IN (0,25,300,500,1200,1800,2800))`, which makes "7% GST"
   unstorable while keeping the read a single column.
 - **Consequences.** The whole tax engine is integer arithmetic. A rate revision is
   an UPDATE. Anything needing a display string calls `gst.bp_to_percent_str`.
+- **Amended 2026-08-01 (audit).** The set originally also contained `4000` (40%).
+  That is a *post*-22-Sep-2025 demerit rate while `2800` is pre-reform, and D10
+  deliberately seeds the pre-reform regime, so the set was silently admitting a
+  combination that has never been simultaneously lawful. 40% removed; see D23.
 
 ### D3. **Khata balance is derived**, never stored
 
@@ -77,13 +81,22 @@ Full write-up in `docs/DOMAIN.md`. These are the calls, compressed.
   `CHECK (balance_after_base >= 0)` are real constraints, while
   `trg_products_qty_is_ledger_derived` aborts any direct write. `v_stock_drift`
   proves cache and ledger agree and is asserted empty in the tests.
-- **Consequences.** A `_guard` flag table is needed, because SQLite has no session
-  variables and a trigger body's UPDATE *does* fire other tables' triggers
-  (verified — `recursive_triggers` only governs self-recursion). The flag is set
-  and cleared inside one statement inside one `IMMEDIATE` transaction, so it
-  cannot leak across connections. Each movement also validates
-  `balance_after_base` against the *previous* movement, making the ledger a chain
-  that is O(log n) to extend and tamper-evident.
+- **Consequences.** Each movement also validates `balance_after_base` against the
+  *previous* movement, making the ledger a chain that is O(log n) to extend.
+
+> **CORRECTED 2026-08-01 (audit).** This entry originally said a `_guard` flag
+> table "is needed" and that the flag "cannot leak". Both claims were weaker than
+> they read. The mechanism did work — a `SIGKILL` mid-transaction left the flag
+> clean — but the flag table was itself unprotected: three statements could raise
+> it, write `qty_on_hand_base` directly and lower it again, so the guard could be
+> stepped around rather than broken. `_guard` has been **removed**. See **D15**
+> for the replacement, which validates the *value* against the ledger instead of
+> trusting a flag. The entry also called the chain "tamper-evident"; the insert
+> trigger only compares against the highest-id movement, so a row inserted with
+> an explicit lower rowid satisfies it. `v_stock_chain_break` (D19) is what
+> actually makes it evident. Two further gaps this entry implied were closed and
+> were not: a product could be INSERTed holding stock outside the ledger (D18),
+> and stock could be destroyed with no acknowledgement (D20).
 
 ### D5. **MRP is tax-inclusive**; tax is derived by subtraction
 
@@ -235,3 +248,295 @@ Full write-up in `docs/DOMAIN.md`. These are the calls, compressed.
 - **Consequences.** The tool layer must surface the refusal to the model, which
   asks the owner, which re-calls with the acknowledgement. `v_below_cost_sales`
   reports what was consciously allowed through.
+
+> **CORRECTED 2026-08-01 (audit).** The CHECK was real but the input was not.
+> `cogs_paise` was supplied by the caller, so passing `cogs_paise = 0` satisfied
+> `gross_paise >= cogs_paise` and walked straight past the guard — and then
+> `v_below_cost_sales`, which compares the same two columns, never showed the
+> line either. `cogs_paise` is now **derived by CHECK** from
+> `cost_paise_snapshot`, `qty_base` and `price_basis_base_qty` (D17), so there is
+> no value to pass. The claim in this entry that the pattern "is reused for khata
+> overpayment" is correct; the third member of the brief's guardrail trio,
+> "don't delete stock", was *not* structural and is now (D20).
+
+---
+
+## Domain layer, second pass (2026-08-01) — after the adversarial audit
+
+D14–D23 come out of an adversarial audit of the schema. Each one closes a place
+where `docs/DOMAIN.md` claimed a guarantee the code did not deliver. The audit
+also confirmed what *did* hold — GST arithmetic exact under `Fraction`
+brute-force over 160k inclusive-line cases and 30k random bills, all 15 HSN/slab
+pairs correct, concurrency exact under three OS processes, crash-mid-finalise
+rolling back clean, finalized bills genuinely immutable, no floats anywhere in
+money or stock — and none of that was touched.
+
+`schema.sql` was edited **in place** rather than extended with `0002_*.sql`,
+because the schema has never shipped: there is no database whose history has to
+survive. `python -m kirana.migrate --reset --seed` is the documented path, and
+`migrate.py`'s checksum makes an out-of-date database an error rather than a
+silent divergence. Once this ships, that stops being true.
+
+### D14. Finalise **is** the stock decrement — a trigger, not step 4 of a convention
+
+- **Context.** `DOMAIN.md` documented a four-step finalise order and called
+  "stock moves only on finalise" *structural*. It was not: nothing tied
+  `bill_items` to `stock_movements`. Three failures were reachable and none was
+  detectable afterwards, because in all three the cache and the ledger agree with
+  each other and are wrong relative to the bill — which is the only thing
+  `v_stock_drift` compares. (a) Skip the step: a finalized tax invoice exists for
+  goods that never left the shelf. (b) Run it twice: stock double-decrements.
+  (c) Post the wrong quantity: accepted. This is hard parts #2, #4 and #5 at once.
+- **Alternatives.** (a) Leave it a convention and test the tool harder — the tool
+  is not the only writer, and a convention tested in one place is not a rule.
+  (b) A `BEFORE UPDATE` trigger that *validates* movements the caller wrote —
+  ordering problem: the caller must write them after the status flip, because the
+  flip is what authorises them. (c) A stored procedure — SQLite has none.
+  (d) Derive the movements from `bill_items` in an `AFTER UPDATE OF status`
+  trigger, and delete the step from the caller.
+- **Why (d).** It removes the failure mode rather than policing it. There is no
+  step to skip, no step to repeat, and no quantity to get wrong — the trigger
+  reads the same `bill_items` rows the invoice was computed from.
+  `UNIQUE (bill_id, product_id)` guarantees each product appears once, so reading
+  `products.qty_on_hand_base` inside the `INSERT … SELECT` cannot race the per-row
+  `AFTER INSERT` trigger that updates it. Belt and braces on top: a partial
+  `UNIQUE (ref_id, product_id) WHERE movement_type='sale' AND ref_type='bill'`,
+  and `trg_stock_movement_sale_matches_bill_line`, which refuses any sale
+  movement whose product/quantity the bill does not carry — so even a caller
+  deliberately writing movements cannot write wrong ones.
+- **Void is symmetrical.** The audit only named finalise, but voiding had exactly
+  the same three failures, and leaving one structural and the other conventional
+  would be the kind of inconsistency a reviewer notices. `trg_bills_void_returns_
+  stock` writes the `sale_reversal` rows, with its own partial unique index and
+  `trg_stock_movement_reversal_bill_must_be_void`.
+- **Consequences.** The finalise contract is now **three steps**: draw the invoice
+  serial, insert the payments, flip the status. The tool layer's `finalize_bill`
+  and `void_bill` lost their stock loops. Rollback is precisely two mechanisms and
+  the docs now say so: SQLite's `ON CONFLICT ABORT` unwinds the statement (so the
+  bill stays a draft when the oversell CHECK fires *inside a trigger*), and
+  `db.transaction()` unwinds the invoice serial and the payments. Neither alone
+  is enough. `bills.finalized_by` was added so the ledger keeps an actor now that
+  the caller no longer writes those rows.
+
+### D15. The stock-cache guard validates the **value**, not the writer — `_guard` deleted
+
+- **Context.** D4's guard trusted a one-row `_guard` flag that the movement
+  trigger raised around its own UPDATE. The mechanism was sound under crash, but
+  the flag table had no protection of its own: `UPDATE _guard SET active=1;
+  UPDATE products SET qty_on_hand_base=…; UPDATE _guard SET active=0;` walked
+  through it.
+- **Alternatives.** (a) Protect `_guard` with triggers — turtles all the way down;
+  whatever protects the protector has the same problem. (b) Keep the flag and
+  document the risk. (c) Drop the flag and have the `BEFORE UPDATE` trigger
+  compare the proposed value against `SUM(delta_base)` for that product.
+- **Why (c).** By the time the movement trigger runs its UPDATE, the movement row
+  is already inserted, so the `SUM` includes it and the legitimate write passes.
+  Every other writer is proposing a number the ledger does not support. There is
+  nothing to forge because there is no token — the guard is a statement about the
+  data, not about the caller.
+- **Consequences.** One `SUM` over one product's movements per stock change,
+  indexed by `(product_id, id)`; negligible at kirana volume. Deliberately the
+  *same* expression `v_stock_drift` uses, so the guard and the drift report cannot
+  disagree about what the ledger says. The `_guard` table is gone from the schema
+  and from the table list.
+
+### D16. The ad-hoc khata charge is a **first-class ledger entry**, not a forbidden one
+
+- **Context.** The brief's literal example `put ₹500 on Ramesh's credit` had no
+  sanctioned path. `payments` refuses `mode='khata'` without a `bill_id` (that
+  combination means "settling khata with khata"), and `DOMAIN.md` said "never
+  insert `khata_entries` directly" — a prohibition the schema did not enforce,
+  since `ux_khata_payment` is partial (`WHERE payment_id IS NOT NULL`) and a
+  manual charge sails past it, unconstrained and with no replay protection.
+- **Alternatives.** (a) Relax the `payments` CHECK so `mode='khata'` with no bill
+  means an ad-hoc charge. (b) A separate `khata_charges` table. (c) Sanction the
+  direct `khata_entries` insert and constrain it. (d) Require a one-line bill —
+  force every credit to be invoiced.
+- **Why (c).** (a) models "no money moved and no goods were invoiced" as a
+  *tender* row, which then shows up in payment reports and the day's split as a
+  payment that never happened. (b) duplicates the ledger for one case. (d) is
+  wrong about the shop: goods do go out on the book without an invoice, and
+  forcing a fake bill would also force a fake GST document. So the entry is
+  direct, and the constraints make its shape the only shape:
+  `entry_type='charge'` with `payment_id IS NULL` requires `bill_id IS NULL`, a
+  non-empty `reason`, and a non-null `idempotency_key` (UNIQUE) — it is reachable
+  straight from a Telegram message, so a redelivery must collide at the database
+  like every other mutation.
+- **Consequences.** Two complementary CHECKs make the *other* three cases
+  unforgeable: `entry_type='payment'` requires a `payment_id`, so money cannot
+  leave the khata without a tender row and the day's cash/UPI split cannot miss
+  it; and a `bill_id` requires a `payment_id` unless the entry is an
+  `adjustment`, so a hand-written charge cannot claim to be a credit sale. The
+  `adjustment` exception exists for the reversal a void writes. This was
+  coordinated with the tools layer, which implemented the same shape.
+
+### D17. Every money column on a bill line is **derived by CHECK**
+
+- **Context.** The schema enforced only the reconciliation identity
+  `taxable + tax = gross`, which any self-consistent set of wrong numbers
+  satisfies. A 0%-slab loose-rice line carrying ₹9.46 of CGST and ₹9.46 of SGST
+  was accepted, and would then propagate into the HSN summary, the invoice PDF and
+  GSTR-1. Separately, `cogs_paise = 0` defeated the below-cost guard (D13).
+- **Alternatives.** (a) Trust `gst.py` and test it hard — it *is* tested hard, and
+  it is not the only writer. (b) `GENERATED ALWAYS AS … STORED` columns — cleaner
+  in principle, but it changes the insert contract for every caller and loses the
+  ability to detect a caller that computed something different. (c) CHECK
+  constraints transcribing the same formulae.
+- **Why (c).** GST is the one rule in this system with an exact integer answer, so
+  it is the one a reviewer will most expect to see as a constraint. Keeping the
+  columns writable and *checking* them means a caller whose arithmetic disagrees
+  with `gst.py` fails loudly at the point of divergence rather than silently
+  writing a second opinion. The identity
+  `round_half_up(a,b) == (2a+b)/(2b)` for non-negative operands makes each formula
+  a one-line integer expression, so the SQL is a literal transcription of
+  `money.div_round_half_up` rather than a re-derivation.
+- **Consequences.** Given quantity, price, basis, discount, slab and direction,
+  every one of `line_value / gross / taxable / cgst / sgst / igst / cogs` has
+  exactly one legal value. A 0% line cannot carry tax. The odd paisa must go to
+  CGST. `cogs_paise = 0` is unrepresentable. And `unit_price_paise <=
+  mrp_paise_snapshot` closes the matching hole on the other side: `products`
+  carried an MRP ceiling but a bill line could override it, which
+  `DOMAIN.md` had claimed was enforced. Overflow is not a concern: the largest
+  intermediate is ~2×10¹³ against a 64-bit column.
+
+### D18. A product is **born with zero stock**
+
+- **Context.** `INSERT INTO products` with a non-zero `qty_on_hand_base` created
+  phantom stock: `v_stock_drift` showed `drift_base=500`, the read path reported
+  it as sellable, and the oversell guard — which chains off the ledger — said
+  there was none. There was a `BEFORE UPDATE` guard and no `BEFORE INSERT` one.
+  The brief's `new item:` capability makes this reachable from a chat message.
+- **Alternatives.** (a) `DEFAULT 0` and hope. (b) Drop the column from the insert
+  contract by making it `GENERATED`. (c) A `BEFORE INSERT` trigger refusing a
+  non-zero value.
+- **Why (c).** (a) is what was there. (b) conflicts with D4's need for a real
+  column the oversell CHECK can reference. (c) states the rule where the rule is
+  broken, and the message tells the caller what to do instead: post an `opening`
+  or `receipt` movement. The seed already did exactly that, which is why the seed
+  was never wrong.
+
+### D19. `v_stock_chain_break` — the chain is now tamper-**evident**
+
+- **Context.** D4 called the balance chain tamper-evident. The insert trigger
+  compares the new row against the movement with the **highest id** for that
+  product, so a writer supplying an explicit lower rowid satisfies it and still
+  lands the row mid-chain, where its balance no longer follows from its actual
+  predecessor. `v_stock_drift` does not catch it — the cache still equals
+  `SUM(delta_base)`.
+- **Alternatives.** (a) Refuse explicit rowids — SQLite cannot express that in a
+  trigger without an `INSTEAD OF`, which is views-only. (b) Hash-chain each row
+  into the next — real tamper-proofing, and disproportionate for a shop till.
+  (c) A second audit view that recomputes the chain with `LAG`.
+- **Why (c).** The two views now audit the ledger from both directions:
+  `v_stock_drift` compares the cache against the sum, `v_stock_chain_break`
+  compares each row against its predecessor. Both must always be empty, and both
+  are asserted after every scenario. A test deliberately breaks the chain to prove
+  the view fires — a "must always be empty" view nobody has ever seen fire is not
+  evidence of anything.
+
+### D20. Destroying stock takes an acknowledgement flag, like the other two guardrails
+
+- **Context.** The brief's §7 names three guardrails: don't sell below cost, don't
+  delete stock, don't settle a khata that doesn't exist. Two were structural
+  (`below_cost_ack`, `overpay_ack`); "don't delete stock" was the sentence "there
+  is no delete-stock tool" in a tool description.
+- **Alternatives.** (a) Leave it as convention. (b) Refuse write-offs entirely.
+  (c) `write_off_ack`, matching the existing pattern.
+- **Why (c).** (b) is wrong about retail — damage and expiry are real. (a) is the
+  "vibes" the brief warns against, and it read strangely next to two siblings that
+  were enforced. `CHECK (delta_base > 0 OR movement_type = 'sale' OR write_off_ack
+  = 1)`: any outbound movement that is not a sale needs the flag. A sale is
+  excluded because the bill is the acknowledgement.
+- **Consequences.** A schema-level breaking change for the tool layer's
+  `adjust_stock`, which now sets the flag from an owner confirmation rather than
+  defaulting it. Receiving stock is untouched — the guardrail is about stock
+  leaving.
+
+### D21. `in_progress` keeps its lease rather than leaving the enum
+
+- **Context.** `idempotency_keys` permitted a committed `in_progress` row with no
+  recovery path: every replay collided on the primary key with nothing to return,
+  so the key was permanently wedged. Under the documented protocol that state is
+  unreachable — the row is inserted and moved to a terminal state inside one
+  transaction — so a visible one is either a live writer or crash debris.
+- **Alternatives.** (a) Drop `'in_progress'` from the enum, since it should never
+  be committed. (b) Keep it and add a lease plus a written reclaim rule.
+- **Why (b).** (a) is tidier but throws away information the tool layer actually
+  uses: an `in_progress` row lets it distinguish "an identical request is running
+  right now, wait" from "the last attempt crashed, retry". Collapsing those into
+  one answer is worse than carrying the state. So `lease_expires_at` defaults to
+  `now + 300 s`, far longer than any transaction here, and `v_idempotency_stale`
+  lists precisely the rows past their lease. The reclaim is a **query, not a
+  convention**: delete and re-insert. `CHECK (status <> 'failed' OR error_json IS
+  NOT NULL)` was added at the same time for symmetry with the `succeeded` CHECK.
+
+### D22. Transaction *kind* is tracked on the connection
+
+- **Context.** `db.transaction()` nested inside `db.read_only()` succeeded, wrote
+  nothing, raised nothing and was silently rolled back — it flattened on
+  `conn.in_transaction` without asking what kind of transaction was open, so the
+  writes joined the read snapshot and `read_only()` rolled them back on exit. The
+  caller was told the write happened. `DOMAIN.md` told callers to wrap every
+  report in `read_only()`, which is exactly the setup for this.
+- **Alternatives.** (a) Make `read_only()` commit instead of rolling back — no,
+  the rollback is the point. (b) A `threading.local` stack of open blocks — works
+  until two connections are used from one thread, which the concurrency tests do.
+  (c) Track the kind on the connection object.
+- **Why (c).** The state belongs to the connection, not the thread.
+  `sqlite3.Connection` accepts neither attributes nor weak references, so a thin
+  subclass is installed as the connection `factory`. Rules: write-in-write
+  flattens, read-in-write is allowed (a mutating tool reads its own uncommitted
+  work), **write-in-read raises**, and a transaction this module did not open
+  raises too, because its kind is unknown and joining it is a guess.
+- **Consequences.** `db.TransactionKindError`. The failure now happens at the
+  point of the mistake instead of being invisible.
+
+### D23. Smaller calls made in the same pass
+
+- **`get_connection(path)` is keyed by the resolved path.** It previously ignored
+  its argument entirely and returned the thread's first connection, so a tool or
+  test pointed at a second database silently read the first.
+- **`assert_reconciles()` raises `ValueError`.** It was an `assert`, so it vanished
+  under `python -O` — and a garbage bill passed there. A tax engine whose only
+  runtime correctness check depends on an interpreter flag is not a tax engine.
+  `compute_bill(round_to_rupee=False)` also runs it now, with only the whole-rupee
+  clause relaxed; it previously skipped the check entirely and returned a total the
+  `bills` CHECK then rejected with an unrelated message. A subprocess test runs the
+  check under `-O` after first proving `-O` is in effect.
+- **The slab set is one regime, not a union.** `4000` (40%) is post-22-Sep-2025;
+  `2800` (28%) is pre. D10 deliberately seeds the pre-reform regime, so admitting
+  both would accept a combination that has never been lawful. 40% is removed from
+  `GST_SLABS_BP` and from both CHECKs; switching regime is now a three-line change.
+- **The draft branch of the `bills` CHECK lists every money column.** It omitted
+  the CGST/SGST/IGST and discount totals, so a draft could carry bogus tax. The
+  *finalized* branch was also missing NOT NULL on the component totals, which
+  mattered more than it looked: `trg_bills_finalize_totals_reconcile` compares with
+  `<>`, and `NULL <> x` is `NULL`, so a NULL component total slipped past the whole
+  reconciliation check.
+- **"Settle a customer who doesn't exist" now says the right thing.** The FK on
+  `payments.customer_id` is real, but SQLite runs the AFTER INSERT triggers — and
+  therefore the settlement-needs-balance check — before the FK surfaces, so the
+  refusal read *"customer has no outstanding khata balance to settle"*. A model
+  reading that would tell the owner "Ramesh has nothing outstanding" when there is
+  no Ramesh: the opposite answer. A BEFORE trigger on `payments` now runs first.
+- **An inactive customer takes no new credit but can always pay.** Deactivating a
+  khata page means "no more credit", not "the debt is forgiven", and a customer
+  must be able to settle an account closed to further borrowing. Charges and
+  openings are refused; settlements are untouched.
+- **`owner_prefs` of type `sku` is referential.** `default_brand_atta =
+  'AASH-ATA-5KG'` (typo) was stored happily and then failed to resolve every time
+  the owner said "atta". A trigger rather than an FK, because `pref_value` is a
+  general-purpose TEXT column.
+- **The seeded GSTIN is obviously synthetic.** `27AABCU9603R1ZM` is the sample that
+  circulates in every tutorial and belongs to a real registration; on an invoice it
+  reads as a copied credential. Now `27XXXXX0000X1Z5`, which still passes the GLOB
+  format CHECK.
+- **Drafts are not stock reservations, and nothing reaps them.** A failed finalise
+  leaves an editable draft; the goods stay sellable to whoever walks in next, which
+  is correct for a counter. `v_stale_drafts` surfaces them with an age so the owner
+  can be told rather than having work in progress silently deleted.
+- **Integral floats are accepted, fractional ones are not — and that is deliberate.**
+  STRICT stores REAL `12.0` into an `INTEGER` column as `12` and raises on `12.5`.
+  JSON tool arguments arrive as floats, so this is the wanted behaviour; documented
+  in `DOMAIN.md` §12 rather than worked around, with the note that the guard is
+  "losslessly integral", not "is an `int`".

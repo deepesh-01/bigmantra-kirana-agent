@@ -473,9 +473,12 @@ SEED_PREFS: tuple[tuple[str, str, str, str], ...] = (
      "Registered trade name as it appears on the GST certificate."),
     ("shop_address", "Shop No. 4, Laxmi Market, FC Road, Shivajinagar, Pune 411005", "string",
      "Supplier address block on the invoice."),
-    ("shop_gstin", "27AABCU9603R1ZM", "string",
-     "PLACEHOLDER - a format-valid Maharashtra GSTIN used so invoices render. "
-     "Replace with the shop's real GSTIN before any invoice is issued."),
+    ("shop_gstin", "27XXXXX0000X1Z5", "string",
+     ("PLACEHOLDER - format-valid but obviously synthetic (state code 27 = "
+      "Maharashtra, then XXXXX0000X as the PAN). Deliberately NOT the "
+      "widely-circulated 27AABCU9603R1ZM sample, which belongs to a real "
+      "registration and would look like a copied credential on an invoice. "
+      "Replace with the shop's real GSTIN before any invoice is issued.")),
     ("shop_state_code", "27", "string",
      "GST state code (27 = Maharashtra). Drives the CGST+SGST vs IGST decision."),
     ("shop_state_name", "Maharashtra", "string", "Printed next to the state code."),
