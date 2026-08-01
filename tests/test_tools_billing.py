@@ -92,6 +92,37 @@ class TestMultiTurnBill:
         assert on_hand(ctx, maggi) == before
         assert agent.ok("get_draft_bill")["count"] == 0
 
+    def test_the_discarded_bill_says_it_is_discarded_rather_than_still_draft(
+            self, agent, sku):
+        """The status described the row when it was read, not after the delete.
+
+        Anything walking an envelope for open drafts counted this one as open,
+        which is why the transport's draft tracker had to special-case the key
+        name ``discarded`` — the one place it knew about a specific tool instead
+        of the contract. The status now carries it.
+        """
+        bill_id = open_with(agent, {"sku_code": sku("maggi"), "quantity": "4"})
+        agent.turn("tg:7:31")
+        out = agent.ok("discard_draft", bill_id=str(bill_id))
+        assert out["status"] == "discarded"
+        assert out["discarded"]["status"] == "discarded"
+        assert str(out["bill_id"]) == str(bill_id)
+
+    def test_a_consumer_reading_only_the_contract_sees_the_draft_close(
+            self, agent, sku):
+        """Cross-layer on purpose: this field exists for exactly one reader.
+
+        Passes whether or not the transport keeps its ``discarded`` key-name
+        workaround, so it pins the contract rather than the workaround.
+        """
+        from kirana.agent.choices import draft_summary
+
+        bill_id = open_with(agent, {"sku_code": sku("maggi"), "quantity": "4"})
+        agent.turn("tg:7:32")
+        out = agent.ok("discard_draft", bill_id=str(bill_id))
+        assert draft_summary({k: v for k, v in out.items() if k != "discarded"}) is None
+        assert draft_summary(out) == {"bill_id": str(bill_id), "closed": True}
+
 
 class TestGstIsComputedNotAsserted:
     def test_the_tax_breakup_of_a_mixed_bill(self, agent, sku):

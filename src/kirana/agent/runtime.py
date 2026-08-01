@@ -74,6 +74,25 @@ TIMEOUT_ERROR = (
     "Ask me what the current state is before retrying."
 )
 
+#: The model used its whole allowance of steps for one message and was cut off.
+#: Distinct from :data:`HARNESS_ERROR` because nothing broke — it ran out of
+#: room — and because the owner is usually looking at half an answer, which is
+#: the part he needs to be told not to trust.
+TRUNCATED_TURN = (
+    "I ran out of steps part way through that and had to stop. Anything I said above is "
+    "only part of the job, and some of it may already have gone through. Ask me to check "
+    "the current state, then send the rest as a shorter message."
+)
+
+#: Which sentence an ``is_error`` turn gets, by the SDK's own ``subtype``.
+#: Presentation for a failure that has *already* happened, in the same spirit as
+#: ``STEP_PHRASES`` in the transport: delete the map and every turn behaves
+#: identically with :data:`HARNESS_ERROR`. A subtype is SDK metadata, never
+#: message content, so nothing here reads what the owner or the model said.
+ERROR_NOTES: dict[str, str] = {
+    "error_max_turns": TRUNCATED_TURN,
+}
+
 #: Telegram redelivered an update whose turn died with the process that was
 #: running it. We do **not** re-run the model: it would be re-sampled against a
 #: shop whose state has already partly moved. Failing closed is right; failing
@@ -93,6 +112,15 @@ SUPERSEDED_TURN = (
     "Whatever it had already done is saved — ask me to check the current state."
 )
 
+#: The turn ended clean and the model said nothing at all. Named rather than
+#: inlined because the transport has to be able to reason about it: a turn whose
+#: only message is this one has not asked a question, so nothing may be offered
+#: as a button on it.
+NOTHING_TO_REPORT = (
+    "Done — but I have nothing to report back, which is odd. "
+    "Ask me to read the current state."
+)
+
 BUSY_NOTE = "Still working on your last message — one moment."
 
 
@@ -106,6 +134,18 @@ class TurnResult:
     texts: list[str] = field(default_factory=list)
     artifacts: list[dict] = field(default_factory=list)
     tool_calls: list[str] = field(default_factory=list)
+    #: Candidate names, when the turn ended on an unresolved ambiguity. The
+    #: transport may offer them as buttons; nothing here decides anything from
+    #: them. See :mod:`kirana.agent.choices`.
+    choices: list[str] = field(default_factory=list)
+    #: The draft bill left open by this turn, if any.
+    draft: dict | None = None
+    #: Whether the **model** wrote prose this turn, as opposed to the harness
+    #: having filled the silence. The transport needs the distinction and cannot
+    #: recover it from ``texts``, which holds both: a keyboard may only be
+    #: attached to a message the model wrote, and the one message a silent turn
+    #: produces is *"Done — but I have nothing to report back, which is odd."*
+    model_spoke: bool = False
     session_id: str | None = None
     num_turns: int = 0
     cost_usd: float | None = None
@@ -216,8 +256,11 @@ class AgentRuntime:
                 # Only our server. Without this the CLI would also pick up any
                 # .mcp.json or user-level MCP configuration on the host.
                 strict_mcp_config=True,
-                # No built-in tools at all. The shop agent has 27 tools and none
-                # of them touch a filesystem, a shell or the network.
+                # No built-in tools at all. The shop agent's whole surface is
+                # `allowed_tools()`, and none of it touches a filesystem, a
+                # shell or the network. Deliberately not a count: the number
+                # moves as the tool layer lands and a stale one in a comment is
+                # the kind of thing a reviewer checks.
                 tools=[],
                 allowed_tools=allowed_tools(),
                 disallowed_tools=list(BLOCKED_BUILTINS),
@@ -236,7 +279,8 @@ class AgentRuntime:
                 stderr=lambda line: log.debug("cli[%s]: %s", chat_id, line.rstrip()),
             )
 
-        return SdkConversation(options_factory, resume=resume, label=f"chat {chat_id}")
+        return SdkConversation(options_factory, resume=resume, label=f"chat {chat_id}",
+                               narrate_after_s=self.config.narrate_after_s)
 
     async def chat(self, chat_id: str, owner_id: str) -> ChatRuntime:
         chat_id = str(chat_id)
@@ -322,6 +366,10 @@ class AgentRuntime:
 
             if runtime.superseded:
                 result.superseded = True
+                # A question the owner ended the conversation on is not a
+                # question any more. Nothing may be offered as a button from a
+                # turn whose conversation has been thrown away.
+                result.choices = []
                 # One line, through the *unmuted* sink. The muting exists so a
                 # dead conversation stops narrating; it must not also hide the
                 # fact that something ran and committed.
@@ -387,12 +435,18 @@ class AgentRuntime:
                      "written back", chat_id, turn_key)
 
         if outcome.is_error:
-            log.error("chat %s: turn %s ended in error (%s, stop=%s) errors=%r",
+            log.error("chat %s: turn %s ended in error (%s, stop=%s) errors=%r result=%r",
                       chat_id, turn_key, outcome.subtype, outcome.stop_reason,
-                      outcome.errors)
+                      outcome.errors, outcome.result_text)
             result.error = outcome.subtype or "sdk_error"
-            if not result.texts:
-                await self._say(sink, result, HARNESS_ERROR)
+            # **Always**, never "only if the model said nothing". A turn the SDK
+            # ended in error having emitted one narrating sentence was delivered
+            # as a normal, complete reply: the owner read "Let me check the
+            # stock…" and then got silence, while the server logged the failure.
+            # A half-answer that does not say it is a half-answer is worse than
+            # no answer, because it is acted on.
+            await self._say_once(sink, result,
+                                 ERROR_NOTES.get(result.error, HARNESS_ERROR))
             self.store.finish(turn_key, status="failed", note=result.error)
             return result
 
@@ -403,9 +457,7 @@ class AgentRuntime:
                         len(outcome.permission_denials), outcome.permission_denials)
 
         if not result.texts:
-            await self._say(sink, result,
-                            "Done — but I have nothing to report back, which is odd. "
-                            "Ask me to read the current state.")
+            await self._say(sink, result, NOTHING_TO_REPORT)
 
         log.info(
             "chat %s: turn %s ok — %d model turns, %d tool calls %s, %.1fs, $%s%s",
@@ -417,6 +469,18 @@ class AgentRuntime:
         self.store.finish(turn_key, status="done",
                           note=",".join(outcome.tool_calls)[:500] or None)
         return result
+
+    @classmethod
+    async def _say_once(cls, sink: TurnSink, result: TurnResult, text: str) -> None:
+        """:meth:`_say`, unless the owner has already been told exactly this.
+
+        The only way the same sentence arrives twice is a harness line that a
+        later branch repeats, so this compares whole strings and nothing else.
+        It is not a similarity check and must never become one.
+        """
+        if any(said.strip() == text.strip() for said in result.texts):
+            return
+        await cls._say(sink, result, text)
 
     @staticmethod
     async def _say(sink: TurnSink, result: TurnResult, text: str) -> None:
@@ -455,9 +519,14 @@ class AgentRuntime:
 
     @staticmethod
     def _absorb(result: TurnResult, outcome: TurnOutcome) -> None:
+        # Read before anything harness-authored can be appended, which is what
+        # makes it mean "the model spoke" rather than "something was said".
+        result.model_spoke = any(text.strip() for text in outcome.texts)
         result.texts.extend(outcome.texts)
         result.tool_calls = outcome.tool_calls
         result.artifacts = outcome.artifacts
+        result.choices = outcome.choices
+        result.draft = outcome.draft
         result.session_id = outcome.session_id
         result.num_turns = outcome.num_turns
         result.cost_usd = outcome.cost_usd

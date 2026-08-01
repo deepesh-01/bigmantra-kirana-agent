@@ -5,7 +5,7 @@
 Everything else in ``test_agent_*.py`` substitutes the model so the harness can
 be asserted deterministically. That leaves exactly one thing unproven: that
 ``ClaudeAgentOptions`` as this harness builds it actually connects, that the
-27 tools are visible to the model under the ``mcp__kirana__`` names, and that
+whole tool surface is visible to the model under the ``mcp__kirana__`` names, and that
 the loop chains calls without our help. This file proves that and nothing else,
 so it stays small.
 

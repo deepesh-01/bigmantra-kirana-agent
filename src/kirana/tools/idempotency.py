@@ -78,11 +78,17 @@ Keys the model minted itself
 ----------------------------
 ``registry.dispatch`` accepts an explicit ``idempotency_key`` argument for
 callers that are not the harness. No tool schema advertises it, but "not
-advertised" is not "not accepted", and the in-process MCP path does no
-JSON-Schema validation — so a model that guessed the name could supply three
-keys and receive stock three times. Inside a turn scope every key this module
-honours must be one :func:`derive_key` issued in that scope; anything else is
-refused before the transaction opens.
+advertised" is not "not accepted", and at the time nothing on the in-process MCP
+path checked a schema at all — so a model that guessed the name could supply
+three keys and receive stock three times. Inside a turn scope every key this
+module honours must be one :func:`derive_key` issued in that scope; anything
+else is refused before the transaction opens.
+
+:mod:`kirana.tools.validate` closed the general hole later, and its
+``additionalProperties`` check would reject a guessed ``idempotency_key`` as an
+unknown property. ``dispatch`` still pops the argument *before* that check runs,
+because "you passed an unknown field" is the wrong sentence for this one: what
+the model has to be told is that replay protection belongs to the transport.
 
 Only successes are recorded
 ---------------------------

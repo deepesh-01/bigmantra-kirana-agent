@@ -124,6 +124,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cli_path    {cli}  [{how}]")
         print(f"telegram    {'token set' if telegram_config.token else 'NO TOKEN'}")
         print(f"owner ids   {sorted(telegram_config.owner_ids) or 'OPEN TO EVERYONE'}")
+        # The chat-surface switches, because two of them changed default after a
+        # live run and a deployer should see which way they are set before the
+        # owner does. See docs/HARNESS.md §3.
+        print(f"buttons     {'on' if telegram_config.inline_choices else 'off'}"
+              f"   pinned draft {'on' if telegram_config.pin_draft else 'off'}")
+        narrate = ("off (one message per turn)" if agent_config.narrate_after_s < 0
+                   else f"after {agent_config.narrate_after_s:g}s")
+        print(f"narrate     {narrate}"
+              f"   progress note after {telegram_config.progress_after_s:g}s")
         return 0
 
     from .agent.runtime import AgentRuntime
@@ -138,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:  # pragma: no cover
             return 0
 
-    from .telegram.bot import build_application
+    from .telegram.bot import ALLOWED_UPDATES, build_application
 
     app = build_application(runtime, telegram_config)
     log.info("polling Telegram…")
@@ -147,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     # arrived while the process was restarting is exactly the case the
     # persisted claim table exists to make safe, and dropping it would hide
     # whether that works.
-    app.run_polling(drop_pending_updates=False, allowed_updates=["message", "edited_message"])
+    app.run_polling(drop_pending_updates=False, allowed_updates=list(ALLOWED_UPDATES))
     return 0
 
 

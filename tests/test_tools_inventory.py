@@ -6,9 +6,42 @@ or a decision the model must not make on its own.
 
 from __future__ import annotations
 
+import pytest
 from tools_fixtures import agent, ctx, db_path, sku
 
 __all__ = ["agent", "ctx", "db_path", "sku"]
+
+
+def _stock_more_than_one_page(ctx) -> None:
+    """Pad the catalogue past the 50-row ceiling.
+
+    The seeded shop has fifteen products, so nothing the page-size cap does to
+    it can actually hide a row. Any test about *truncation* has to create a
+    catalogue that can be truncated, or it is really a test about a warning
+    firing on a page that was already complete — which is the bug.
+    """
+    conn = ctx.connection()
+    template = conn.execute("SELECT * FROM products WHERE sku_code='MAGGI-70G'").fetchone()
+    every_column = template.keys()  # sqlite3.Row, not a dict
+    columns = [k for k in every_column if k != "id"]
+    for n in range(60):
+        values = []
+        for col in columns:
+            if col == "sku_code":
+                values.append(f"PAD-{n:03d}")
+            elif col == "name":
+                values.append(f"Padding Item {n:03d}")
+            elif col == "normalized_name":
+                values.append(f"padding item {n:03d}")
+            elif col == "qty_on_hand_base":
+                # the schema refuses a product that starts with stock it never
+                # received; padding rows exist to be counted, not sold
+                values.append(0)
+            else:
+                values.append(template[col])
+        conn.execute(f"INSERT INTO products({','.join(columns)}) "
+                     f"VALUES ({','.join('?' * len(columns))})", values)
+    conn.commit()
 
 
 class TestFindProducts:
@@ -201,6 +234,172 @@ class TestAddProduct:
                           mrp_rupees="60", cost_rupees="50", hsn_code="1904")
         assert r["code"] == "INVALID_ARGUMENT"
         assert "sold_by" in r["message"]
+
+
+class TestListCatalogue:
+    """F6 from the live UX run: "show me the full stock list with prices and gst".
+
+    Before this tool the only answers were ``find_products`` (which refuses an
+    empty query list) and ``get_low_stock`` (which only shows what is low), so
+    the model told the owner, in third person and by tool name, that it could
+    not do it. The listing is read-only and paged; the tests below are about the
+    two things a listing can get wrong — claiming to be complete when it is not,
+    and answering a typo with an empty shop.
+    """
+
+    def test_the_whole_shelf_list_comes_back_with_price_slab_and_stock(self, agent):
+        data = agent.ok("list_catalogue")
+        assert data["total_count"] == 15
+        assert data["has_more"] is False
+        assert data["shown"] == "1-15 of 15"
+        row = next(i for i in data["items"] if i["sku_code"] == "MAGGI-70G")
+        # every figure the owner asked for, quotable as it stands
+        assert row["sell_price"] == {"paise": 1400, "display": "₹14.00"}
+        assert row["gst_rate"] == "12%"
+        assert row["pack_size_display"] == "70 g"
+        assert row["on_hand_display"] == "50 packets (70 g each)"
+        assert row["reorder_level_display"] == "15 packets"
+
+    def test_a_loose_item_lists_in_kilograms_not_packets(self, agent):
+        row = next(i for i in agent.ok("list_catalogue")["items"]
+                   if i["sku_code"] == "LOOSE-SUGAR")
+        assert row["pack_size_display"] is None
+        assert row["priced_per"] == "1 kg"
+        assert "kg" in row["on_hand_display"]
+
+    def test_the_order_is_stable_so_paging_cannot_repeat_or_skip(self, agent):
+        whole = [i["sku_code"] for i in agent.ok("list_catalogue")["items"]]
+        paged: list[str] = []
+        for page in (1, 2, 3, 4):
+            data = agent.ok("list_catalogue", page=page, page_size=4)
+            paged += [i["sku_code"] for i in data["items"]]
+            assert data["page_count"] == 4
+        assert paged == whole
+        assert len(set(paged)) == len(paged)
+
+    def test_a_partial_page_says_so_and_says_how_many_are_left(self, agent):
+        data = agent.ok("list_catalogue", page_size=5)
+        assert data["has_more"] is True
+        assert data["page_count"] == 3
+        assert data["shown"] == "1-5 of 15"
+        assert "narrow by category" in data["_note"]
+
+    def test_the_low_and_out_counts_cover_the_whole_list_not_the_page(self, agent, sku):
+        """"3 running low" is a sentence about the shop, not about page 1 of 3."""
+        code = sku("sugar")  # sorts last, so it is not on page 1
+        agent.handshake("adjust_stock", sku_code=code, counted_quantity="1kg",
+                        reason="stocktake")
+        page_one = agent.ok("list_catalogue", page_size=5)
+        assert all(i["state"] == "ok" for i in page_one["items"])
+        assert page_one["stock_health"]["low"] == 1
+        assert page_one["stock_health"]["out"] == 0
+        assert "not just this page" in page_one["stock_health"]["_scope"]
+
+    def test_an_oversized_page_is_capped_loudly_not_silently(self, agent, ctx):
+        """Silent capping is how "that's everything" gets said over page 1 of 8."""
+        _stock_more_than_one_page(ctx)
+        out = agent("list_catalogue", page_size=5000)
+        assert out["ok"]
+        assert out["data"]["page_size"] == 50
+        assert out["data"]["has_more"] is True
+        assert out["warnings"][0]["code"] == "PAGE_SIZE_CAPPED"
+        assert "not the whole catalogue" in out["warnings"][0]["message"]
+
+    def test_the_cap_warning_does_not_fire_when_the_cap_hid_nothing(self, agent):
+        """The warning exists to stop an overclaim; here there is none to stop.
+
+        Fifteen products, ``page_size=1000``: capped to 50, but all fifteen came
+        back and ``has_more`` is false, so "that's the whole catalogue" is *true*.
+        The warning used to fire anyway and tell the model the opposite — a
+        warning that stops the model saying something true is how the reader
+        learns to discount it, and then it is not there for the case it was
+        written for.
+        """
+        out = agent("list_catalogue", page_size=1000)
+        assert out["ok"]
+        assert out["data"]["page_size"] == 50
+        assert out["data"]["has_more"] is False
+        assert out["data"]["shown"] == "1-15 of 15"
+        assert "warnings" not in out
+
+    @pytest.mark.parametrize("bad", [0, -5])
+    def test_a_page_size_below_one_is_refused_rather_than_clamped(self, agent, bad):
+        """The other half of D142: "capped with a warning, not silently".
+
+        ``page_size=0`` used to become 1 with no warning, so the model asked for
+        one thing, got another, and had nothing telling it so — the same silent
+        reinterpretation as ``mode="add"``. The schema said ``minimum: 1`` all
+        along; it just was not enforced anywhere.
+        """
+        r = agent.refusal("list_catalogue", page_size=bad)
+        assert r["code"] == "INVALID_ARGUMENT"
+        assert r["details"] == {**r["details"], "argument": "page_size", "minimum": 1}
+        assert "at least 1" in r["message"]
+
+    def test_a_page_below_one_is_refused_too(self, agent):
+        r = agent.refusal("list_catalogue", page=0)
+        assert r["code"] == "INVALID_ARGUMENT"
+        assert r["details"]["argument"] == "page"
+
+    def test_there_is_no_argument_that_returns_everything(self):
+        from kirana.tools import REGISTRY
+        props = REGISTRY["list_catalogue"].schema["properties"]
+        assert set(props) == {"page", "page_size", "category", "include_inactive"}
+        assert props["page_size"]["type"] == "integer"
+
+    def test_a_page_past_the_end_is_refused_rather_than_read_as_an_empty_shop(
+            self, agent):
+        r = agent.refusal("list_catalogue", page=9)
+        assert r["code"] == "INVALID_ARGUMENT"
+        assert r["details"]["page_count"] == 1
+        assert r["details"]["total_count"] == 15
+        assert any("empty" in step for step in r["next_steps"])
+
+    def test_a_category_narrows_and_the_menu_is_still_offered(self, agent):
+        data = agent.ok("list_catalogue", category="dairy")
+        assert data["filter"]["category"] == "Dairy"
+        assert {i["sku_code"] for i in data["items"]} == {"AMUL-BUTTER-100G",
+                                                          "AMUL-TAAZA-500ML"}
+        assert data["total_count"] == 2
+        # the menu is over the whole catalogue, so the model can offer another
+        assert {c["category"] for c in data["categories"]} > {"Dairy"}
+        assert sum(c["count"] for c in data["categories"]) == 15
+
+    def test_an_unknown_category_returns_the_real_ones_instead_of_nothing(self, agent):
+        r = agent.refusal("list_catalogue", category="Dairy Products")
+        assert r["code"] == "INVALID_ARGUMENT"
+        names = {c["category"] for c in r["details"]["available_categories"]}
+        assert "Dairy" in names
+        assert r["next_steps"]
+
+    def test_a_delisted_product_is_out_of_the_list_unless_asked_for(self, agent, ctx):
+        conn = ctx.connection()
+        conn.execute("UPDATE products SET is_active = 0 WHERE sku_code = 'MAGGI-70G'")
+        conn.commit()
+        assert agent.ok("list_catalogue")["total_count"] == 14
+        with_inactive = agent.ok("list_catalogue", include_inactive=True)
+        assert with_inactive["total_count"] == 15
+        row = next(i for i in with_inactive["items"] if i["sku_code"] == "MAGGI-70G")
+        assert row["is_active"] is False
+
+    def test_the_listing_is_read_only_and_carries_no_price_arguments(self):
+        from kirana.tools import REGISTRY
+        spec = REGISTRY["list_catalogue"]
+        assert spec.mutating is False
+        assert spec.skill == "inventory"
+        for banned in ("mrp_rupees", "cost_rupees", "gst_rate_percent", "sku_code"):
+            assert banned not in spec.schema["properties"]
+
+    def test_a_listing_row_is_leaner_than_a_lookup_card(self, agent):
+        """The two shapes are a deliberate trade, and the trade must stay true."""
+        import json
+        row = agent.ok("list_catalogue")["items"][0]
+        card = agent.ok("find_products", queries=[row["sku_code"]]
+                        )["results"][0]["candidates"][0]
+        assert len(json.dumps(row)) < len(json.dumps(card)) / 2
+        # and everything the row drops is reachable by the sku_code it keeps
+        assert card["sku_code"] == row["sku_code"]
+        assert "cost" in card and "cost" not in row
 
 
 class TestAdjustStock:

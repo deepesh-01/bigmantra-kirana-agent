@@ -461,6 +461,15 @@ def create_invoice_pdf(ctx: ToolContext, conn: sqlite3.Connection, *,
             "artifact_id": existing["id"], "kind": "invoice_pdf",
             "path": existing["path"], "sha256": existing["sha256"],
             "bytes": existing["bytes"], "invoice_no": row["invoice_no"],
+            # `payable` and `customer` were missing on *this* branch only, and
+            # this is the branch "send me that bill again" takes. The transport
+            # builds its document caption by lifting sibling keys off the
+            # envelope, so a reissued invoice arrived captioned with a serial and
+            # nothing else while a freshly cut one carried the total. All three
+            # success paths of this tool now describe the same document the same
+            # way — a caption should not depend on which branch produced it.
+            "payable": money(row["total_payable_paise"]),
+            "customer": _customer_label(row),
             "reused_existing": True,
         })
 
@@ -498,7 +507,22 @@ def create_invoice_pdf(ctx: ToolContext, conn: sqlite3.Connection, *,
     record = _record(conn, "invoice_pdf", out_path, bill_id=row["id"], period=None,
                      key=f"invoice_pdf:{row['invoice_no']}")
     return ok(tool, {**record, "invoice_no": row["invoice_no"],
-                     "payable": money(row["total_payable_paise"])})
+                     "payable": money(row["total_payable_paise"]),
+                     "customer": _customer_label(row)})
+
+
+def _customer_label(row: sqlite3.Row) -> str | None:
+    """Who the invoice was made out to, as a plain string, or ``None``.
+
+    A plain ``str`` rather than the ``{"name": ...}`` object the renderer
+    payload uses, because the transport lifts a value into a document caption
+    **only if it is already a string** — it will not reach into a nested shape,
+    and it must never format one. ``None`` for a walk-in sale, which is the
+    honest answer and drops the segment from the caption rather than inventing
+    "Cash Customer".
+    """
+    name = row["customer_name_snapshot"]
+    return name.strip() if isinstance(name, str) and name.strip() else None
 
 
 def _accept_rebuild(tool: str, conn: sqlite3.Connection, row: sqlite3.Row,
@@ -558,6 +582,7 @@ def _accept_rebuild(tool: str, conn: sqlite3.Connection, row: sqlite3.Row,
         "path": str(out_path), "sha256": digest,
         "bytes": out_path.stat().st_size, "invoice_no": row["invoice_no"],
         "payable": money(row["total_payable_paise"]),
+        "customer": _customer_label(row),
         "regenerated": True, "unchanged": True,
     })
 
@@ -634,8 +659,14 @@ def create_analysis_deck(ctx: ToolContext, conn: sqlite3.Connection, *,
     ),
     schema=obj(
         {
-            "kind": string("Filter.", enum=["invoice_pdf", "analysis_pptx", "report_pdf",
-                                            "csv"]),
+            # Was "Filter." — which told the model nothing about what a value
+            # here does, and an unrecognised one used to come back as an empty
+            # list, i.e. "you have no invoices". `validate_arguments` refuses it
+            # now; the description is what makes the refusal legible.
+            "kind": string("Only artifacts of this type. Omit it to list every type. "
+                           "An invoice is 'invoice_pdf'; the analysis deck is "
+                           "'analysis_pptx'.",
+                           enum=["invoice_pdf", "analysis_pptx", "report_pdf", "csv"]),
             "bill_id": string("Only artifacts for this bill."),
             "limit": integer("Default 10.", minimum=1, default=10),
         },

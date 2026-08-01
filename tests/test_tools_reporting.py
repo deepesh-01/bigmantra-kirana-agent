@@ -331,6 +331,62 @@ class TestDocuments:
         assert out["bytes"] == path.stat().st_size
         assert len(out["sha256"]) == 64
 
+    def test_every_success_path_describes_the_document_the_same_way(self, agent, sku):
+        """The transport captions a file by lifting sibling keys off the envelope.
+
+        So a key that only some branches carry produces a caption that depends
+        on which branch ran. ``reused_existing`` — the branch "send me that bill
+        again" takes — carried neither ``payable`` nor ``customer``, so a
+        reissued invoice arrived captioned with a serial and nothing else while
+        a freshly cut one carried the total.
+        """
+        agent.turn("tg:7:cap1")
+        agent.ok("create_customer", name="Ramesh")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill_id),
+                 lines=[{"sku_code": sku("maggi"), "quantity": "6"}])
+        agent.turn("tg:7:cap2")
+        agent.ok("finalize_bill", bill_id=str(bill_id),
+                 payments=[{"mode": "khata"}], customer_name="Ramesh")
+
+        agent.turn("tg:7:cap3")
+        fresh = agent.ok("create_invoice_pdf", bill_id=str(bill_id))
+        agent.turn("tg:7:cap4")
+        reused = agent.ok("create_invoice_pdf", bill_id=str(bill_id))
+        agent.turn("tg:7:cap5")
+        rebuilt = agent.ok("create_invoice_pdf", bill_id=str(bill_id), regenerate="true")
+
+        assert reused["reused_existing"] is True
+        assert rebuilt["regenerated"] is True
+        for label, out in (("fresh", fresh), ("reused", reused), ("rebuilt", rebuilt)):
+            assert out["customer"] == "Ramesh", label
+            assert out["payable"]["display"] == "₹84.00", label
+            assert out["invoice_no"] == fresh["invoice_no"], label
+
+    def test_the_customer_is_a_plain_string_because_the_caption_will_not_reach(
+            self, agent, sku):
+        """The transport lifts a value only if it is already a ``str``."""
+        agent.turn("tg:7:cap6")
+        agent.ok("create_customer", name="Ramesh")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill_id),
+                 lines=[{"sku_code": sku("maggi"), "quantity": "6"}])
+        agent.turn("tg:7:cap7")
+        agent.ok("finalize_bill", bill_id=str(bill_id),
+                 payments=[{"mode": "khata"}], customer_name="Ramesh")
+        agent.turn("tg:7:cap8")
+        out = agent.ok("create_invoice_pdf", bill_id=str(bill_id))
+        assert isinstance(out["customer"], str)
+
+    def test_a_walk_in_sale_carries_no_customer_rather_than_an_invented_one(
+            self, agent, sku):
+        """``None`` drops the segment from the caption. "Cash Customer" would be
+        a name on a tax invoice that nobody gave."""
+        data = sell(agent, sku("maggi"), "6", "cash", "tg:7:cap9")
+        agent.turn("tg:7:cap10")
+        out = agent.ok("create_invoice_pdf", bill_id=str(data["bill_id"]))
+        assert out["customer"] is None
+
     def test_the_invoice_payload_is_complete_and_snapshotted(self, agent, ctx, sku):
         data = sell(agent, sku("maggi"), "6", "cash", "tg:7:80")
         from kirana.tools.documents import build_invoice_payload

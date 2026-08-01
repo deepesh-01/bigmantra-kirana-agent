@@ -1,6 +1,6 @@
 """Skill: inventory — what the shop has, what came in, what is running out.
 
-Six tools. The boundary against **billing** is: inventory owns the *catalogue
+Seven tools. The boundary against **billing** is: inventory owns the *catalogue
 and the ledger*; billing owns *a transaction with a customer*. Selling moves
 stock, but the sale is a billing act, so ``finalize_bill`` lives in billing and
 writes the movement itself. Splitting it — billing calls an inventory
@@ -26,6 +26,7 @@ from ..money import format_paise
 from ..units import BASE_UNIT, Dimension, UnitError, parse_quantity
 from . import confirm
 from .common import (
+    catalogue_row,
     cogs_for,
     normalize_name,
     parse_money_arg,
@@ -205,6 +206,215 @@ def get_low_stock(ctx: ToolContext, conn: sqlite3.Connection, *,
         "_note": ("Suggested order quantities are rounded up to whole packs. They are "
                   "a suggestion from the reorder level, not an order."),
     })
+
+
+# ===========================================================================
+# list_catalogue — "show me the full stock list with prices and gst"
+# ===========================================================================
+
+#: One page of a listing. Set by the **output medium**, not by the database:
+#: the destination is a Telegram bubble on a phone, and twenty lines of
+#: "name — pack — price — slab — on hand" is roughly one screen and one message.
+#: Ask for more and the reply becomes a wall the owner scrolls past.
+CATALOGUE_PAGE_SIZE = 20
+
+#: The ceiling, and the reason the tool is paged at all. This shop has fifteen
+#: SKUs; a wholesaler-facing kirana has four hundred. Without a cap, "show me
+#: everything" is one call that spends most of the context window on a list
+#: nobody reads, and every later turn is answered with less room to think in.
+#: A row of this shape measures ~374 bytes, so fifty of them is about 18 kB of
+#: JSON — large, but bounded, and the envelope says loudly that it is page N of
+#: M so the model cannot mistake a capped page for the lot.
+CATALOGUE_PAGE_SIZE_MAX = 50
+
+
+@register(
+    "list_catalogue",
+    skill="inventory",
+    mutating=False,
+    rules=(("a listing is paged with a hard ceiling; there is no 'give me "
+           "everything' argument"),
+           ("an unrecognised category is refused with the real ones, never "
+           "answered with an empty list")),
+    description=(
+        "Page through the shop's catalogue when the owner wants a LIST rather than one "
+        "item: 'show me the full stock list with prices and GST', 'what do we carry in "
+        "dairy?', 'print the price list'. Each row is name, pack, shelf price, GST slab, "
+        "HSN, stock on hand and reorder level. Use find_products instead when the owner "
+        "named something — this tool searches for nothing. It is paged and the page size "
+        "is capped, so check has_more and page_count before telling the owner you have "
+        "shown them everything; if there are several pages, offer to narrow by category "
+        "rather than reading the whole catalogue out."
+    ),
+    schema=obj(
+        {
+            "page": integer("Which page, starting at 1. Default 1.", minimum=1,
+                            default=1),
+            "page_size": integer(
+                f"Rows per page. Default {CATALOGUE_PAGE_SIZE}, hard maximum "
+                f"{CATALOGUE_PAGE_SIZE_MAX}. A larger number is capped, not honoured, "
+                f"and the result says so.",
+                minimum=1, default=CATALOGUE_PAGE_SIZE),
+            "category": string(
+                "Only this category. Must be one the shop actually uses — the refusal "
+                "lists them, so call without it first if you do not know."),
+            "include_inactive": boolean(
+                "Also list delisted products. Default false.", default=False),
+        },
+        required=[],
+    ),
+)
+def list_catalogue(ctx: ToolContext, conn: sqlite3.Connection, *, page: int = 1,
+                   page_size: int = CATALOGUE_PAGE_SIZE, category: str | None = None,
+                   include_inactive: bool = False) -> ToolResult:
+    tool = "list_catalogue"
+    active_clause = "" if include_inactive else " WHERE is_active = 1"
+
+    # The category menu is computed over the *unfiltered* set on purpose: it is
+    # what the model offers the owner to narrow with, so it has to list the
+    # categories that exist rather than the one already chosen.
+    menu = conn.execute(
+        f"SELECT COALESCE(category, '(uncategorised)') AS category, COUNT(*) AS n"
+        f" FROM products{active_clause} GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+
+    clauses = [] if include_inactive else ["is_active = 1"]
+    params: list[Any] = []
+    chosen: str | None = None
+    if category not in (None, ""):
+        wanted = str(category).strip().lower()
+        for m in menu:
+            if m["category"].lower() == wanted:
+                chosen = m["category"]
+                break
+        if chosen is None:
+            # Returning an empty page here would have the model tell the owner
+            # "you carry nothing in dairy", which is a statement about the shop
+            # made out of a typo. Candidates, not a guess — same discipline as
+            # an ambiguous product lookup.
+            return refuse(
+                tool, RefusalCode.INVALID_ARGUMENT,
+                f"{category!r} is not a category this shop's catalogue uses.",
+                details={"given": category,
+                         "available_categories": [{"category": m["category"],
+                                                   "count": m["n"]} for m in menu]},
+                next_steps=[("Read the real categories back to the owner and ask which "
+                            "one they meant."),
+                            ("Or call list_catalogue without a category to page through "
+                            "everything.")],
+            )
+        clauses.append("COALESCE(category, '(uncategorised)') = ?")
+        params.append(chosen)
+
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    health = conn.execute(
+        "SELECT COUNT(*) AS total,"
+        " SUM(qty_on_hand_base <= 0) AS out,"
+        " SUM(qty_on_hand_base > 0 AND qty_on_hand_base <= reorder_level_base) AS low"
+        f" FROM products{where}", params).fetchone()
+    total = health["total"]
+
+    # The lower bounds are declared `minimum=1` in the schema and enforced by
+    # `validate_arguments` before dispatch opens the read, so `page_size=0`
+    # refuses with a sentence instead of quietly becoming 1. These clamps stay
+    # as a second line for any caller that reaches the function directly, but
+    # they are no longer the only thing standing between a nonsense page size
+    # and a confident answer built on it. The *upper* bound is deliberately not
+    # in the schema: an over-large page is capped and reported (D142), because
+    # "show me everything" is a reasonable thing to ask and an unreasonable
+    # thing to answer.
+    requested_size = max(1, int(page_size))
+    size = min(requested_size, CATALOGUE_PAGE_SIZE_MAX)
+    page_count = -(-total // size) if total else 0
+    page = max(1, int(page))
+    if page > 1 and page > page_count:
+        return refuse(
+            tool, RefusalCode.INVALID_ARGUMENT,
+            f"There is no page {page}: {total} item(s) at {size} a page is "
+            f"{page_count} page(s).",
+            details={"requested_page": page, "page_count": page_count,
+                     "total_count": total, "page_size": size,
+                     "filter": {"category": chosen,
+                                "include_inactive": bool(include_inactive)}},
+            next_steps=["Ask for a page between 1 and the page_count above.",
+                        ("Do not tell the owner the catalogue is empty — it is not; "
+                        "the page number was out of range.")],
+        )
+
+    offset = (page - 1) * size
+    params_page = [*params, size, offset]
+    rows = conn.execute(
+        # A stable total order is what makes paging coherent at all, so the
+        # ordering is fixed rather than an argument: category then name, which
+        # is also how the stock sits on the shelf. sku_code breaks ties so two
+        # identically named rows cannot swap places between page 1 and page 2.
+        f"SELECT * FROM products{where}"
+        f" ORDER BY category IS NULL, category, name, sku_code LIMIT ? OFFSET ?",
+        params_page,
+    ).fetchall()
+
+    items = [catalogue_row(r) for r in rows]
+    shown_from = offset + 1 if items else 0
+    shown_to = offset + len(items)
+    has_more = shown_to < total
+
+    warnings: list[dict[str, Any]] = []
+    if requested_size > CATALOGUE_PAGE_SIZE_MAX and has_more:
+        # Loud rather than silent: a capped page that looked complete is how the
+        # model comes to say "that's everything" over page 1 of eight.
+        #
+        # `and has_more` is the whole condition, and it was missing. The warning
+        # exists for exactly one job — stopping an overclaim — so it has to fire
+        # when the cap actually hid rows, and only then. On a fifteen-product
+        # shop `page_size=1000` was capped to 50, returned all fifteen with
+        # has_more false, and still warned "not the whole catalogue": a warning
+        # that stopped the model saying something true. A warning the reader
+        # learns to discount is worse than no warning, because the case it was
+        # written for is the one it then gets discounted in.
+        warnings.append({
+            "code": "PAGE_SIZE_CAPPED",
+            "message": (f"{requested_size} rows were asked for; the maximum is "
+                        f"{CATALOGUE_PAGE_SIZE_MAX}. This is {shown_from}-{shown_to} "
+                        f"of {total}, page {page} of {page_count} — not the whole "
+                        f"catalogue. Asking for a bigger page will not return more."),
+        })
+
+    note = ("Prices are the shelf price and the GST shown is already inside it, not "
+            "added to it. Quote name, price, slab and stock as they appear here.")
+    if has_more:
+        note += (f" This is {shown_from}-{shown_to} of {total}. Do not call this "
+                 f"repeatedly to assemble the whole catalogue — tell the owner how "
+                 f"many there are and offer to narrow by category, or ask which page.")
+
+    return ok(tool, {
+        "page": page,
+        "page_size": size,
+        "page_count": page_count,
+        "total_count": total,
+        "shown": f"{shown_from}-{shown_to} of {total}" if items else f"0 of {total}",
+        "has_more": has_more,
+        "filter": {"category": chosen, "include_inactive": bool(include_inactive)},
+        "items": items,
+        # The menu is a *navigation aid*, not part of the answer. It exists so a
+        # multi-page catalogue can be narrowed — "Staples 6, Dairy 2, which?" —
+        # and so a mistyped category can be refused with the real ones. Reciting
+        # it alongside a complete list is noise, and a live run was right not to.
+        "categories": [{"category": m["category"], "count": m["n"]} for m in menu],
+        "_categories_are_for": ("narrowing when there is more than one page, and for "
+                                "naming the real ones if the owner asks for a category "
+                                "that does not exist. Do not read them out beside a "
+                                "list that is already complete."),
+        # Counted over the whole filtered set, not this page. A per-page figure
+        # would be true and useless: "3 running low" is a sentence about the
+        # shop, and the model would say it on page 1 of 8.
+        "stock_health": {
+            "low": health["low"] or 0,
+            "out": health["out"] or 0,
+            "_scope": ("the whole list, not just this page. get_low_stock has the "
+                       "shortfall and what to order"),
+        },
+        "_note": note,
+    }, warnings=warnings)
 
 
 # ===========================================================================
@@ -393,6 +603,31 @@ def receive_stock(ctx: ToolContext, conn: sqlite3.Connection, *,
 # add_product — the one place the owner supplies a price and a slab
 # ===========================================================================
 
+#: Everything ``add_product`` refuses without, in the order the owner would say
+#: them. **This is not the same list as the schema's ``required``, and the
+#: difference is the point.**
+#:
+#: ``required`` is a shape check, run by ``dispatch`` before the transaction
+#: opens, and ``dispatch`` cannot read the catalogue. The other two entries are
+#: *business* refusals whose content is the whole value: no ``hsn_code`` returns
+#: HSN codes similar items in this shop already use, which is what stops one
+#: being invented; no pack size returns the choice between a sealed pack and a
+#: loose weight, which is what decides how every future quantity is parsed.
+#: Promoting either into ``required`` would move the refusal to the layer that
+#: cannot say anything useful, trading a grounding guard for an error message.
+#:
+#: So the two lists stay different on purpose, and the **description** is
+#: generated from this one rather than written next to it. A live run asked the
+#: owner for the four ``required`` fields, got them, then asked for the HSN, then
+#: asked for the pack size — which he had typed in his first word ("Colgate
+#: Strong Teeth **100g**"). Four owner turns to add one product, because the
+#: guidance was keyed off the shorter list.
+ADD_PRODUCT_MUST_HAVE: tuple[str, ...] = (
+    "name", "gst_rate_percent", "mrp_rupees", "cost_rupees", "hsn_code",
+    "pack_size (or sold_by, for something loose)",
+)
+
+
 @register(
     "add_product",
     skill="inventory",
@@ -405,9 +640,15 @@ def receive_stock(ctx: ToolContext, conn: sqlite3.Connection, *,
         "Create a NEW catalogue item. This is the only tool that accepts a price and a "
         "GST slab from outside the database, so use it only when the owner is genuinely "
         "introducing a product — check with find_products first. Every figure must come "
-        "from the owner: never guess an HSN code, a slab, a cost or an MRP. If you do "
-        "not know the HSN, call this without it and the refusal will offer codes "
-        "already used by similar items in this shop."
+        "from the owner: never guess an HSN code, a slab, a cost or an MRP. "
+        "This tool refuses without EVERY one of: " + ", ".join(ADD_PRODUCT_MUST_HAVE)
+        + ". Ask for all of them in one breath before calling — asking for some, then "
+        "discovering the rest one refusal at a time, costs the owner a message each. "
+        "Read what he has already told you first: the pack size is usually inside the "
+        "name he said ('Colgate Strong Teeth 100g' is a 100g pack), and never ask again "
+        "for something he has typed. If he does not know the HSN, call without it and "
+        "the refusal offers codes already used by similar items in this shop — that is "
+        "a way to help him choose, not a way to skip it."
     ),
     schema=obj(
         {
@@ -417,12 +658,19 @@ def receive_stock(ctx: ToolContext, conn: sqlite3.Connection, *,
                 "The slab the OWNER stated: '0', '5', '12', '18', '28'. Do not infer one."),
             "mrp_rupees": string("Maximum retail price, tax-inclusive, as printed on the pack."),
             "cost_rupees": string("What the shop pays the distributor, tax-inclusive."),
-            "hsn_code": string("4-digit HSN. Omit to receive suggestions from the catalogue."),
+            "hsn_code": string(
+                "4-digit HSN, from the owner. Mandatory — a GST invoice without one is "
+                "not a tax invoice. Omitting it is not a way to skip it: the refusal "
+                "comes back with codes similar items in this shop already use, so the "
+                "owner can pick rather than being asked to recall one."),
             "pack_size": string(
-                "The sealed pack, e.g. '100g', '5kg', '1l', '12 pc'. Omit for a loose "
-                "item sold by weight."),
+                "The sealed pack, e.g. '100g', '5kg', '1l', '12 pc'. Usually already "
+                "inside the name the owner said — 'Colgate Strong Teeth 100g' is a "
+                "100g pack — so read his words before asking. Give this or sold_by; "
+                "without one of the two the shop cannot price the item."),
             "sold_by": string(
-                "For a LOOSE item only: the unit it is weighed out in.",
+                "For a LOOSE item only: the unit it is weighed out in. The alternative "
+                "to pack_size, not an extra.",
                 enum=["kg", "l", "piece"]),
             "sku_code": string("Short code. Derived from the name if omitted."),
             "brand": string("Brand, if the owner said one."),
@@ -696,6 +944,14 @@ def adjust_stock(ctx: ToolContext, conn: sqlite3.Connection, *, sku_code: str,
         rq = resolve_qty(row, quantity)
         if isinstance(rq, ToolResult):
             return _retool(rq, tool)
+        # `movement` is a closed set in the schema and `validate_arguments`
+        # enforces it before this runs, so the fallback is unreachable through
+        # dispatch. It stays for a direct caller, but it is no longer load
+        # bearing — and it must not be, because falling back to "adjustment"
+        # turns a `return_in` (stock **in**) into a write-off (stock **out**).
+        # The STOCK_WRITE_OFF confirmation below did catch that, which is why it
+        # was survivable; a guard whose correctness depends on a later guard
+        # noticing is not one.
         movement_type = movement if movement in (
             "damage", "expiry", "adjustment", "return_in") else "adjustment"
         delta = rq.qty_base if movement_type == "return_in" else -rq.qty_base

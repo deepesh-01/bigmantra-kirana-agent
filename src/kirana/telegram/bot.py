@@ -18,10 +18,16 @@ What the transport genuinely owns
 * **Which delivery of an update is real.** The claim happens in the runtime, but
   the identity — ``tg:<chat_id>:<update_id>`` — is minted here, because
   ``update_id`` is a transport fact.
-* **Making a slow turn legible.** Typing indicator, and one honest note if the
-  turn runs long.
+* **Making a slow turn legible.** Typing indicator, and a progress note that
+  names the current step and is edited in place rather than re-posted.
+* **Quoting, or not quoting, the message being answered.** Bookkeeping over
+  message *ids*, never over message *text*.
 * **Getting bytes out.** 4096-character splitting, and PDFs and decks as
-  documents.
+  documents with a caption built from strings the tool layer already formatted.
+
+Two of the things here are experiments and ship switched off — inline choice
+buttons and the pinned running draft. Both are described where they are defined
+and in ``docs/DECISIONS.md`` D131 and D133.
 """
 
 from __future__ import annotations
@@ -30,19 +36,31 @@ import asyncio
 import contextlib
 import html
 import logging
+import secrets
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Self
 
-from telegram import Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.error import TelegramError
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
+from ..agent.artifacts import caption
+from ..agent.choices import MAX_CHOICES
 from ..agent.config import TelegramConfig
 from ..agent.runtime import AgentRuntime, TurnResult
+from ..units import pluralise_pack
 from .format import chunk
 
-__all__ = ["KiranaBot", "build_application"]
+__all__ = ["ALLOWED_UPDATES", "BOT_COMMANDS", "KiranaBot", "build_application"]
 
 log = logging.getLogger(__name__)
 
@@ -64,61 +82,423 @@ NEW_CHAT = (
 
 NOT_OWNER = "This bot is not open to you."
 
-WORKING_NOTE = "Working on it…"
+#: The two commands registered with BotFather, and **only** these two. Both are
+#: transport-level: one clears the conversation, one prints static text, and
+#: neither reaches the model. A ``/bill`` or a ``/stock`` in this tuple would be
+#: an intent router with Telegram's own autocomplete drawn on it — the brief
+#: calls that an automatic fail, and a test asserts the tuple stays this size.
+BOT_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("new", "Start a fresh conversation — your books are untouched"),
+    ("help", "What this bot is and how to talk to it"),
+)
+
+#: The update kinds the poller subscribes to. ``callback_query`` is here so a
+#: tapped choice button is delivered; it costs nothing when the feature is off,
+#: because with no buttons sent there are no callback queries to receive.
+ALLOWED_UPDATES = ("message", "edited_message", "callback_query")
+
+
+# ---------------------------------------------------------------------------
+# the progress note
+# ---------------------------------------------------------------------------
+
+#: What the owner is told the bot is doing, keyed by the tool it is doing it
+#: with. **This map decides nothing.** It is read after the model has already
+#: chosen a tool and the tool is already running; changing a phrase changes a
+#: word on screen and nothing else, and deleting the whole map leaves every turn
+#: behaving identically with :data:`GENERIC_STEP` on the note. It is presentation
+#: for work already under way, which is why a lookup on a tool name is not the
+#: routing the brief forbids: routing is *choosing* the tool, and that choice
+#: happened inside the model several hundred milliseconds ago.
+#:
+#: A tool that is not in here is not a bug and needs no entry.
+STEP_PHRASES: dict[str, str] = {
+    "find_products": "Looking that up in the catalogue…",
+    "list_catalogue": "Reading the catalogue…",
+    "get_stock_ledger": "Checking the stock ledger…",
+    "get_low_stock": "Checking what is running low…",
+    "receive_stock": "Booking the stock in…",
+    "add_product": "Adding it to the catalogue…",
+    "adjust_stock": "Adjusting stock…",
+    "open_bill": "Starting a bill…",
+    "get_draft_bill": "Reading the draft bill…",
+    "add_bill_lines": "Putting it on the bill…",
+    "remove_bill_lines": "Taking it off the bill…",
+    "discard_draft": "Throwing the draft away…",
+    "finalize_bill": "Cutting the bill…",
+    "void_bill": "Voiding the invoice…",
+    "create_invoice_pdf": "Making the invoice PDF…",
+    "create_analysis_deck": "Building the deck…",
+    "list_artifacts": "Finding the file…",
+    "find_customers": "Looking up the khata page…",
+    "create_customer": "Opening a khata page…",
+    "record_khata_charge": "Writing it on the khata…",
+    "record_khata_payment": "Recording the payment…",
+    "get_khata_statement": "Reading the khata…",
+    "get_preferences": "Checking your standing preferences…",
+    "set_preference": "Saving that preference…",
+    "get_sales_summary": "Adding up the day…",
+    "get_gst_summary": "Working out the tax summary…",
+    "close_day": "Closing the day…",
+    "read_skill": "Checking how this is done…",
+}
+
+#: The note for a tool with no phrase, and the note before any tool has been
+#: called at all. The honest fallback if the map above were ever judged to be
+#: over the line: delete the map, keep this.
+GENERIC_STEP = "Working on it…"
+
+#: Three different things put a tap here — this process restarted, the token
+#: aged out of the bounded registry, or `/new` threw the conversation away — and
+#: the owner cannot tell them apart, so the sentence must be true of all three.
+#: It used to say *"from before I was restarted"*, which was false in two cases
+#: out of three and, worse, false in the one the owner causes himself.
+STALE_BUTTON = (
+    "I do not have that button any more — it belongs to a conversation I have "
+    "since forgotten. Just type it and I will pick it up."
+)
+
+#: The second tap on a keyboard that is on its way out. Delivered as Telegram's
+#: own toast rather than as a message: it is feedback about a tap, not a turn.
+ALREADY_TAPPED = "You already picked that one."
+
+#: What marks a tapped choice in the transcript. A separator, not a sentence:
+#: everything after it is the button's own label, which is a string the tool
+#: layer authored and the owner could have typed.
+CHOSEN_PREFIX = "→ "
+
+#: Every send of the turn's reply failed. The runtime believes it spoke, because
+#: it hands text to a sink and the sink is what failed, so the correction has to
+#: come from here — the only place that knows a message did not leave.
+NOTHING_DELIVERED = (
+    "I had an answer for that but Telegram would not take it. Nothing further will run "
+    "from that message — ask me to read the current state back."
+)
+
+#: A long reply is split into 4096-character pieces and one of them was lost.
+PART_UNDELIVERED = (
+    "Part of that reply did not get through. Ask me to read it back rather than going "
+    "on what you can see."
+)
+
+
+def _step_phrase(tool_name: str) -> str:
+    """Presentation for a tool call that is already happening."""
+    return STEP_PHRASES.get(tool_name.removeprefix("mcp__kirana__"), GENERIC_STEP)
+
+
+# ---------------------------------------------------------------------------
+# transport bookkeeping
+# ---------------------------------------------------------------------------
+
+
+class _ChatTraffic:
+    """Which inbound message is the newest one in a chat. Ids only, never text.
+
+    The reply-quote exists to disambiguate, and it only disambiguates when there
+    is something to disambiguate. In a one-at-a-time conversation — which is
+    almost every conversation at a counter — every reply quoting the message
+    directly above it doubles the height of the chat and tells the owner nothing
+    he did not already know.
+
+    So the quote is attached when, *at the moment the reply is sent*, the message
+    being answered is no longer the newest one the owner has sent. Evaluated
+    late on purpose: a second message can arrive while the first turn is still
+    running, and it is exactly that case the quote is for.
+    """
+
+    def __init__(self) -> None:
+        self.newest_inbound_id: int | None = None
+        #: The pinned running-draft message, when that experiment is switched on.
+        self.pinned_message_id: int | None = None
+        self.pinned_bill_id: str | None = None
+
+    def note_inbound(self, message_id: int | None) -> None:
+        if message_id is not None:
+            self.newest_inbound_id = message_id
+
+    def should_quote(self, message_id: int | None) -> bool:
+        if message_id is None:
+            return False
+        return self.newest_inbound_id != message_id
+
+
+class _ChoiceEntry:
+    """One minted token: what it says, whose chat it belongs to, who spent it."""
+
+    __slots__ = ("chat_id", "message_id", "message_text", "sentence", "used_by")
+
+    def __init__(self, sentence: str, chat_id: int, message_id: int | None = None,
+                 message_text: str | None = None) -> None:
+        self.sentence = sentence
+        self.chat_id = chat_id
+        #: The reply the keyboard was drawn onto, and its text. Held so a tap
+        #: can be written into the transcript by editing that message rather
+        #: than by adding a bubble — see :meth:`KiranaBot._echo_choice`.
+        self.message_id = message_id
+        self.message_text = message_text
+        #: The ``update_id`` of the callback query that claimed this token, or
+        #: ``None``. An id rather than a boolean, which is the whole trick — see
+        #: :meth:`_ChoiceRegistry.claim`.
+        self.used_by: int | None = None
+
+
+class _Claim:
+    """The answer to "may this tap run?", and why not when it may not."""
+
+    __slots__ = ("entry", "fresh", "reason", "sentence")
+
+    def __init__(self, sentence: str | None, reason: str,
+                 entry: _ChoiceEntry | None = None, fresh: bool = False) -> None:
+        self.sentence = sentence
+        self.reason = reason
+        self.entry = entry
+        #: Whether this delivery is the one that *spent* the token, as opposed
+        #: to Telegram re-delivering the update that already did. Both are
+        #: allowed through — the runtime's claim table is what recognises a
+        #: redelivery — but anything with a side effect outside that table, the
+        #: transcript echo above all, must happen once.
+        self.fresh = fresh
+
+    def __bool__(self) -> bool:
+        return self.sentence is not None
+
+
+class _ChoiceRegistry:
+    """Opaque ids for the sentences behind inline buttons.
+
+    Telegram allows 64 bytes of ``callback_data``, which is not a sentence, so
+    the button carries a token and the token resolves here. Deliberately **not**
+    persisted: a button is a piece of chat UI, and a process that has restarted
+    is entitled to have forgotten which keyboard it drew. A tap on a stale
+    button says so in one line and asks the owner to type it, which is a worse
+    outcome than a database table and a much smaller one than a transport that
+    can resurrect a choice whose context is gone.
+
+    Three things it does that a plain ``dict`` did not, each of which was a real
+    observed failure:
+
+    **Single tap is enforced here, not on the network.** It used to rest on
+    ``edit_message_reply_markup(None)`` — a round trip, wrapped in
+    ``suppress(TelegramError)``, racing the owner's thumb. Two taps are two
+    updates with two different ``update_id`` values, so both claimed cleanly and
+    both ran a full turn. The claim below is local, synchronous and happens
+    before anything else can.
+
+    **A redelivery is still not a second tap.** The token is *not* popped on
+    use; it records the ``update_id`` that spent it. The same update arriving
+    again re-claims successfully and reaches the runtime's persisted claim
+    table, which is the one thing entitled to say "already answered". A
+    *different* update is refused. Popping would have turned Telegram's own
+    retry into "that button expired", which is a lie about why nothing happened.
+
+    **A token resolves in the chat that minted it and nowhere else.** One
+    registry serves the process; the owner's phone and a group both go through
+    it. Without the check, a token minted in one chat answered a question in
+    another.
+    """
+
+    def __init__(self, capacity: int = 512) -> None:
+        self._entries: OrderedDict[str, _ChoiceEntry] = OrderedDict()
+        self._capacity = capacity
+
+    def add(self, sentence: str, *, chat_id: int, message_id: int | None = None,
+            message_text: str | None = None) -> str:
+        token = secrets.token_urlsafe(9)
+        self._entries[token] = _ChoiceEntry(sentence, int(chat_id), message_id,
+                                            message_text)
+        while len(self._entries) > self._capacity:
+            self._entries.popitem(last=False)
+        return token
+
+    def claim(self, token: str | None, *, chat_id: int, update_id: int) -> _Claim:
+        """Spend a token for one callback update. See the class docstring."""
+        entry = self._entries.get(token) if token else None
+        if entry is None or entry.chat_id != int(chat_id):
+            # A token this process never minted, one that has aged out, one from
+            # a conversation `/new` ended — and one minted in a different chat,
+            # which from here is indistinguishable from not existing and should
+            # stay that way.
+            return _Claim(None, "unknown")
+        if entry.used_by is not None and entry.used_by != int(update_id):
+            return _Claim(None, "already_used")
+        fresh = entry.used_by is None
+        entry.used_by = int(update_id)
+        return _Claim(entry.sentence, "ok", entry, fresh=fresh)
+
+    def forget_chat(self, chat_id: int) -> None:
+        """Drop every token minted for one chat. Called by ``/new``.
+
+        A button is part of the conversation it was drawn into. Leaving the
+        tokens alive across `/new` meant a tap on a keyboard three messages up
+        ran a full turn that injected a product name as the *first* message of a
+        conversation with no context for it — which is exactly what the audit
+        watched happen.
+        """
+        chat_id = int(chat_id)
+        for token in [t for t, e in self._entries.items() if e.chat_id == chat_id]:
+            del self._entries[token]
 
 
 class TelegramSink:
-    """Pushes assistant text to the chat the moment the model finishes a thought."""
+    """Pushes assistant text to the chat, and keeps two facts the handler needs.
 
-    def __init__(self, bot: Any, chat_id: int, reply_to: int | None = None) -> None:
+    ``last_message_id`` is the message a choice keyboard would be attached to —
+    the reply that already contains the question in prose. ``tools`` is the
+    step trace, forwarded to the progress note.
+
+    It also counts what actually left the process. The loop records a chunk in
+    ``TurnOutcome.texts`` *before* handing it here, so a send that fails leaves
+    the runtime believing it spoke and suppressing its own fallback. That was
+    survivable when a turn was several messages; under the buffering that
+    releases a turn as one send, a single failure is total silence. The runtime
+    cannot see it — the sink is the thing that failed — so the count is kept
+    here and read by :meth:`KiranaBot._turn`.
+    """
+
+    def __init__(self, bot: Any, chat_id: int, message_id: int | None = None,
+                 traffic: _ChatTraffic | None = None,
+                 activity: _Activity | None = None) -> None:
         self._bot = bot
         self._chat_id = chat_id
-        self._reply_to = reply_to
+        self._message_id = message_id
+        self._traffic = traffic
+        self._activity = activity
+        self._quoted = False
         self.tools: list[str] = []
+        self.last_message_id: int | None = None
+        #: The text of that message. Kept so a tapped button can be written
+        #: into the transcript by editing the question it answers.
+        self.last_text: str | None = None
+        #: Pieces handed to Telegram, and pieces Telegram took.
+        self.attempted = 0
+        self.delivered = 0
+
+    def _reply_to(self) -> int | None:
+        """Whether this piece quotes the owner's message. See :class:`_ChatTraffic`."""
+        if self._quoted or self._message_id is None or self._traffic is None:
+            return None
+        if not self._traffic.should_quote(self._message_id):
+            return None
+        return self._message_id
+
+    @property
+    def lost(self) -> int:
+        """Pieces the owner will never see."""
+        return self.attempted - self.delivered
 
     async def on_text(self, text: str) -> None:
         for piece in chunk(text):
+            reply_to = self._reply_to()
+            self.attempted += 1
             try:
-                await self._bot.send_message(
+                sent = await self._bot.send_message(
                     chat_id=self._chat_id, text=piece,
-                    reply_to_message_id=self._reply_to,
+                    reply_to_message_id=reply_to,
                     allow_sending_without_reply=True,
                 )
             except TelegramError:
                 log.exception("chat %s: could not send a reply chunk", self._chat_id)
-            self._reply_to = None  # only the first piece quotes the owner's message
+                continue
+            self.delivered += 1
+            if reply_to is not None:
+                self._quoted = True  # only the first piece quotes the owner
+            self.last_message_id = getattr(sent, "message_id", None)
+            self.last_text = piece
 
     async def on_tool(self, tool_name: str) -> None:
         self.tools.append(tool_name)
+        if self._activity is not None:
+            self._activity.note_tool(tool_name)
 
 
 class _Activity:
-    """Typing indicator, plus one honest note if the turn runs long.
+    """Typing indicator, plus a progress note that says what is happening.
 
-    Telegram clears "typing…" after about five seconds, so it has to be re-sent.
-    A tool-chaining turn — look up four products, open a bill, add lines, price
-    it, finalise — routinely runs past that, and a bot that shows nothing during
-    it looks dead.
+    Telegram clears "typing…" after about five seconds, so it has to be re-sent;
+    the live run had it continuously visible on every turn and that must not
+    regress, which is why the send cadence below is unchanged even though the
+    loop now ticks faster.
+
+    The note itself is one message, posted once the turn passes
+    ``progress_after_s``, **edited** as the model moves from one tool to the
+    next, and **deleted when the turn ends**. Posting a fresh note per step was
+    the alternative and it is worse: three "still working" bubbles in a row is
+    the shape of a bot in trouble.
+
+    That deletion was missing in the first version and it was the most visible
+    regression of the second live run: about half of all turns crossed the
+    threshold, so *"Booking the stock in…"* and *"Cutting the bill…"* were left
+    sitting permanently above the answer, and a double-send produced four
+    bubbles for one question with two of them corpses. A progress note is a
+    statement about *now*; the moment it stops being true it is litter.
     """
+
+    #: How often the loop wakes. Small enough that a step change shows up
+    #: promptly, and decoupled from how often a typing action is actually sent.
+    TICK_S = 0.5
 
     def __init__(self, bot: Any, chat_id: int, config: TelegramConfig) -> None:
         self._bot = bot
         self._chat_id = chat_id
         self._config = config
         self._task: asyncio.Task | None = None
+        self._phrase = GENERIC_STEP
+        self._shown: str | None = None
+        self._note_id: int | None = None
+
+    def note_tool(self, tool_name: str) -> None:
+        """Record the step. Synchronous, so it never adds latency to the turn."""
+        self._phrase = _step_phrase(tool_name)
+
+    async def _show(self) -> None:
+        if self._phrase == self._shown:
+            return
+        phrase = self._phrase
+        try:
+            if self._note_id is None:
+                sent = await self._bot.send_message(self._chat_id, phrase)
+                self._note_id = getattr(sent, "message_id", None)
+            else:
+                await self._bot.edit_message_text(
+                    chat_id=self._chat_id, message_id=self._note_id, text=phrase)
+        except TelegramError:
+            log.debug("chat %s: could not update the progress note", self._chat_id,
+                      exc_info=True)
+            return
+        self._shown = phrase
 
     async def _run(self) -> None:
         elapsed = 0.0
-        noted = False
+        since_typing: float | None = None
+        # Never coarser than the typing cadence: the indicator's timing is the
+        # one thing in this class that was already right.
+        tick = self.TICK_S
+        if 0 < self._config.typing_interval_s < tick:
+            tick = self._config.typing_interval_s
         while True:
-            with contextlib.suppress(TelegramError):
-                await self._bot.send_chat_action(self._chat_id, ChatAction.TYPING)
-            await asyncio.sleep(self._config.typing_interval_s)
-            elapsed += self._config.typing_interval_s
-            if not noted and elapsed >= self._config.progress_after_s:
-                noted = True
+            if since_typing is None or since_typing >= self._config.typing_interval_s:
                 with contextlib.suppress(TelegramError):
-                    await self._bot.send_message(self._chat_id, WORKING_NOTE)
+                    await self._bot.send_chat_action(self._chat_id, ChatAction.TYPING)
+                since_typing = 0.0
+            if elapsed >= self._config.progress_after_s:
+                await self._show()
+            await asyncio.sleep(tick)
+            elapsed += tick
+            since_typing += tick
+
+    async def _clear(self) -> None:
+        """Take the note down. Best effort — a note that outlives its turn is
+        litter, but failing to delete one must not fail the turn."""
+        note_id, self._note_id = self._note_id, None
+        self._shown = None
+        if note_id is None:
+            return
+        try:
+            await self._bot.delete_message(chat_id=self._chat_id, message_id=note_id)
+        except TelegramError:
+            log.debug("chat %s: could not delete the progress note", self._chat_id,
+                      exc_info=True)
 
     async def __aenter__(self) -> Self:
         self._task = asyncio.create_task(self._run())
@@ -129,6 +509,7 @@ class _Activity:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
+        await self._clear()
 
 
 class KiranaBot:
@@ -137,6 +518,14 @@ class KiranaBot:
     def __init__(self, runtime: AgentRuntime, config: TelegramConfig) -> None:
         self.runtime = runtime
         self.config = config
+        self._traffic: dict[int, _ChatTraffic] = {}
+        self._choices = _ChoiceRegistry()
+
+    def traffic(self, chat_id: int) -> _ChatTraffic:
+        existing = self._traffic.get(chat_id)
+        if existing is None:
+            existing = self._traffic[chat_id] = _ChatTraffic()
+        return existing
 
     # -- authorisation -----------------------------------------------------
 
@@ -174,6 +563,10 @@ class KiranaBot:
         if not allowed or update.effective_chat is None:
             return
         await self.runtime.reset_chat(update.effective_chat.id)
+        # The transport's own half of "forget the conversation". A keyboard from
+        # the ended conversation is part of it: `reset_chat` clears the model's
+        # session, and this clears the buttons that were drawn into it.
+        self._choices.forget_chat(update.effective_chat.id)
         if update.effective_message is not None:
             await update.effective_message.reply_text(NEW_CHAT)
 
@@ -190,20 +583,145 @@ class KiranaBot:
             return
 
         text = message.text or message.caption or ""
+        traffic = self.traffic(chat.id)
+        traffic.note_inbound(message.message_id)
+        await self._turn(
+            context.bot, chat.id,
+            owner_id=owner_id or str(chat.id),
+            text=text,
+            update_id=update.update_id,
+            reply_to_message_id=message.message_id,
+        )
+
+    async def on_choice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """A tapped inline button. Becomes an ordinary turn, in an ordinary way.
+
+        The whole point of this handler is that it is boring. It resolves the
+        token to the sentence the owner chose and calls :meth:`_turn` with it,
+        with a turn key minted from *this* update — ``tg:<chat>:<update_id>`` for
+        the callback query, which is a different update from the message that
+        offered the button. Everything downstream therefore behaves exactly as it
+        does for a typed reply, including the one that matters: a confirmation
+        token issued by the earlier turn is being redeemed in a later one, so the
+        different-turn rule in ``src/kirana/tools/confirm.py`` is satisfied by
+        the same mechanism and not by an exception carved out for buttons.
+        """
+        allowed, owner_id = await self._authorised(update)
+        query = update.callback_query
+        chat = update.effective_chat
+        if query is None or chat is None:
+            return
+
+        # Claimed before anything is awaited, and never for a stranger. The
+        # claim — not the keyboard edit below — is what makes a double tap run
+        # once; see :class:`_ChoiceRegistry`.
+        claim = (self._choices.claim(query.data, chat_id=chat.id,
+                                     update_id=update.update_id)
+                 if allowed else _Claim(None, "unknown"))
+        with contextlib.suppress(TelegramError):
+            # Answer first: Telegram spins the button for ~15 s otherwise, and a
+            # turn can outlast that.
+            await query.answer(
+                text=claim.sentence or (ALREADY_TAPPED
+                                        if claim.reason == "already_used" else None))
+        if not allowed:
+            return
+        # Write the choice into the transcript *before* the turn runs, and take
+        # the keyboard away in the same breath where possible.
+        echoed = await self._echo_choice(context.bot, chat.id, claim)
+        if not echoed:
+            # Belt to the claim's braces: the keyboard goes away so the owner is
+            # not invited to tap something that would now be refused. Best
+            # effort, and nothing depends on it succeeding any more.
+            with contextlib.suppress(TelegramError):
+                await query.edit_message_reply_markup(reply_markup=None)
+        if claim.reason == "already_used":
+            # The toast said so. A chat message here would be a second bubble
+            # about a tap that changed nothing.
+            log.info("chat %s: second tap on a spent button, update %s",
+                     chat.id, update.update_id)
+            return
+        if not claim:
+            with contextlib.suppress(TelegramError):
+                await context.bot.send_message(chat.id, STALE_BUTTON)
+            return
+
+        await self._turn(
+            context.bot, chat.id,
+            owner_id=owner_id or str(chat.id),
+            text=claim.sentence or "",
+            update_id=update.update_id,
+            reply_to_message_id=None,
+        )
+
+    async def _echo_choice(self, bot: Any, chat_id: int, claim: _Claim) -> bool:
+        """Put the tapped sentence in the chat, where a typed one would have been.
+
+        Without this the transcript is the bot talking to itself. Verbatim from
+        the second live run, after a tap that followed ``/new``::
+
+            Bot: "New chat. I have forgotten what we were talking about…"
+            Bot: "Chakki Fresh Atta (loose) — ₹42.00/kg, GST nil, 60 kg in stock."
+
+        — with no owner message between them. Worse, a tap on the oversell
+        keyboard put a ₹6,118.00 line on a bill with no visible instruction from
+        the owner. A shop's chat is its audit trail; a keyboard that empties it
+        is worse than no keyboard, which is why this is the precondition for
+        buttons shipping on at all.
+
+        Preferred form is an **edit of the question**, appending ``→ <choice>``,
+        because it costs no new bubble, it puts the answer against the question
+        it answers, and passing no ``reply_markup`` removes the keyboard in the
+        same round trip. Falls back to a message of its own when the offering
+        message is not known or the edit is refused — a trace in the wrong shape
+        beats no trace.
+
+        Runs **once per token**, not once per delivery. A redelivered callback
+        query re-claims successfully on purpose, so that the runtime's claim
+        table is what recognises it — but the edit it would repeat produces
+        byte-identical text, Telegram answers "message is not modified", and the
+        fallback below would then post the echo a second time as a bubble. A
+        redelivery must be invisible in the chat.
+
+        Returns whether the keyboard was already removed by the edit.
+        """
+        if not claim.sentence or not claim.fresh:
+            return False
+        entry = claim.entry
+        line = f"{CHOSEN_PREFIX}{claim.sentence}"
+        if entry is not None and entry.message_id is not None and entry.message_text:
+            try:
+                await bot.edit_message_text(chat_id=chat_id,
+                                            message_id=entry.message_id,
+                                            text=f"{entry.message_text}\n\n{line}")
+            except TelegramError:
+                log.debug("chat %s: could not append the choice to its question",
+                          chat_id, exc_info=True)
+            else:
+                return True
+        with contextlib.suppress(TelegramError):
+            await bot.send_message(chat_id, line)
+        return False
+
+    async def _turn(self, bot: Any, chat_id: int, *, owner_id: str, text: str,
+                    update_id: int, reply_to_message_id: int | None) -> TurnResult:
+        """One turn, from either kind of update. No inspection of ``text``."""
         # The idempotency scope for the whole turn. Minted here because
         # update_id is a transport fact; consumed by every mutating tool call
         # through ToolContext.turn_key.
-        turn_key = f"tg:{chat.id}:{update.update_id}"
+        turn_key = f"tg:{chat_id}:{update_id}"
+        traffic = self.traffic(chat_id)
 
-        sink = TelegramSink(context.bot, chat.id, reply_to=message.message_id)
-        async with _Activity(context.bot, chat.id, self.config):
+        async with _Activity(bot, chat_id, self.config) as activity:
+            sink = TelegramSink(bot, chat_id, message_id=reply_to_message_id,
+                                traffic=traffic, activity=activity)
             result = await self.runtime.run_turn(
-                chat_id=chat.id,
-                owner_id=owner_id or str(chat.id),
+                chat_id=chat_id,
+                owner_id=owner_id,
                 text=text,
                 turn_key=turn_key,
                 source="telegram",
-                update_id=update.update_id,
+                update_id=update_id,
                 sink=sink,
             )
 
@@ -215,19 +733,52 @@ class KiranaBot:
             # running it. The runtime has already put a sentence about the second
             # through the sink; either way there is nothing more to attach.
             log.info("chat %s: no reply generated for %s (%s)",
-                     chat.id, turn_key, result.dedupe_reason)
-            return
+                     chat_id, turn_key, result.dedupe_reason)
+            return result
 
-        await self._send_artifacts(context.bot, chat.id, result)
+        await self._repair_silence(bot, chat_id, sink)
+        await self._send_artifacts(bot, chat_id, result)
+        await self._offer_choices(bot, chat_id, result, sink)
+        await self._update_pinned_draft(bot, chat_id, result, traffic)
+        return result
+
+    # -- what leaves the process ------------------------------------------
+
+    @staticmethod
+    async def _repair_silence(bot: Any, chat_id: int, sink: TelegramSink) -> None:
+        """Say something when the reply itself could not be sent.
+
+        Counted rather than inferred, and deliberately quiet in the two cases
+        that look similar and are not: a turn that was *muted* by ``/new``
+        attempted nothing, and a turn the model answered normally lost nothing.
+        Only a piece that was handed to Telegram and refused gets a sentence.
+        """
+        if sink.lost <= 0:
+            return
+        log.error("chat %s: %d of %d reply piece(s) never left the process",
+                  chat_id, sink.lost, sink.attempted)
+        note = PART_UNDELIVERED if sink.delivered else NOTHING_DELIVERED
+        with contextlib.suppress(TelegramError):
+            await bot.send_message(chat_id, note)
 
     async def _send_artifacts(self, bot: Any, chat_id: int, result: TurnResult) -> None:
+        # Keyed by path rather than zipped by position: ``artifact_paths`` drops
+        # records whose file is missing, and a positional pairing would then put
+        # the deck's caption under the invoice.
+        records = {str(record.get("path")): record for record in result.artifacts}
         for path in AgentRuntime.artifact_paths(result):
+            record = records.get(str(path), {})
             try:
                 # Read off the event loop: a deck with charts is a few hundred
                 # kilobytes, and blocking the loop stalls every other chat.
                 payload = await asyncio.to_thread(Path(path).read_bytes)
+                # The caption is a join of strings the tool layer already
+                # rendered — an invoice serial, a money `display`, a period
+                # label. Nothing here computes, rounds or formats a figure; see
+                # kirana.agent.artifacts.caption.
                 await bot.send_document(chat_id=chat_id, document=payload,
-                                        filename=path.name)
+                                        filename=path.name,
+                                        caption=caption(record))
             except (TelegramError, OSError):
                 log.exception("chat %s: could not send %s", chat_id, path)
                 with contextlib.suppress(TelegramError):
@@ -236,6 +787,117 @@ class KiranaBot:
                         f"The file {html.escape(path.name)} was generated but Telegram "
                         "would not take it. It is saved on the shop's disk.",
                     )
+
+    async def _offer_choices(self, bot: Any, chat_id: int, result: TurnResult,
+                             sink: TelegramSink) -> None:
+        """Attach the candidates of an unresolved ambiguity as buttons.
+
+        Attached to the reply that has **already been sent**, with
+        ``edit_message_reply_markup``, rather than posted as a message of its
+        own. That is what makes the constraint "buttons only ever appear on a
+        message that already contains the question in prose" structural: there is
+        no other message they can go on, and strip the keyboard and the chat
+        still reads correctly.
+
+        The half of that constraint which was *not* structural: the message the
+        keyboard lands on is only the question if the model wrote one. A turn
+        whose last tool call came back ambiguous but which said nothing produced
+        one message — the harness's own *"Done — but I have nothing to report
+        back, which is odd."* — and the candidates were hung off that. So
+        ``model_spoke`` is checked, and an error turn is excluded outright,
+        because on an error turn the last message sent is the harness saying so.
+
+        Nothing here composes a sentence, and no label is a capability name — a
+        label is a catalogue row's ``name``, which is both what the model was
+        told to quote and what the owner would have typed.
+        """
+        if not self.config.inline_choices:
+            return
+        if result.superseded or not result.choices or sink.last_message_id is None:
+            return
+        if not result.ok or not result.model_spoke:
+            log.debug("chat %s: candidates but no model prose to attach them to", chat_id)
+            return
+        labels = result.choices[:MAX_CHOICES]
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton(label, callback_data=self._choices.add(
+                label, chat_id=chat_id, message_id=sink.last_message_id,
+                message_text=sink.last_text))]
+            for label in labels
+        ])
+        try:
+            await bot.edit_message_reply_markup(
+                chat_id=chat_id, message_id=sink.last_message_id, reply_markup=keyboard)
+        except TelegramError:
+            # The composer still works and the question is still in the reply.
+            log.debug("chat %s: could not attach choice buttons", chat_id, exc_info=True)
+
+    async def _update_pinned_draft(self, bot: Any, chat_id: int, result: TurnResult,
+                                   traffic: _ChatTraffic) -> None:
+        """Keep a running draft pinned to the top of the chat. Off by default.
+
+        Value genuinely uncertain: pinning emits a service message into the
+        conversation and adds a permanent header bar, which is useful on a phone
+        mid-bill and clutter in a two-minute screen recording. Built so the next
+        UX round has something to judge rather than a paragraph to imagine.
+        """
+        if not self.config.pin_draft or result.draft is None:
+            return
+        draft = result.draft
+        bill_id = str(draft.get("bill_id") or "")
+
+        if draft.get("closed"):
+            await self._unpin_draft(bot, chat_id, traffic)
+            return
+
+        text = self._draft_line(draft)
+        if text is None:
+            return
+        try:
+            if traffic.pinned_message_id is not None and traffic.pinned_bill_id == bill_id:
+                await bot.edit_message_text(chat_id=chat_id,
+                                            message_id=traffic.pinned_message_id, text=text)
+                return
+            await self._unpin_draft(bot, chat_id, traffic)
+            sent = await bot.send_message(chat_id, text)
+            message_id = getattr(sent, "message_id", None)
+            await bot.pin_chat_message(chat_id=chat_id, message_id=message_id,
+                                       disable_notification=True)
+            traffic.pinned_message_id = message_id
+            traffic.pinned_bill_id = bill_id
+        except TelegramError:
+            log.debug("chat %s: could not pin the running draft", chat_id, exc_info=True)
+
+    @staticmethod
+    def _draft_line(draft: dict) -> str | None:
+        """The pinned line. ``payable_display`` verbatim; no money is computed."""
+        payable = draft.get("payable_display")
+        if not isinstance(payable, str) or not payable:
+            return None
+        parts = ["Draft bill"]
+        customer = draft.get("customer")
+        if isinstance(customer, str) and customer:
+            parts.append(customer)
+        line_count = draft.get("line_count")
+        if isinstance(line_count, int) and line_count > 0:
+            # Observed live as "Draft bill · 1 lines · ₹285.00". The rule for
+            # this already exists in `kirana.units`, and the third copy of a
+            # rule is the one that disagrees with the other two — so it is
+            # called, not re-implemented.
+            parts.append(f"{line_count} {pluralise_pack('line', line_count)}")
+        parts.append(payable)
+        return " · ".join(parts)
+
+    async def _unpin_draft(self, bot: Any, chat_id: int, traffic: _ChatTraffic) -> None:
+        message_id = traffic.pinned_message_id
+        traffic.pinned_message_id = None
+        traffic.pinned_bill_id = None
+        if message_id is None:
+            return
+        with contextlib.suppress(TelegramError):
+            await bot.unpin_chat_message(chat_id=chat_id, message_id=message_id)
+        with contextlib.suppress(TelegramError):
+            await bot.delete_message(chat_id=chat_id, message_id=message_id)
 
     # -- last line of defence ---------------------------------------------
 
@@ -254,6 +916,21 @@ class KiranaBot:
                 "Something went wrong on my side and I could not finish that. "
                 "I am still running — ask me to check the current state before retrying.",
             )
+
+
+async def register_commands(application: Application) -> None:
+    """``post_init``: tell BotFather about the two transport commands.
+
+    Done on every start rather than once by hand, so the menu can never drift
+    from :data:`BOT_COMMANDS`. A network failure here is logged and swallowed —
+    a bot that will not come up because the command menu could not be published
+    is a worse bot.
+    """
+    try:
+        await application.bot.set_my_commands(
+            [BotCommand(name, description) for name, description in BOT_COMMANDS])
+    except TelegramError:
+        log.warning("could not publish the command menu", exc_info=True)
 
 
 def build_application(runtime: AgentRuntime, config: TelegramConfig) -> Application:
@@ -277,6 +954,7 @@ def build_application(runtime: AgentRuntime, config: TelegramConfig) -> Applicat
         # per-chat lock in the runtime, because the second message in a chat is
         # usually about the bill the first one opened.
         .concurrent_updates(True)
+        .post_init(register_commands)
         .post_shutdown(_shutdown)
         .build()
     )
@@ -286,5 +964,9 @@ def build_application(runtime: AgentRuntime, config: TelegramConfig) -> Applicat
     # Everything that is not one of those three commands. No inspection, no
     # routing: straight to the model with the tools attached.
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, bot.message))
+    # Deliberately unfiltered: the handler takes every callback query and
+    # resolves its opaque token. Matching on the payload would be a router over
+    # button data, which is the same mistake as a router over message text.
+    app.add_handler(CallbackQueryHandler(bot.on_choice))
     app.add_error_handler(bot.on_error)
     return app

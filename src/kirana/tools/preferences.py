@@ -99,6 +99,80 @@ _SKU_VALUED_PREFIX = "default_brand_"
 _FREE_TEXT_PREFIX = NOTE_PREFIX
 
 
+# ---------------------------------------------------------------------------
+# says — the owner-facing rendering of a setting
+# ---------------------------------------------------------------------------
+
+#: How each setting reads **out loud**, as a sentence addressed to the owner.
+#:
+#: This is ``money()``'s ``display`` field, one domain over, and it exists for
+#: the same reason. A tool that returns ``{"paise": 5600}`` and trusts the model
+#: to write "₹56.00" is a tool that will eventually be quoted as "5600". A tool
+#: that returns ``default_payment_mode = upi`` and trusts the model to write
+#: "payments default to UPI" is the same bet, and it lost twice in live runs: the
+#: owner asked what the shop remembers and got twelve snake_case keys back,
+#: including ``default_brand_atta = AASH-ATTA-5KG`` — a shelf code where a brand
+#: name belonged — and ``low_stock_alert = 1``.
+#:
+#: The playbook told the model not to do that, in detail, and was rewritten once
+#: after the first failure. It failed again identically. The reason is worth
+#: writing down rather than trying a third phrasing: reading a preference back
+#: correctly requires *transforming* the data — key to sentence, SKU code to
+#: product name, ``"1"`` to "I'll flag anything running low" — and one of those
+#: transformations needed a second tool call (``find_products``) in the middle of
+#: composing a reply. Guidance loses to the pressure of the turn exactly there.
+#: The tool already has the row and the catalogue join; it costs nothing here and
+#: it is the difference between the model *quoting* and the model *rewriting*.
+#:
+#: Nothing in this map is a shop fact. Every value is interpolated from the
+#: database — no price, no slab, no product name, no GSTIN is written here.
+_SAYS: dict[str, str] = {
+    "shop_name": "Bills print in the name {value}.",
+    "shop_legal_name": "The registered name on the GST certificate is {value}.",
+    "shop_address": "The address printed on invoices is {value}.",
+    "shop_gstin": "The GSTIN on your invoices is {value}.",
+    "shop_phone": "The phone number in the invoice footer is {value}.",
+    "invoice_series": "Bill numbers run as {value}/<financial year>/0001.",
+    "shop_state_code": "The shop is registered in state code {value}, which is what "
+                       "decides CGST+SGST against IGST.",
+    "shop_state_name": "The shop's state prints as {value}.",
+}
+
+#: Values that are codes rather than words, rendered for speech.
+_SAYS_PAYMENT = {"cash": "cash", "upi": "UPI", "card": "card", "khata": "khata"}
+_SAYS_LANGUAGE = {"en": "English", "hi": "Hindi", "hinglish": "Hinglish"}
+
+
+def _says(conn: sqlite3.Connection, key: str, value: str) -> str:
+    """One setting, as a sentence the owner could hear read out.
+
+    Falls back to a plain "X is set to Y" rather than raising or returning
+    ``None``: an unrenderable setting must still come back as *something*
+    speakable, because the alternative is the model reaching for the key name.
+    """
+    text = str(value)
+    if key in _SAYS:
+        return _SAYS[key].format(value=text)
+    if key == "default_payment_mode":
+        return (f"Payments are taken as {_SAYS_PAYMENT.get(text.lower(), text)} "
+                f"unless you say otherwise.")
+    if key == "language":
+        return f"Replies come back in {_SAYS_LANGUAGE.get(text.lower(), text)}."
+    if key == "low_stock_alert":
+        return ("Anything running low gets flagged after a sale."
+                if text == "1" else "Low stock is not flagged after a sale.")
+    if key.startswith(_SKU_VALUED_PREFIX):
+        word = key[len(_SKU_VALUED_PREFIX):].replace("_", " ")
+        # The join the playbook was asking the model to make with a second tool
+        # call mid-composition. It is one indexed lookup here.
+        product = product_by_sku(conn, text)
+        if product is not None:
+            return f"When you just say {word}, it means {product['name']}."
+        return (f"{word.capitalize()} is set to default to a product that is no longer "
+                f"in the catalogue, so it is not being applied.")
+    return f"{key.replace('_', ' ')} is set to {text}."
+
+
 @register(
     "get_preferences",
     skill="preferences",
@@ -110,7 +184,10 @@ _FREE_TEXT_PREFIX = NOTE_PREFIX
     description=(
         "Read the shop's standing settings: shop identity and GSTIN for invoices, "
         "default payment mode, default brands, language. These persist across chats. "
-        "Read them before assuming a default rather than guessing one. Free-text "
+        "Read them before assuming a default rather than guessing one. Every setting "
+        "comes back with a 'says' sentence already written for the owner — quote that, "
+        "the way you quote a money 'display' string; the 'key' and 'value' fields are "
+        "identifiers for set_preference and are not for saying out loud. Free-text "
         "note_* items come back in a SEPARATE 'conversation_notes' block: those are "
         "things said in an earlier chat, not shop records, and no price, slab, stock "
         "figure or GSTIN may ever be quoted from one."
@@ -131,15 +208,38 @@ def get_preferences(ctx: ToolContext, conn: sqlite3.Connection, *,
         "SELECT pref_key, description, updated_at FROM owner_prefs"
         " WHERE owner_id IN ('*', ?)", (ctx.owner_id,)).fetchall()
     described = {r["pref_key"]: r for r in rows}
+    # Which rows this owner actually chose, as opposed to what the shop was set
+    # up with. "What do you remember about me?" is a question about the first
+    # kind; answering it with the invoice address block is why the live reply
+    # ran to twelve lines nobody asked for.
+    chosen = {r["pref_key"] for r in conn.execute(
+        "SELECT pref_key FROM owner_prefs WHERE owner_id=?", (ctx.owner_id,))}
+
+    listed = [{
+        "key": k, "value": v,
+        "says": _says(conn, k, v),
+        "set_by": "owner" if k in chosen else "shop setup",
+        "what_it_does": (described[k]["description"] if k in described
+                         else KNOWN_PREFS.get(k)),
+    } for k, v in sorted(prefs.items())]
 
     data = {
         "owner_id": ctx.owner_id,
         "source": "owner_prefs table",
-        "preferences": [{
-            "key": k, "value": v,
-            "what_it_does": (described[k]["description"] if k in described
-                             else KNOWN_PREFS.get(k)),
-        } for k, v in sorted(prefs.items())],
+        "preferences": listed,
+        # The same discipline as money's {paise, display}: both are present, and
+        # exactly one of them is the thing to say out loud. Split by provenance
+        # because the two answer different questions.
+        "read_back": {
+            "owner_set": [p["says"] for p in listed if p["set_by"] == "owner"],
+            "shop_setup": [p["says"] for p in listed if p["set_by"] != "owner"],
+            "_how": ("Read the sentences in owner_set — they are already written for "
+                     "the owner and need no rewriting. shop_setup is the invoice "
+                     "identity block; give it only if he asked for it, and summarise "
+                     "rather than listing it. Never say a 'key' or a raw 'value': "
+                     "those are identifiers for set_preference, the way 'paise' is "
+                     "for arithmetic and 'display' is for speaking."),
+        },
         "_note": ("These are shop settings. They live in the database, not in this "
                   "conversation, so starting a new chat does not clear them."),
     }
@@ -283,6 +383,12 @@ def set_preference(ctx: ToolContext, conn: sqlite3.Connection, *, key: str,
         "_note": ("Stored in the database, outside the conversation. It will still "
                   "apply in a brand new chat."),
     }
+    if not free_text:
+        # Confirming a setting is a read-back of one row, so it gets the same
+        # sentence get_preferences would give it. Written once, in one place: a
+        # confirmation phrased differently from the later recall is how the owner
+        # ends up unsure whether the two are the same setting.
+        data["says"] = _says(conn, normalized, text)
     if free_text:
         data["trust"] = NOTE_TRUST_WARNING
         data["_note"] = (

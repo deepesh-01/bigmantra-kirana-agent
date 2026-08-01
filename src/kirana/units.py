@@ -434,6 +434,32 @@ def format_base(qty_base: int, dimension: Dimension) -> str:
     return f"{qty_base} {small}"
 
 
+#: Pack nouns that do not take a plural ``s`` when counted. "2 dozen eggs", not
+#: "2 dozens" — the counting noun stays singular in the phrase a shopkeeper says.
+_INVARIANT_PLURALS = frozenset({"dozen", "gross"})
+
+
+def pluralise_pack(noun: str, count: int) -> str:
+    """Pluralise a pack noun the way the owner says it.
+
+    A bare ``+ "s"`` produced ``"30 pouchs"`` and ``"20 dozens"`` on every row of
+    a stock list. Sibilant endings take ``es``; a handful of counting nouns take
+    nothing at all.
+
+    >>> pluralise_pack("pouch", 30)
+    'pouches'
+    >>> pluralise_pack("dozen", 20)
+    'dozen'
+    >>> pluralise_pack("packet", 1)
+    'packet'
+    """
+    if count == 1 or noun.endswith("s") or noun in _INVARIANT_PLURALS:
+        return noun
+    if noun.endswith(("ch", "sh", "x", "z")):
+        return noun + "es"
+    return noun + "s"
+
+
 def format_quantity(qty_base: int, spec: ProductUnitSpec) -> str:
     """Render a quantity the way the owner would say it back.
 
@@ -447,7 +473,7 @@ def format_quantity(qty_base: int, spec: ProductUnitSpec) -> str:
     packs, remainder = divmod(qty_base, spec.pack_qty_base)
     noun = spec.display_unit if spec.display_unit else "packet"
     each = format_base(spec.pack_qty_base, spec.dimension)
-    text = f"{packs} {noun}" + ("s" if packs != 1 and not noun.endswith("s") else "")
+    text = f"{packs} {pluralise_pack(noun, packs)}"
     if spec.dimension is not Dimension.COUNT or spec.pack_qty_base != 1:
         text += f" ({each} each)" if packs != 1 else f" ({each})"
     if remainder:

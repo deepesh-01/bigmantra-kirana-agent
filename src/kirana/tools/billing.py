@@ -65,6 +65,36 @@ def _bill(conn: sqlite3.Connection, bill_id: int) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM bills WHERE id = ?", (int(bill_id),)).fetchone()
 
 
+def _short_stock_choices(product: sqlite3.Row, billable: int,
+                         current: int | None) -> list[str]:
+    """The closed set for "there is not enough of this", in the owner's words.
+
+    ``current`` is the quantity already on the line, or ``None`` when the item is
+    being put on the bill for the first time. That distinction is the whole
+    function: *"Leave it off the bill"* and *"Leave it at 6 packets"* are
+    different acts, and a button that offers the first when the second is meant
+    is a button offering to delete a line the owner asked to enlarge.
+
+    Empty — meaning no keyboard, and the composer, which always works — in three
+    cases, each because there is no honest pair to offer:
+
+    * nothing can be billed at all (``billable == 0``);
+    * the line is already at the maximum, so "bill that instead" and "leave it"
+      are one option written twice;
+    * the line already exceeds what is on the shelf, so "leave it as it is" would
+      be offering a state the finalize guard will refuse.
+    """
+    if not billable:
+        return []
+    if current is None:
+        return [f"Bill {say_qty(product, billable, with_pack_size=False)} instead",
+                "Leave it off the bill"]
+    if not (0 < current < billable):
+        return []
+    return [f"Bill {say_qty(product, billable, with_pack_size=False)} instead",
+            f"Leave it at {say_qty(product, current, with_pack_size=False)}"]
+
+
 def _treatment(bill: sqlite3.Row) -> TaxTreatment:
     supplier = bill["supplier_state_code"] or "27"
     place = bill["place_of_supply_state_code"] or supplier
@@ -363,11 +393,24 @@ def add_bill_lines(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
         if qty_base > on_hand:
             pack = product["pack_qty_base"]
             billable = (on_hand // pack) * pack if pack else on_hand
+            asked = say_qty(product, qty_base, with_pack_size=False)
+            # The line's quantity *before* this call. Present for an amendment,
+            # absent when the item is being put on the bill for the first time —
+            # and the difference decides both the sentence and the buttons.
+            current = existing["qty_base"] if existing is not None else None
+            if current is None:
+                message = (f"{product['name']}: only {say_qty(product, on_hand)} in "
+                           f"stock, and the line asks for {asked}.")
+                fallback = "drop the line"
+            else:
+                message = (f"{product['name']}: only {say_qty(product, on_hand)} in "
+                           f"stock. The line is at "
+                           f"{say_qty(product, current, with_pack_size=False)} now and "
+                           f"this would take it to {asked}.")
+                fallback = ("leave the line where it is at "
+                            f"{say_qty(product, current, with_pack_size=False)}")
             return refuse(
-                tool, RefusalCode.INSUFFICIENT_STOCK,
-                f"{product['name']}: only {say_qty(product, on_hand)} in stock, and "
-                f"the line asks for "
-                f"{say_qty(product, qty_base, with_pack_size=False)}.",
+                tool, RefusalCode.INSUFFICIENT_STOCK, message,
                 details={
                     "sku_code": product["sku_code"], "name": product["name"],
                     "line_index": index,
@@ -376,13 +419,44 @@ def add_bill_lines(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
                     "max_billable_base": billable,
                     "max_billable_display": (say_qty(product, billable) if billable
                                              else "nothing"),
+                    # Absent, not null, when the line is new: the model reads
+                    # "is this an amendment?" off whether this key is here.
+                    **({"already_on_bill_base": current,
+                        "already_on_bill_display": say_qty(product, current)}
+                       if current is not None else {}),
                 },
                 next_steps=[
                     (f"Tell the owner exactly what is left "
                     f"({stock_card(product)['qty_display']}) and ask whether to bill "
-                    f"that instead, or drop the line."),
+                    f"that instead, or {fallback}."),
                     "Do not bill more than is on the shelf.",
                 ],
+                # The live run's best sentence — "Bill 100 instead, or keep at
+                # 6?" — came off this refusal. Both branches only edit a draft,
+                # so neither is a one-way door.
+                #
+                # This comment used to claim `billable` is "the same figure the
+                # message quotes, so the button cannot contradict the prose".
+                # That is not what the code does: the message quotes `on_hand`
+                # and the button quotes `(on_hand // pack) * pack`. They agree
+                # only because `qty_on_hand_base` is always a whole multiple of
+                # `pack_qty_base` for a packed SKU — `resolve_qty` refuses a
+                # part-pack on every inbound path (receive, adjust, stocktake),
+                # so a non-multiple cannot be created through the tool layer,
+                # and for a loose SKU `pack` is None and `billable == on_hand`.
+                # The button is safe because of that invariant, not because the
+                # two expressions are the same one. Written down because a
+                # comment that overstates its guarantee is how the invariant
+                # gets broken by someone who believed it did not exist.
+                #
+                # The second label is not static, and that was a live defect. On
+                # "actually make it 500 maggi" — an *amendment* to a line already
+                # holding 6 — the model wrote "Bill 100 instead, or leave Maggi as
+                # is (6)?" and the button underneath read "Leave it off the bill",
+                # a different and destructive action. The static label assumed the
+                # item was being added. `existing` already told this function
+                # which case it was in; it just was not being read.
+                owner_choices=_short_stock_choices(product, billable, current),
             )
 
         unit_price = product["sell_price_paise"]
@@ -463,6 +537,28 @@ def add_bill_lines(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
                         "is refused — the owner cannot have answered yet."),
                         "The acknowledgement is recorded against the invoice line.",
                     ],
+                    # A confirmation, but not a one-way door: both branches only
+                    # change a draft, and the token still has to be redeemed in
+                    # a *later* turn — a tapped button arrives as its own
+                    # Telegram update, so D117 holds exactly as for a typed reply.
+                    #
+                    # The label quotes the **loss**, not the line total and not
+                    # the unit price. It used to read "Sell at {gross} anyway",
+                    # which was the number the prose quotes — but only under the
+                    # clause that gives it meaning ("2 packets … at ₹16.00").
+                    # Standing alone on a button, ₹16.00 reads as the price of
+                    # the thing, and for 2 packets at ₹8 it reads as a price the
+                    # owner never said and one *above* the catalogue's. Worse, a
+                    # tap replays the label as the owner's own words with the
+                    # quantity stripped, so a model re-deriving
+                    # override_unit_price_rupees from it would change the payload
+                    # the confirm token is MAC'd over and dead-end the handshake.
+                    # The loss is the only figure that means the same thing with
+                    # the sentence around it and without: it is the decision, it
+                    # is the same number the message ends on, and it cannot be
+                    # mistaken for a price to bill at.
+                    owner_choices=[f"Sell at a loss of {format_paise(cogs - lt.gross_paise)}",
+                                   "No, keep the usual price"],
                 )
             ack = 1
 
@@ -624,7 +720,20 @@ def discard_draft(ctx: ToolContext, conn: sqlite3.Connection, *,
             next_steps=["Offer to void it with a reason instead."])
     view = draft_view(conn, bill)
     conn.execute("DELETE FROM bills WHERE id=?", (bill["id"],))
-    return ok(tool, {"discarded": view, "_note": "No stock moved; nothing was billed."})
+    # `status` is overwritten rather than left reading "draft". It described the
+    # row's state at the moment it was read, which is a true statement about a
+    # bill that no longer exists — and any consumer walking the envelope for
+    # open drafts would count this one as open. The transport was working around
+    # exactly that, by treating the key name `discarded` as a close signal: the
+    # single place its draft tracker knew about one specific tool instead of the
+    # contract. A status the contract already carries removes the special case.
+    view = {**view, "status": "discarded"}
+    return ok(tool, {
+        "discarded": view,
+        "bill_id": view.get("bill_id"),
+        "status": "discarded",
+        "_note": "No stock moved; nothing was billed. That bill no longer exists.",
+    })
 
 
 # ===========================================================================
@@ -845,6 +954,9 @@ def _oversell_message(conn: sqlite3.Connection, rows: list[sqlite3.Row],
         product = conn.execute("SELECT * FROM products WHERE id=?",
                                (r["product_id"],)).fetchone()
         if r["qty_base"] > product["qty_on_hand_base"]:
+            on_hand = product["qty_on_hand_base"]
+            pack = product["pack_qty_base"]
+            billable = (on_hand // pack) * pack if pack else on_hand
             return refuse(
                 "finalize_bill", RefusalCode.OVERSELL_REFUSED,
                 f"{product['name']}: the bill needs "
@@ -859,7 +971,14 @@ def _oversell_message(conn: sqlite3.Connection, rows: list[sqlite3.Row],
                     "Tell the owner exactly what is short.",
                     ("Ask whether to reduce that line (add_bill_lines, mode 'set') or "
                     "remove it (remove_bill_lines), then finalize again."),
-                ])
+                ],
+                # The next_step directly above is the reason owner_choices had to
+                # exist as a separate field: it is correct, it is addressed to
+                # the model, and it names two tools and an argument value. On a
+                # button it would be the F1 tool-name leak made permanent.
+                owner_choices=(
+                    [f"Bill {say_qty(product, billable, with_pack_size=False)} instead",
+                     "Take it off the bill"] if billable else []))
     return None
 
 
@@ -1131,4 +1250,9 @@ def _unknown_customer(tool: str, conn: sqlite3.Connection, name: str,
             "with create_customer — opening a page is a deliberate act, not a "
             "side-effect of a sale."),
         ],
+        # Opening a page is additive and reversible in the only sense that
+        # matters: no money moves and no stock moves. The decline is not "No" —
+        # it carries the other half of the fact, which is that the *name* was
+        # wrong, and that is what the model needs to hear to ask again.
+        owner_choices=[f"Open a page for {name}", "That's the wrong name"],
     )

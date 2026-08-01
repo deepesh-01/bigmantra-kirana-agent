@@ -77,6 +77,23 @@ def _int(*names: str, default: int) -> int:
         return default
 
 
+#: Everything a human plausibly types meaning "on". Anything else — including a
+#: typo — is off, because every flag these read is a UI experiment and the safe
+#: reading of an unparseable value is "do not change the shop's chat".
+_TRUE = frozenset({"1", "true", "yes", "on"})
+_FALSE = frozenset({"0", "false", "no", "off", ""})
+
+
+def _bool(*names: str, default: bool) -> bool:
+    raw = (_env(*names) or "").strip().lower()
+    if raw in _TRUE:
+        return True
+    if raw in _FALSE:
+        return default if raw == "" else False
+    log.warning("%s=%r is not a yes/no value; using %s", names[0], raw, default)
+    return default
+
+
 @dataclass(frozen=True)
 class AgentConfig:
     """How the model is driven."""
@@ -93,6 +110,36 @@ class AgentConfig:
     #: calls is normal; a turn that never returns is a hung Telegram reply, and
     #: the owner deserves an honest sentence instead of silence.
     turn_timeout_s: float = 240.0
+
+    #: How long a turn must **already** have been running before assistant text
+    #: written between two tool calls is released to the owner mid-turn.
+    #:
+    #: The first live run showed why this needs a threshold rather than a
+    #: policy. Text that lands before a tool call is sometimes addressed to the
+    #: owner ("Maggi stays at 6, adding Tata Salt.") and sometimes scratchpad
+    #: ("Owner explicitly said …— that's AASH-ATTA-5KG, matches default too.").
+    #: Nothing in the transport may tell them apart, because telling them apart
+    #: means reading the text. So the tie was broken on the clock: hold by
+    #: default, and release on a turn slow enough that any sentence beats
+    #: silence.
+    #:
+    #: **The second live run retired that escape hatch, and the default is now
+    #: "never".** Two measurements decided it. The release fired on 13 of 41
+    #: turns — p90 had risen to 12.4 s, so 8 s was not the rare path it was
+    #: designed against — and what it released was exactly what it exists to
+    #: suppress: *"cost/margin ke liye find_products se pull karta hoon —
+    #: list_catalogue mein wo fields nahi aate"*. Meanwhile the risk it insures
+    #: against did not materialise once: the typing indicator was continuously
+    #: visible on all 41 turns including a 20.8 s one, and the progress note
+    #: names the current step in the shop's language and is now taken down when
+    #: the turn ends. Two mechanisms already cover "the owner thinks it died",
+    #: and neither can leak a tool name.
+    #:
+    #: The knob stays because the mechanism is sound and the measurement is of
+    #: *this* shop on *this* model. ``0`` releases before every tool call (the
+    #: pre-P1 behaviour), a positive value restores the threshold, and a
+    #: negative value — the default — never releases early.
+    narrate_after_s: float = -1.0
 
     #: Where the CLI subprocess runs. Deliberately *not* the repository: the
     #: shop agent has no reason to see this source tree.
@@ -130,6 +177,7 @@ class AgentConfig:
             model=os.environ.get("KIRANA_AGENT_MODEL") or None,
             max_turns=_int("KIRANA_AGENT_MAX_TURNS", "KIRANA_MAX_TURNS", default=24),
             turn_timeout_s=float(_int("KIRANA_TURN_TIMEOUT_S", default=240)),
+            narrate_after_s=float(_int("KIRANA_NARRATE_AFTER_S", default=-1)),
             cwd=cwd,
             cli_path=os.environ.get("KIRANA_CLAUDE_CLI_PATH") or None,
             env=env,
@@ -192,10 +240,32 @@ class TelegramConfig:
     #: Telegram *user* ids permitted to operate the shop. Empty means anybody,
     #: which is a development convenience the bot shouts about on startup.
     owner_ids: frozenset[str] = frozenset()
-    #: Seconds between typing indicators while a turn is running.
+    #: Seconds between typing indicators while a turn is running. Inside
+    #: Telegram's ~5 s decay, and measured continuously visible on every turn of
+    #: the live run. Do not raise it past 5.0.
     typing_interval_s: float = 4.0
-    #: How long a turn may run before the owner gets a "still working" note.
-    progress_after_s: float = 12.0
+    #: How long a turn may run before the owner gets a progress note. Dropped
+    #: from 12 s to 5 s after the live run: p50 was 5.3 s and p90 9.2 s, so at
+    #: 12 s the note fired on almost nothing and the slow turns it exists for
+    #: were already halfway done.
+    progress_after_s: float = 5.0
+
+    #: Inline choice buttons under a reply that ended on an unresolved
+    #: ambiguity. **On by default since the second live run.** That run drove
+    #: them for 41 turns and found the mechanism sound — labels are
+    #: self-contained catalogue rows, so a tap still reads correctly after the
+    #: conversation has moved on or after `/new`; one-way doors correctly had no
+    #: keyboard — but blocked on two defects, both now closed: a tap left no
+    #: trace in the transcript (P10, `_echo_choice`) and buttons appeared only
+    #: when the *last* tool result carried them, which from the counter looked
+    #: random (P11, `ChoiceTracker`). D168, D169, D171.
+    inline_choices: bool = True
+
+    #: The running draft bill, pinned to the top of the chat and edited in
+    #: place. **Off, and staying off**: the second live run measured it and the
+    #: verdict is in D172. The code is kept because the measurement is worth
+    #: more with the thing that produced it still runnable.
+    pin_draft: bool = False
 
     @property
     def open_to_everyone(self) -> bool:
@@ -215,5 +285,7 @@ class TelegramConfig:
             token=token,
             owner_ids=ids,
             typing_interval_s=float(_int("KIRANA_TYPING_INTERVAL_S", default=4)),
-            progress_after_s=float(_int("KIRANA_PROGRESS_AFTER_S", default=12)),
+            progress_after_s=float(_int("KIRANA_PROGRESS_AFTER_S", default=5)),
+            inline_choices=_bool("KIRANA_INLINE_CHOICES", default=True),
+            pin_draft=_bool("KIRANA_PIN_DRAFT", default=False),
         )

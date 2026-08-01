@@ -313,7 +313,11 @@ def test_artifact_records_are_found_wherever_a_tool_puts_them():
     }
     assert artifact_records(envelope) == [
         {"kind": "invoice_pdf", "path": "/data/artifacts/INV-1.pdf",
-         "artifact_id": 3, "bytes": 47006, "sha256": None},
+         "artifact_id": 3, "bytes": 47006, "sha256": None,
+         # Caption material. Present as keys and empty here, because this
+         # envelope carries none — the real create_invoice_pdf result does.
+         "invoice_no": None, "customer": None, "payable_display": None,
+         "period_label": None, "total_sales_display": None},
     ]
 
     # list_artifacts nests them one level deeper, and the same file named twice

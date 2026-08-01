@@ -20,6 +20,12 @@ the shape of a result is a *design surface*, not plumbing. Three rules:
    returns ``ok: true`` with ``resolution: "ambiguous"`` and both candidates.
    The model asks the question. A tool that guessed, or that raised, would move
    that decision out of the model — which the brief explicitly forbids.
+
+4. **A refusal that puts a closed choice to the owner says so, in the owner's
+   words.** ``owner_choices`` is a short, closed list of phrasings the owner
+   could have typed — *"Bill 100 packets instead"*, *"Leave it off the bill"*.
+   It is separate from ``next_steps`` on purpose and the distinction is
+   load-bearing: see :data:`Refusal.owner_choices`.
 """
 
 from __future__ import annotations
@@ -32,6 +38,9 @@ from typing import Any
 from ..money import format_paise
 
 __all__ = [
+    "MAX_CHOICE_LABEL_CHARS",
+    "MAX_OWNER_CHOICES",
+    "ONE_WAY_DOOR_CODES",
     "Refusal",
     "RefusalCode",
     "ToolResult",
@@ -107,20 +116,132 @@ class RefusalCode(StrEnum):
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
 
+# ---------------------------------------------------------------------------
+# owner_choices — the closed set, in the owner's words
+# ---------------------------------------------------------------------------
+
+#: More than three is a menu, and a menu is the thing the brief calls an
+#: automatic fail wearing a nicer skin. The transport caps at three as well;
+#: this is the earlier of the two, and it is a constant rather than a setting.
+MAX_OWNER_CHOICES = 3
+
+#: Deliberately tighter than the transport's own 48. A label is a sentence the
+#: owner could have typed at the counter; anything longer is a paragraph, and a
+#: paragraph on a button gets truncated on a narrow phone into something the
+#: owner did not agree to.
+MAX_CHOICE_LABEL_CHARS = 35
+
+#: Refusals that guard a **one-way door**, which never carry ``owner_choices``
+#: even though each is a perfectly good closed set. Destroying stock, closing
+#: the books, voiding an issued invoice, allowing a sale past a credit limit and
+#: banking an overpayment are all acts that cannot be walked back by editing a
+#: draft. The tokens and the turn boundary still hold either way — a tap arrives
+#: as its own Telegram update, so D117 is untouched — but the few seconds of
+#: typing "haan" is the last human checkpoint before an irreversible act, and a
+#: mis-tap while scrolling is a real thing on a phone. Enumerated here, and a
+#: surface test sweeps every refusal the suite can reach to prove none of them
+#: acquires a keyboard by accident.
+ONE_WAY_DOOR_CODES: frozenset[str] = frozenset({
+    "STOCK_WRITE_OFF",
+    "CONFIRMATION_REQUIRED",
+    "KHATA_OVERPAY",
+    "CREDIT_LIMIT",
+})
+
+
+def _clean_choices(choices: Any) -> tuple[str, ...]:
+    """Normalise an authored choice set, or drop it entirely.
+
+    Never raises and never truncates a label: a mangled button is worse than no
+    button, so anything that fails the contract removes the *whole* set and the
+    owner is left with the composer, which always works. The strictness lives in
+    ``TestOwnerChoices`` instead, where a developer typo is a red test rather
+    than a silently missing keyboard in production.
+    """
+    if not choices:
+        return ()
+    seen: list[str] = []
+    for choice in choices:
+        label = str(choice).strip()
+        if not label or label in seen:
+            continue
+        if len(label) > MAX_CHOICE_LABEL_CHARS:
+            return ()
+        # Two of these labels interpolate owner-typed text — "Open a page for
+        # {name}" on both unknown-customer refusals — so the contents are not
+        # all author-controlled. A newline or a tab inside a label renders as a
+        # squashed or truncated button, and on a tap the whole string is
+        # replayed as the owner's own words, which would put a multi-line
+        # message into his mouth. Length was already checked; control
+        # characters were not.
+        if any(ch.isspace() and ch != " " for ch in label):
+            return ()
+        seen.append(label)
+    # One option is not a choice; more than the cap is a menu.
+    if len(seen) < 2 or len(seen) > MAX_OWNER_CHOICES:
+        return ()
+    return tuple(seen)
+
+
+def _offer_step(choices: tuple[str, ...]) -> str:
+    """The ``next_step`` that keeps the prose and the buttons in step.
+
+    Generated *with* the set rather than written at each call site, so the two
+    cannot drift. A button offering an option the message never mentioned is
+    worse than no button, and since the tool does not write the prose this is
+    the strongest thing it can do about it — the transport's half is structural,
+    because buttons are attached to the reply that was already sent.
+    """
+    return ("Put exactly these options to the owner, in these words, and end your turn "
+            "there: " + " / ".join(f"'{c}'" for c in choices) + ".")
+
+
 @dataclass(frozen=True, slots=True)
 class Refusal:
+    """A structured no.
+
+    ``next_steps`` and ``owner_choices`` are **not** two renderings of the same
+    thing, and conflating them was the bug that kept the inline-keyboard feature
+    switched off:
+
+    ``next_steps``
+        Imperatives addressed to *the model*, written by the tool author. They
+        name tools, they name arguments, and they describe protocol —
+        *"call add_bill_lines again with the same line plus confirm_token"*.
+        Putting one on a button would make the tool-name leak the live run was
+        criticised for (F1) into permanent UI, and replaying one as the owner's
+        words would have the transport manufacturing the meaning of a
+        confirmation.
+
+    ``owner_choices``
+        A closed set of sentences **the owner could have typed**, in shop
+        vocabulary, with no tool name, no SKU code and no field name in them.
+        The transport may render them as buttons; on a tap it replays the label
+        verbatim as an ordinary message through a normal turn, so a tapped
+        option and a typed one are the same input.
+
+    The field is **absent** unless a genuine closed set exists. That is not
+    tidiness: an empty list on every refusal would be a claim that a decision
+    was on offer and happened to have no options, and it would add a line of
+    noise to thirty refusal paths the model has to read.
+    """
+
     code: RefusalCode
     message: str
     details: dict[str, Any] = field(default_factory=dict)
     next_steps: tuple[str, ...] = ()
+    owner_choices: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "code": str(self.code),
             "message": self.message,
             "details": self.details,
             "next_steps": list(self.next_steps),
         }
+        if self.owner_choices:
+            out["owner_choices"] = list(self.owner_choices)
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,10 +286,21 @@ def ok(tool: str, data: dict[str, Any], *, warnings: list[dict[str, Any]] | None
 
 def refuse(tool: str, code: RefusalCode, message: str, *,
            details: dict[str, Any] | None = None,
-           next_steps: list[str] | tuple[str, ...] = ()) -> ToolResult:
+           next_steps: list[str] | tuple[str, ...] = (),
+           owner_choices: list[str] | tuple[str, ...] = ()) -> ToolResult:
+    """Build a refusal. ``owner_choices`` is normalised, never trusted verbatim.
+
+    A choice set on a one-way-door code is dropped here rather than at the call
+    site, so the rule holds for a tool written next year by someone who never
+    read :data:`ONE_WAY_DOOR_CODES`.
+    """
+    clean = () if str(code) in ONE_WAY_DOOR_CODES else _clean_choices(owner_choices)
+    steps = tuple(next_steps)
+    if clean:
+        steps = (*steps, _offer_step(clean))
     return ToolResult(
         tool=tool, ok=False,
-        refusal=Refusal(code, message, details or {}, tuple(next_steps)),
+        refusal=Refusal(code, message, details or {}, steps, clean),
     )
 
 

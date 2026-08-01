@@ -16,32 +16,53 @@ of choosing it.
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from .artifacts import artifact_records, records_in_text
+from .artifacts import artifact_records, dedupe_records
+from .choices import ChoiceTracker, draft_summary
 
 __all__ = ["Conversation", "SdkConversation", "TurnOutcome", "TurnSink"]
 
 log = logging.getLogger(__name__)
 
 
-def _artifacts_in_block(block: Any) -> list[dict[str, Any]]:
-    """Artifact records inside one ``ToolResultBlock``, whichever shape it has."""
+def _decode(item: Any) -> Any:
+    """A tool result as data, whether it arrived as JSON text or as a dict."""
+    if isinstance(item, str):
+        try:
+            return json.loads(item)
+        except (TypeError, ValueError):
+            return None
+    return item
+
+
+def _payloads_in_block(block: Any) -> list[Any]:
+    """The decoded envelopes inside one ``ToolResultBlock``, whichever shape it has.
+
+    Decoding happens once and everything downstream — artifacts, ambiguity
+    candidates, the draft view — reads the same decoded object, so the three
+    cannot disagree about what a tool returned.
+    """
     content = block.content
     if isinstance(content, str):
-        return records_in_text(content)
-    if isinstance(content, list):
-        found: list[dict[str, Any]] = []
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                found.extend(records_in_text(str(item.get("text", ""))))
-            else:
-                found.extend(artifact_records(item))
-        return found
-    return []
+        decoded = _decode(content)
+        return [decoded] if decoded is not None else []
+    if not isinstance(content, list):
+        return []
+    out: list[Any] = []
+    for item in content:
+        if isinstance(item, dict) and item.get("type") == "text":
+            decoded = _decode(str(item.get("text", "")))
+        else:
+            decoded = item
+        if decoded is not None:
+            out.append(decoded)
+    return out
 
 
 @dataclass
@@ -54,10 +75,24 @@ class TurnOutcome:
     """
 
     texts: list[str] = field(default_factory=list)
+    #: ``ResultMessage.result`` verbatim, whether or not it was said to the
+    #: owner. Kept separate from :attr:`texts` because those two answer
+    #: different questions: ``texts`` is *what the owner has been told*, and on
+    #: an error turn this is an SDK diagnostic that the runtime deliberately
+    #: does not read out. Conflating them is what made a truncated turn look
+    #: like a complete one — see :class:`~kirana.agent.runtime.AgentRuntime`.
+    result_text: str | None = None
     tool_calls: list[str] = field(default_factory=list)
     #: Artifact records scraped out of the tool results. See
     #: :mod:`kirana.agent.artifacts` for why they come from there.
     artifacts: list[dict[str, Any]] = field(default_factory=list)
+    #: Candidate names from the one ambiguity the turn ended on, if it ended on
+    #: one. Read out of the **last** tool result only: if the model resolved the
+    #: ambiguity it went on to call something else, so the ambiguous block is no
+    #: longer last. See :mod:`kirana.agent.choices`.
+    choices: list[str] = field(default_factory=list)
+    #: The draft bill this turn left open, or a ``closed`` marker, or ``None``.
+    draft: dict[str, Any] | None = None
     session_id: str | None = None
     num_turns: int = 0
     cost_usd: float | None = None
@@ -77,9 +112,16 @@ class TurnSink(Protocol):
     """Where a turn's output goes as it is produced, rather than at the end.
 
     A bill for five items takes several tool calls and can run for the better
-    part of a minute. Buffering everything until the end is what makes a bot look
-    hung, so the runtime pushes each finished piece of assistant text through
-    here the moment the model moves on to its next tool call.
+    part of a minute. On a turn that long, buffering everything until the end is
+    what makes a bot look hung — so text is released here as soon as the turn
+    passes ``narrate_after_s``.
+
+    On a turn *shorter* than that, which the live run measured as most of them,
+    the opposite is true: releasing at every tool boundary put the model's
+    scratchpad on the owner's phone and split one thought across two bubbles.
+    So the release is on the clock, and :meth:`on_tool` — which fires either way
+    — is what keeps a fast turn legible, through the typing indicator and the
+    progress note rather than through prose.
     """
 
     async def on_text(self, text: str) -> None: ...
@@ -121,12 +163,15 @@ class SdkConversation:
         *,
         resume: str | None = None,
         label: str = "chat",
+        narrate_after_s: float = 8.0,
     ) -> None:
         self._options_factory = options_factory
         self._resume = resume
         self._label = label
         self._client: Any = None
         self._session_id: str | None = resume
+        #: See :attr:`kirana.agent.config.AgentConfig.narrate_after_s`.
+        self._narrate_after_s = narrate_after_s
 
     @property
     def session_id(self) -> str | None:
@@ -172,6 +217,11 @@ class SdkConversation:
         client = await self._ensure_client()
         outcome = TurnOutcome(session_id=self._session_id)
         pending: list[str] = []
+        started = time.monotonic()
+        #: Every tool result of the turn is offered to this, in order. See
+        #: :class:`~kirana.agent.choices.ChoiceTracker` for why the last result
+        #: alone was the wrong place to look.
+        tracker = ChoiceTracker()
 
         async def flush() -> None:
             if not pending:
@@ -182,6 +232,17 @@ class SdkConversation:
                 outcome.texts.append(chunk)
                 await sink.on_text(chunk)
 
+        def slow_enough_to_narrate() -> bool:
+            """Whether held text should be released now, on the clock alone.
+
+            This is the whole of P1 and it is deliberately this small. It reads
+            no message, inspects no tool name and consults no model output. The
+            only input is how long the owner has already been waiting.
+            """
+            if self._narrate_after_s < 0:
+                return False
+            return (time.monotonic() - started) >= self._narrate_after_s
+
         await client.query(text)
 
         async for message in client.receive_response():
@@ -190,9 +251,17 @@ class SdkConversation:
                     if isinstance(block, TextBlock):
                         pending.append(block.text)
                     elif isinstance(block, ToolUseBlock):
-                        # The model said something and is now going to work:
-                        # that sentence is worth sending before the tool runs.
-                        await flush()
+                        # Held, not sent. Text written between two tool calls is
+                        # as often the model thinking out loud about SKU codes as
+                        # it is a sentence for the owner, and the live run put
+                        # both on the shopkeeper's phone. Nothing here may tell
+                        # them apart — that would mean reading the text — so the
+                        # default is to hold everything until the turn is done
+                        # and say it once. A turn that has already run long
+                        # enough to feel dead releases instead, because then any
+                        # sentence beats silence.
+                        if slow_enough_to_narrate():
+                            await flush()
                         outcome.tool_calls.append(block.name)
                         await sink.on_tool(block.name)
             elif isinstance(message, UserMessage):
@@ -200,9 +269,13 @@ class SdkConversation:
                 # Any artifact record in one is a file the transport should send.
                 for block in message.content if isinstance(message.content, list) else []:
                     if isinstance(block, ToolResultBlock):
-                        outcome.artifacts.extend(_artifacts_in_block(block))
+                        for payload in _payloads_in_block(block):
+                            outcome.artifacts.extend(artifact_records(payload))
+                            draft = draft_summary(payload)
+                            if draft is not None:
+                                outcome.draft = draft
+                            tracker.observe(payload)
             elif isinstance(message, ResultMessage):
-                await flush()
                 self._session_id = message.session_id or self._session_id
                 outcome.session_id = self._session_id
                 outcome.num_turns = message.num_turns
@@ -213,10 +286,23 @@ class SdkConversation:
                 outcome.subtype = message.subtype
                 outcome.permission_denials = list(message.permission_denials or [])
                 outcome.errors = list(message.errors or [])
-                if message.result and not outcome.texts:
-                    # Some terminal subtypes (budget exhausted, max turns) carry
-                    # their explanation only on the result field.
-                    outcome.texts.append(str(message.result))
+                outcome.result_text = str(message.result) if message.result else None
+                if outcome.result_text and not pending and not outcome.texts \
+                        and not outcome.is_error:
+                    # A clean turn whose final answer arrived only on the result
+                    # field. It is queued rather than appended, so it goes out
+                    # through `flush` like every other sentence: appending it
+                    # straight to `outcome.texts` recorded it as spoken without
+                    # ever sending it, and the runtime then saw a non-empty
+                    # `texts` and suppressed its own fallback. Silence, twice
+                    # over.
+                    #
+                    # An *error* turn is deliberately excluded. What lands here
+                    # then is an SDK diagnostic — "Reached the maximum number of
+                    # turns" — and the runtime has a sentence of its own for
+                    # that, in the shop's language. Two would be one too many.
+                    pending.append(outcome.result_text)
+                await flush()
             elif isinstance(message, RateLimitEvent):
                 # The CLI emits one of these on most turns with status
                 # "allowed"; only a real limit is worth waking anybody for.
@@ -231,7 +317,12 @@ class SdkConversation:
                 log.debug("%s: system %s %r", self._label, message.subtype, message.data)
 
         await flush()
-        outcome.artifacts = artifact_records(outcome.artifacts)
+        # Deduplicate, do **not** re-scrape. `artifact_records` reads an
+        # envelope; these are records it already built, and walking them again
+        # rebuilds each one from a shape that no longer has the nested caption
+        # material in it. See `dedupe_records`.
+        outcome.artifacts = dedupe_records(outcome.artifacts)
+        outcome.choices = tracker.choices
         return outcome
 
     async def close(self) -> None:

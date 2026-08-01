@@ -78,6 +78,230 @@ class TestSchemas:
         assert "schema" in out.refusal.details
 
 
+def _enum_paths() -> list[tuple[str, str, list]]:
+    """Every ``enum`` in every registered schema, as ``(tool, path, values)``.
+
+    Walks the same two shapes the validator does — a top-level property and a
+    property of an array's item object — because ``add_bill_lines.mode``, the
+    one that caused the damage, lives at ``lines[].mode`` and a top-level-only
+    sweep would have missed it.
+    """
+    found: list[tuple[str, str, list]] = []
+
+    def walk(tool: str, schema: dict, prefix: str) -> None:
+        for key, prop in (schema.get("properties") or {}).items():
+            if isinstance(prop.get("enum"), list) and prop["enum"]:
+                found.append((tool, f"{prefix}{key}", prop["enum"]))
+            items = prop.get("items")
+            if prop.get("type") == "array" and isinstance(items, dict):
+                walk(tool, items, f"{prefix}{key}[].")
+
+    for name, spec in REGISTRY.items():
+        walk(name, spec.schema, "")
+    return sorted(found)
+
+
+def _placeholder(prop: dict):
+    """Something non-empty and shape-correct for a required argument."""
+    if prop.get("type") == "array":
+        items = prop.get("items") or {}
+        if isinstance(items.get("properties"), dict):
+            return [{k: _placeholder(items["properties"][k])
+                     for k in items.get("required") or []}]
+        return ["x"]
+    if prop.get("type") == "integer":
+        return prop.get("minimum", 1)
+    if prop.get("enum"):
+        return prop["enum"][0]
+    return "x"
+
+
+class TestTheSchemaIsBinding:
+    """A declared closed set is a constraint, not advice to the model.
+
+    The in-process MCP path hands ``args`` straight to the tool: nothing
+    validates the JSON Schema on the way. So every ``enum`` in every schema was
+    a comment, and each tool either re-checked it by hand or fell through to a
+    default. Four of the six did not re-check:
+
+    * ``add_bill_lines.mode`` — anything but ``"increase"`` became ``"set"``, so
+      ``mode="add"`` turned "two more" into "make it two" with ``ok: true``.
+    * ``adjust_stock.movement`` — anything unrecognised became ``"adjustment"``,
+      turning a ``return_in`` into a write-off.
+    * ``list_artifacts.kind`` — an unrecognised kind returned an empty list, a
+      false statement about the shop.
+    * ``add_product.sold_by`` — raised ``KeyError`` and reached the model as
+      "a fault in the till software".
+
+    These tests are written against the *class*, not the four instances: the
+    sweep below fails for any enum added to any schema in future that dispatch
+    does not enforce.
+    """
+
+    @pytest.mark.parametrize("tool,path,values", _enum_paths(),
+                             ids=lambda v: v if isinstance(v, str) else "")
+    def test_every_declared_closed_set_is_enforced(self, ctx, tool, path, values):
+        """Not one tool's enum. Every enum, including ones not written yet.
+
+        Driven through ``dispatch`` rather than through ``validate_arguments``,
+        because the claim is about the path the SDK takes, not about a function
+        in isolation. Required arguments are filled with placeholders so the
+        earlier ``required`` check does not answer for the one being tested; the
+        tool body never runs, because the enum refusal comes first.
+        """
+        args = {name: _placeholder(REGISTRY[tool].schema["properties"][name])
+                for name in REGISTRY[tool].schema.get("required") or []}
+        target = args
+        for part in path.split("."):
+            if part.endswith("[]"):
+                target = target.setdefault(part[:-2], [{}])[0]
+            else:
+                target[part] = "certainly-not-a-valid-value"
+
+        out = dispatch(ctx, tool, args)
+        assert not out.ok, f"{tool}.{path} accepted a value outside its enum"
+        assert out.refusal.code == RefusalCode.INVALID_ARGUMENT
+        assert out.refusal.details["valid_values"] == list(values), (
+            f"{tool}.{path} refused, but for some other reason: "
+            f"{out.refusal.message}")
+        assert out.refusal.details["argument"] == path.replace("[]", "[0]")
+
+    def test_the_case_that_broke_a_multi_turn_bill(self, agent, sku):
+        """"two more Maggi" must not be able to become "make it two Maggi"."""
+        code = sku("maggi")
+        agent.turn("tg:7:enum1")
+        bill = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill),
+                 lines=[{"sku_code": code, "quantity": "6"}])
+
+        agent.turn("tg:7:enum2")
+        r = agent.refusal("add_bill_lines", bill_id=str(bill),
+                          lines=[{"sku_code": code, "quantity": "2", "mode": "add"}])
+        assert r["code"] == "INVALID_ARGUMENT"
+        assert r["details"]["argument"] == "lines[0].mode"
+        assert r["details"]["valid_values"] == ["set", "increase"]
+        # all-or-nothing: the draft is exactly as it was
+        after = agent.ok("get_draft_bill", bill_id=str(bill))["bill"]
+        assert after["lines"][0]["qty_display"] == "6 packets (70 g each)"
+
+    def test_case_is_not_a_difference_in_meaning(self, agent, sku):
+        """``"Increase"`` has one honest reading, so it is normalised, not refused.
+
+        The distinction the validator draws: ``"Increase"`` resolves to exactly
+        one member of the set and nothing is being guessed, so refusing it would
+        buy a round trip and no safety. ``"add"`` resolves to none, and picking
+        between ``set`` and ``increase`` on the owner's behalf is the failure.
+        """
+        code = sku("maggi")
+        agent.turn("tg:7:enum3")
+        bill = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill),
+                 lines=[{"sku_code": code, "quantity": "6"}])
+        agent.turn("tg:7:enum4")
+        data = agent.ok("add_bill_lines", bill_id=str(bill),
+                        lines=[{"sku_code": code, "quantity": "2", "mode": "  Increase "}])
+        assert data["bill"]["lines"][0]["qty_display"] == "8 packets (70 g each)"
+
+    def test_the_normalised_value_is_what_the_idempotency_key_sees(self):
+        """Normalising in place, before ``derive_key``, is the point of the order.
+
+        If the validator returned a corrected copy and left ``args`` alone,
+        ``mode="Increase"`` and ``mode="increase"`` would fingerprint as two
+        different calls and a redelivery could apply the same amendment twice.
+        """
+        from kirana.tools.idempotency import fingerprint
+        from kirana.tools.validate import validate_arguments
+
+        schema = REGISTRY["add_bill_lines"].schema
+        loud = {"bill_id": "1", "lines": [{"sku_code": "X", "quantity": "2",
+                                           "mode": "Increase"}]}
+        quiet = {"bill_id": "1", "lines": [{"sku_code": "X", "quantity": "2",
+                                            "mode": "increase"}]}
+        assert validate_arguments("add_bill_lines", schema, loud) is None
+        assert validate_arguments("add_bill_lines", schema, quiet) is None
+        assert loud == quiet
+        assert fingerprint("add_bill_lines", loud) == fingerprint("add_bill_lines", quiet)
+
+    def test_a_stock_return_cannot_silently_become_a_write_off(self, agent, sku, ctx):
+        """``movement="return"`` flipped the sign of the movement. Loudly now."""
+        code = sku("maggi")
+        before = ctx.connection().execute(
+            "SELECT qty_on_hand_base AS q FROM products WHERE sku_code=?",
+            (code,)).fetchone()["q"]
+        agent.turn("tg:7:enum5")
+        r = agent.refusal("adjust_stock", sku_code=code, reason="customer brought it back",
+                          movement="return", quantity="3 packets")
+        assert r["code"] == "INVALID_ARGUMENT"
+        assert r["details"]["argument"] == "movement"
+        assert "return_in" in r["details"]["valid_values"]
+        after = ctx.connection().execute(
+            "SELECT qty_on_hand_base AS q FROM products WHERE sku_code=?",
+            (code,)).fetchone()["q"]
+        assert after == before, "a refused adjustment must not move stock"
+
+    def test_an_unknown_kind_no_longer_answers_with_an_empty_shop(self, agent):
+        """``{"artifacts": [], "count": 0}`` reads as "you have no invoices"."""
+        r = agent.refusal("list_artifacts", kind="pdf")
+        assert r["code"] == "INVALID_ARGUMENT"
+        assert r["details"]["valid_values"] == ["invoice_pdf", "analysis_pptx",
+                                                "report_pdf", "csv"]
+
+    def test_a_bad_enum_hands_back_the_argument_s_own_description(self, agent):
+        """The domain sentence lives next to the argument and travels with the no."""
+        r = agent.refusal("record_khata_payment", customer_name="Ramesh",
+                          amount_rupees="100", mode="khata")
+        assert r["code"] == "INVALID_ARGUMENT"
+        assert "cannot be settled with more khata" in r["details"]["argument_means"]
+
+    def test_a_mistyped_field_name_is_refused_rather_than_ignored(self, agent, sku):
+        """``"Mode"`` for ``"mode"`` is the same defect wearing a different hat.
+
+        ``additionalProperties: false`` was already declared on every object in
+        every schema; nothing enforced it, so an unrecognised key was dropped and
+        the default silently used in its place.
+        """
+        agent.turn("tg:7:enum6")
+        bill = agent.ok("open_bill")["bill"]["bill_id"]
+        r = agent.refusal("add_bill_lines", bill_id=str(bill),
+                          lines=[{"sku_code": sku("maggi"), "quantity": "2",
+                                  "Mode": "increase"}])
+        assert r["code"] == "INVALID_ARGUMENT"
+        assert r["details"]["unknown"] == ["Mode"]
+        assert r["details"]["did_you_mean"] == {"Mode": ["mode"]}
+
+    def test_a_malformed_line_list_is_an_argument_error_not_a_crash(self, agent, sku):
+        """It used to reach the model as "a fault in the till software"."""
+        agent.turn("tg:7:enum7")
+        bill = agent.ok("open_bill")["bill"]["bill_id"]
+        for lines in (["MAGGI-70G"], "MAGGI-70G"):
+            agent.turn(f"tg:7:enum7{lines!r}")
+            r = agent.refusal("add_bill_lines", bill_id=str(bill), lines=lines)
+            assert r["code"] == "INVALID_ARGUMENT", lines
+            assert "sku_code" in str(r["details"]), lines
+
+    def test_a_bad_sold_by_is_an_argument_error_not_an_internal_one(self, agent):
+        r = agent.refusal("add_product", name="Loose Poha", sold_by="kilogram",
+                          gst_rate_percent="0", mrp_rupees="60", cost_rupees="50",
+                          hsn_code="1904")
+        assert r["code"] == "INVALID_ARGUMENT"
+        assert r["details"]["valid_values"] == ["kg", "l", "piece"]
+
+    def test_type_is_deliberately_not_enforced(self):
+        """The line the validator does not cross, pinned so nobody crosses it.
+
+        ``bill_id`` is declared ``string`` and passed as an ``int`` by the model,
+        the harness and half the suite; every tool that takes one coerces. A full
+        JSON-Schema validator would refuse those calls and gain nothing, because
+        an int bill_id has exactly one meaning. Only the checks whose absence
+        changes *meaning* are enforced: enum, minimum, unknown keys.
+        """
+        from kirana.tools.validate import validate_arguments
+
+        schema = REGISTRY["get_draft_bill"].schema
+        assert schema["properties"]["bill_id"]["type"] == "string"
+        assert validate_arguments("get_draft_bill", schema, {"bill_id": 7}) is None
+
+
 class TestSdkBinding:
     def test_the_allow_list_is_exactly_our_tools(self):
         names = allowed_tools()
@@ -168,6 +392,322 @@ class TestRefusalQuality:
         assert "Do not retry" in " ".join(out.refusal.next_steps)
 
 
+class TestOwnerChoices:
+    """The closed set a refusal puts to the *owner*, as opposed to ``next_steps``.
+
+    The inline-keyboard feature shipped disabled because the only candidate
+    source for a button label was ``next_steps``, and ``next_steps`` is written
+    for the model: it names tools, names arguments and describes protocol. This
+    class is the contract that replaced it. Every assertion here is about a
+    property of the *design* rather than about any one refusal.
+    """
+
+    #: Codes we expect to carry a set, and the tool call that produces each.
+    SITES = ("INSUFFICIENT_STOCK", "OVERSELL_REFUSED", "BELOW_COST",
+             "BAD_QUANTITY", "UNKNOWN_CUSTOMER")
+
+    @staticmethod
+    def sweep(agent, sku) -> dict[str, dict]:
+        """Every refusal this class can reach, keyed by code."""
+        seen: dict[str, dict] = {}
+
+        def grab(tool, **args):
+            out = agent(tool, **args)
+            if not out["ok"]:
+                seen[out["refusal"]["code"]] = out["refusal"]
+            return out
+
+        code = sku("maggi")
+        agent.turn("tg:7:oc1")
+        bill = agent.ok("open_bill")["bill"]["bill_id"]
+        grab("add_bill_lines", bill_id=str(bill),
+             lines=[{"sku_code": code, "quantity": "5000"}])          # INSUFFICIENT_STOCK
+        grab("add_bill_lines", bill_id=str(bill),
+             lines=[{"sku_code": code, "quantity": "500g"}])          # BAD_QUANTITY
+        grab("add_bill_lines", bill_id=str(bill),
+             lines=[{"sku_code": code, "quantity": "2",
+                     "override_unit_price_rupees": "4"}])             # BELOW_COST
+        grab("add_bill_lines", bill_id=str(bill),
+             lines=[{"sku_code": code, "quantity": "2",
+                     "override_unit_price_rupees": "99"}])            # ABOVE_MRP
+        grab("record_khata_payment", customer_name="Ramesh", amount_rupees="10")
+        grab("adjust_stock", sku_code=code, quantity="3 packets",
+             movement="damage", reason="crushed")                     # STOCK_WRITE_OFF
+        grab("add_product", name="Nutella 350g", gst_rate_percent="12",
+             mrp_rupees="450", cost_rupees="400")                     # HSN_REQUIRED
+        grab("find_products", queries=[])                             # INVALID_ARGUMENT
+
+        # the finalize-time oversell: bank the line, then sell the stock away
+        agent.turn("tg:7:oc2")
+        agent.ok("add_bill_lines", bill_id=str(bill),
+                 lines=[{"sku_code": code, "quantity": "40"}])
+        other = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(other),
+                 lines=[{"sku_code": code, "quantity": "40"}])
+        agent.turn("tg:7:oc3")
+        agent.ok("finalize_bill", bill_id=str(other), payments=[{"mode": "cash"}])
+        agent.turn("tg:7:oc4")
+        grab("finalize_bill", bill_id=str(bill), payments=[{"mode": "cash"}])
+        return seen
+
+    def test_the_sites_that_should_carry_a_closed_set_do(self, agent, sku):
+        seen = self.sweep(agent, sku)
+        for code in self.SITES:
+            assert code in seen, f"{code} was not reached by the sweep"
+            assert seen[code].get("owner_choices"), f"{code} carries no owner_choices"
+
+    def test_every_label_is_something_the_owner_could_have_typed(self, agent, sku):
+        """No tool name, no SKU code, no field name, no refusal code, ≤35 chars.
+
+        On a tap the transport replays the label verbatim as an ordinary
+        message, so a label that is not a sentence the owner could have typed is
+        the transport putting words in his mouth.
+        """
+        from kirana.seed import SEED_PRODUCTS
+        from kirana.tools.envelope import MAX_CHOICE_LABEL_CHARS, MAX_OWNER_CHOICES
+
+        skus = {p.sku_code.lower() for p in SEED_PRODUCTS}
+        offences: list[str] = []
+        for code, refusal in self.sweep(agent, sku).items():
+            labels = refusal.get("owner_choices") or []
+            if not labels:
+                continue
+            assert 2 <= len(labels) <= MAX_OWNER_CHOICES, code
+            assert len(set(labels)) == len(labels), f"{code}: duplicate label"
+            for label in labels:
+                low = label.lower()
+                if len(label) > MAX_CHOICE_LABEL_CHARS:
+                    offences.append(f"{code}: {len(label)} chars — {label!r}")
+                if any(t in low for t in REGISTRY):
+                    offences.append(f"{code}: names a tool — {label!r}")
+                if any(s in low for s in skus):
+                    offences.append(f"{code}: names a SKU code — {label!r}")
+                if "_" in label or label.isupper():
+                    offences.append(f"{code}: reads like a field — {label!r}")
+        assert not offences, "\n".join(offences)
+
+    def test_a_label_quotes_no_figure_the_message_does_not(self, agent, sku):
+        """Half of the stricter reading: the numbers have to come from the prose.
+
+        A button is read on a phone, in a glance, next to a message the owner may
+        not re-read. A ₹ figure on a label that does not appear in the message is
+        a number the tool invented for the keyboard.
+        """
+        offences = []
+        for code, refusal in self.sweep(agent, sku).items():
+            for label in refusal.get("owner_choices") or []:
+                for figure in re.findall(r"₹[\d,]+(?:\.\d\d)?", label):
+                    if figure not in refusal["message"]:
+                        offences.append(f"{code}: {figure!r} in {label!r} is not in "
+                                        f"the message")
+        assert not offences, "\n".join(offences)
+
+    def test_the_below_cost_label_states_the_loss_not_a_price(self, agent, sku):
+        """The other half: the label has to mean the same thing standing alone.
+
+        Owner asks for 2 Maggi at ₹8 each. The line total is ₹16 and the stock
+        cost ₹24, so the message reads "…2 packets (70 g each) at ₹16.00 is below
+        what that stock cost (₹24.00) — a loss of ₹8.00". The label used to read
+        *"Sell at ₹16.00 anyway"*: a figure that is in the prose, but only inside
+        the clause "2 packets … at", which is exactly the clause a button loses.
+        Standing alone it reads as the price of the item — a price the owner
+        never said, and one *above* the catalogue's ₹14.
+
+        It matters beyond wording. On a tap the transport replays the label
+        verbatim as the owner's own words with the quantity gone, so a model
+        re-deriving ``override_unit_price_rupees=16`` from it would change the
+        payload the confirm token is MAC'd over, and the handshake would
+        dead-end with nothing to tell the owner.
+
+        The loss is the one figure that survives the loss of its sentence.
+        """
+        agent.turn("tg:7:m2")
+        bill = agent.ok("open_bill")["bill"]["bill_id"]
+        r = agent.refusal("add_bill_lines", bill_id=str(bill),
+                          lines=[{"sku_code": sku("maggi"), "quantity": "2",
+                                  "override_unit_price_rupees": "8"}])
+        assert r["code"] == "BELOW_COST"
+        loss, total = r["details"]["loss"]["display"], r["details"]["line_total"]["display"]
+        unit = r["details"]["unit_price"]["display"]
+        assert (loss, total, unit) == ("₹8.00", "₹16.00", "₹8.00")
+        assert r["owner_choices"] == [f"Sell at a loss of {loss}",
+                                      "No, keep the usual price"]
+        assert not any(total in c for c in r["owner_choices"]), (
+            "the line total on a button reads as a unit price")
+
+    def test_a_short_stock_label_knows_whether_the_line_is_new_or_being_changed(
+            self, agent, sku):
+        """The same refusal, two contexts, and one static label was wrong in one.
+
+        Live: *"actually make it 500 maggi"* against a line already holding 6.
+        The model wrote *"Bill 100 instead, or leave Maggi as is (6)?"* and the
+        button under it read **"Leave it off the bill"** — a different and
+        destructive act. `existing` already told the tool which case it was in;
+        it just was not being read. This is D178's rule (3) applied to *context*
+        rather than to wording: the label has to mean the same thing standing
+        alone in **every** situation the refusal can be raised from.
+        """
+        code = sku("maggi")
+        agent.turn("tg:7:p12a")
+        bill = agent.ok("open_bill")["bill"]["bill_id"]
+
+        # a line that does not exist yet — "leave it off" is the right second option
+        fresh = agent.refusal("add_bill_lines", bill_id=str(bill),
+                              lines=[{"sku_code": code, "quantity": "5000"}])
+        assert fresh["owner_choices"][1] == "Leave it off the bill"
+        assert "already_on_bill_base" not in fresh["details"]
+
+        agent.ok("add_bill_lines", bill_id=str(bill),
+                 lines=[{"sku_code": code, "quantity": "6"}])
+        agent.turn("tg:7:p12b")
+        amend = agent.refusal("add_bill_lines", bill_id=str(bill),
+                              lines=[{"sku_code": code, "quantity": "5000"}])
+        assert amend["owner_choices"][1] == "Leave it at 6 packets"
+        assert amend["details"]["already_on_bill_display"] == "6 packets (70 g each)"
+        # and the prose says the same thing, so the button is not new information
+        assert "The line is at 6 packets now" in amend["message"]
+        assert "leave the line where it is at 6 packets" in " ".join(amend["next_steps"])
+
+    def test_no_buttons_when_the_line_is_already_at_the_maximum(self, agent, sku):
+        """"Bill 50 instead" and "leave it at 50" are one option written twice."""
+        code = sku("maggi")
+        agent.turn("tg:7:p12c")
+        bill = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill),
+                 lines=[{"sku_code": code, "quantity": "50"}])
+        agent.turn("tg:7:p12d")
+        r = agent.refusal("add_bill_lines", bill_id=str(bill),
+                          lines=[{"sku_code": code, "quantity": "60"}])
+        assert r["code"] == "INSUFFICIENT_STOCK"
+        assert "owner_choices" not in r
+        # the prose still carries both numbers, so the model can still ask
+        assert "50 packets" in r["message"] and "60 packets" in r["message"]
+
+    def test_next_steps_and_owner_choices_are_different_in_kind(self, agent, sku):
+        """The distinction that made a separate field necessary, pinned.
+
+        At the sites that carry both, ``next_steps`` still names tools — it is
+        allowed to, and it should, because it is addressed to the model — while
+        no ``owner_choices`` label ever does. If this ever collapses, someone has
+        started writing owner prose into ``next_steps`` or protocol into labels.
+        """
+        seen = self.sweep(agent, sku)
+        oversell = seen["OVERSELL_REFUSED"]
+        assert any("add_bill_lines" in s for s in oversell["next_steps"])
+        assert not any("add_bill_lines" in c for c in oversell["owner_choices"])
+
+    def test_the_offer_step_quotes_the_labels_so_prose_and_buttons_cannot_drift(
+            self, agent, sku):
+        refusal = self.sweep(agent, sku)["INSUFFICIENT_STOCK"]
+        last = refusal["next_steps"][-1]
+        assert last.startswith("Put exactly these options to the owner")
+        for label in refusal["owner_choices"]:
+            assert f"'{label}'" in last
+
+    def test_a_refusal_with_no_closed_set_omits_the_key_entirely(self, agent, sku):
+        """Absence is a claim: 'there is no closed decision here'."""
+        seen = self.sweep(agent, sku)
+        for code in ("ABOVE_MRP", "HSN_REQUIRED", "INVALID_ARGUMENT"):
+            assert code in seen, code
+            assert "owner_choices" not in seen[code], code
+
+    def test_a_one_way_door_never_gets_a_keyboard(self, agent, sku):
+        """Write-offs, day close, void, credit limit, overpayment.
+
+        Each is a textbook closed set, and each is excluded on purpose: the
+        tokens and the turn boundary hold either way, but the seconds spent
+        typing are the last human checkpoint before something that cannot be
+        walked back by editing a draft.
+        """
+        from kirana.tools.envelope import ONE_WAY_DOOR_CODES
+
+        seen = self.sweep(agent, sku)
+        assert "STOCK_WRITE_OFF" in seen, "the sweep did not reach a write-off"
+        for code, refusal in seen.items():
+            if code in ONE_WAY_DOOR_CODES:
+                assert "owner_choices" not in refusal, code
+
+    def test_the_exclusion_holds_even_if_a_tool_author_asks_for_one(self):
+        """The rule lives in ``refuse``, not in the discipline of call sites."""
+        from kirana.tools.envelope import RefusalCode, refuse
+
+        out = refuse("close_day", RefusalCode.CONFIRMATION_REQUIRED, "…",
+                     owner_choices=["Close the day", "Not yet"])
+        assert out.refusal.owner_choices == ()
+        assert "owner_choices" not in out.refusal.as_dict()
+        assert not any("Put exactly these options" in s for s in out.refusal.next_steps)
+
+    @pytest.mark.parametrize("given,expected", [
+        (["Only one option"], ()),                                   # not a choice
+        (["A", "B", "C", "D"], ()),                                  # a menu
+        (["Bill 50 packets instead", "x" * 36], ()),                 # one bad label
+        (["  Keep it  ", "Keep it", "Drop it"], ("Keep it", "Drop it")),
+        ([], ()),
+        # Two labels interpolate owner-typed text ("Open a page for {name}"), so
+        # the contents are not all author-controlled. A newline renders as a
+        # squashed button and, on a tap, is replayed as the owner's own words.
+        (["Open a page for R\nDrop everything", "That's the wrong name"], ()),
+        (["Open a page for R\tS", "That's the wrong name"], ()),
+    ])
+    def test_a_malformed_set_is_dropped_whole_rather_than_mangled(self, given, expected):
+        """A truncated or half-rendered keyboard is worse than no keyboard."""
+        from kirana.tools.envelope import RefusalCode, refuse
+
+        out = refuse("t", RefusalCode.INSUFFICIENT_STOCK, "…", owner_choices=given)
+        assert out.refusal.owner_choices == expected
+
+    def test_the_wrong_unit_case_does_the_pack_arithmetic_in_the_tool(self, agent, sku):
+        """'500 gram maggi bill karo' — the model should never divide by 70."""
+        agent.turn("tg:7:oc9")
+        bill = agent.ok("open_bill")["bill"]["bill_id"]
+        r = agent.refusal("add_bill_lines", bill_id=str(bill),
+                          lines=[{"sku_code": sku("maggi"), "quantity": "500g"}])
+        assert r["code"] == "BAD_QUANTITY"
+        assert r["owner_choices"] == ["7 packets", "8 packets"]
+        assert r["details"]["nearest_whole_packs"] == [
+            {"quantity": "7 packets", "qty_base": 490},
+            {"quantity": "8 packets", "qty_base": 560},
+        ]
+
+    def test_a_loose_item_has_no_pack_neighbours_to_offer(self, agent, sku):
+        from kirana.tools.common import _whole_pack_neighbours
+
+        conn = agent.ctx.connection()
+        row = conn.execute("SELECT * FROM products WHERE sku_code='LOOSE-SUGAR'").fetchone()
+        assert _whole_pack_neighbours(row, "500g") == ()
+
+    def test_an_exact_multiple_of_the_pack_offers_nothing(self, agent):
+        from kirana.tools.common import _whole_pack_neighbours
+
+        conn = agent.ctx.connection()
+        row = conn.execute("SELECT * FROM products WHERE sku_code='MAGGI-70G'").fetchone()
+        assert _whole_pack_neighbours(row, "140g") == ()
+
+    def test_a_quantity_below_one_pack_offers_only_the_pack_above(self, agent):
+        from kirana.tools.common import _whole_pack_neighbours
+
+        conn = agent.ctx.connection()
+        row = conn.execute("SELECT * FROM products WHERE sku_code='MAGGI-70G'").fetchone()
+        # 0 packets is not an option anybody can act on, so only "1 packet"
+        # survives — and one option is not a choice, so no keyboard appears.
+        assert _whole_pack_neighbours(row, "30g") == (("1 packet", 70),)
+
+    def test_both_unknown_customer_paths_word_the_choice_identically(self, agent, sku):
+        """One question, not two dialects of it."""
+        agent.turn("tg:7:oc10")
+        from_khata = agent.refusal("record_khata_payment", customer_name="Ramesh",
+                                   amount_rupees="10")
+        bill = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill),
+                 lines=[{"sku_code": sku("maggi"), "quantity": "2"}])
+        from_billing = agent.refusal("finalize_bill", bill_id=str(bill),
+                                     payments=[{"mode": "khata"}],
+                                     customer_name="Ramesh")
+        assert from_khata["code"] == from_billing["code"] == "UNKNOWN_CUSTOMER"
+        assert from_khata["owner_choices"] == from_billing["owner_choices"] == [
+            "Open a page for Ramesh", "That's the wrong name"]
+
+
 class TestSkillFiles:
     def test_all_six_playbooks_load_with_frontmatter(self):
         skills = load_skills()
@@ -206,6 +746,235 @@ class TestSkillFiles:
         assert any(code in body for code in
                    ("INSUFFICIENT_STOCK", "BELOW_COST", "UNKNOWN_CUSTOMER",
                     "NEGATIVE_MARGIN", "KHATA_NO_BALANCE"))
+
+
+class TestEveryPlaybookCarriesTheSameVoice:
+    """F1, F8, F11 from the live Telegram run — all three are phrasing.
+
+    The bot told the owner, in the third person and by tool name, that *"no tool
+    here gives full catalogue dump — find_products needs item names"*, and asked
+    `add atta` back as three question marks with the quantity in two of them.
+    Neither is a rule a tool can enforce: nothing in the books goes wrong, the
+    message is just written for the wrong reader.
+
+    The natural home would be the system prompt, which is always in view — but
+    that belongs to the harness. A single seventh "how to write" playbook was
+    rejected for a concrete reason: the failure happens *mid-turn while doing
+    billing*, and a model deep in a bill does not stop to read a style guide. So
+    the block is duplicated verbatim into all six playbooks, where it is present
+    exactly when the model is composing a reply about that domain, and this test
+    is what stops six copies drifting into six dialects.
+    """
+
+    HEADING = "## How this reads at the counter"
+
+    @staticmethod
+    def block(body: str) -> str:
+        head = TestEveryPlaybookCarriesTheSameVoice.HEADING
+        after = body.split(head, 1)[1]
+        return after.split("\n## ", 1)[0].strip()
+
+    def test_all_six_carry_it_and_all_six_carry_the_same_one(self):
+        skills = load_skills()
+        missing = [s.name for s in skills if self.HEADING not in s.body]
+        assert not missing, f"no counter-voice block in {missing}"
+        blocks = {self.block(s.body) for s in skills}
+        assert len(blocks) == 1, "the six copies have drifted apart"
+
+    def test_it_forbids_the_three_things_that_actually_leaked(self):
+        body = next(s.body for s in load_skills() if s.name == "kirana-billing")
+        block = self.block(body)
+        assert "SKU code" in block and "Never name a tool" in block
+        assert "third person" in block
+        assert "One question per turn, asked once" in block
+
+    def test_the_example_sku_code_is_not_one_this_shop_stocks(self):
+        """A playbook may not carry a catalogue fact, and a real code is one."""
+        from kirana.seed import SEED_PRODUCTS
+
+        block = self.block(load_skills()[0].body)
+        for product in SEED_PRODUCTS:
+            assert product.sku_code not in block, product.sku_code
+
+
+class TestThePlaybooksAnswerTheGapsTheLiveRunFound:
+    @staticmethod
+    def body(name: str) -> str:
+        return next(s.body for s in load_skills() if s.name == f"kirana-{name}")
+
+    def test_the_first_ask_is_keyed_off_what_the_tool_enforces_not_off_required(self):
+        """F3, re-broken by a different mechanism in the second live run.
+
+        The old version of this test asserted the playbook said *"ask for all
+        four at once"* — the four in the schema's ``required`` block. But
+        ``add_product`` hard-refuses on two more things the body checks:
+        ``hsn_code``, and one of ``pack_size`` / ``sold_by``. So the model asked
+        for four, got them, hit ``HSN_REQUIRED``, asked again, hit the pack-size
+        refusal, asked a third time — **four owner turns to add one product**,
+        and the pack size had been in his first word ("Colgate Strong Teeth
+        100g").
+
+        Guidance keyed off the shorter list is the defect, so the test is now
+        keyed off ``ADD_PRODUCT_MUST_HAVE`` and the sibling test below checks
+        that constant against the tool's actual behaviour. The two lists stay
+        different on purpose — see D186.
+        """
+        from kirana.tools import REGISTRY
+        from kirana.tools.inventory import ADD_PRODUCT_MUST_HAVE
+
+        required = set(REGISTRY["add_product"].schema["required"])
+        assert required < set(ADD_PRODUCT_MUST_HAVE), (
+            "required is meant to be the *shorter* list; if it caught up, the "
+            "catalogue-derived HSN suggestions have probably been lost")
+
+        # the description is generated from the constant, so it cannot drift
+        description = REGISTRY["add_product"].description
+        for field in ADD_PRODUCT_MUST_HAVE:
+            assert field in description, field
+
+        offer = self.body("inventory").split("### Offering to add one", 1)[1]
+        # flattened to one line, blockquote markers dropped, so a phrase that
+        # happens to wrap across two lines of the example still matches
+        offer = offer.split("\n## ", 1)[0].replace("\n> ", " ")
+        offer = " ".join(offer.split())
+        for word in ("MRP", "costs you", "GST slab", "HSN"):
+            assert word in offer, word
+        assert "already typed" in offer, (
+            "the playbook must say to subtract what the owner has already said")
+
+    @pytest.mark.parametrize("omit", ["gst_rate_percent", "mrp_rupees", "cost_rupees",
+                                      "hsn_code", "pack_size"])
+    def test_every_field_the_playbook_asks_for_is_one_the_tool_refuses_without(
+            self, agent, omit):
+        """The constant is checked against behaviour, not against another string.
+
+        ``ADD_PRODUCT_MUST_HAVE`` generates the tool description and the playbook
+        is written from it, so a wrong constant would propagate silently. This
+        drives the real tool with each field removed in turn.
+        """
+        full = {"name": f"Test Item {omit}", "gst_rate_percent": "12",
+                "mrp_rupees": "55", "cost_rupees": "42", "hsn_code": "3306",
+                "pack_size": "100g"}
+        agent.turn(f"tg:7:ap-{omit}")
+        created = agent.ok("add_product", **full)["product"]
+        assert created["sku_code"], "the full call must work"
+
+        agent.turn(f"tg:7:ap-{omit}-x")
+        r = agent.refusal("add_product", **{k: v for k, v in full.items()
+                                            if k != omit} | {"name": f"Other {omit}"})
+        assert r["code"] in ("INVALID_ARGUMENT", "HSN_REQUIRED", "NOT_A_GST_SLAB"), r
+
+    def test_the_slab_list_is_statutory_and_carries_no_shop_price(self):
+        offer = self.body("inventory").split("### Offering to add one", 1)[1]
+        assert "0, 5, 12, 18 or 28" in offer
+        assert "never pick one" in offer
+        assert "₹" not in offer.split("\n## ", 1)[0]
+
+    def test_reading_preferences_back_quotes_a_sentence_the_tool_wrote(self):
+        """F4, after guidance lost to it twice.
+
+        The previous version of this test pinned a playbook paragraph telling the
+        model to translate keys into sentences itself. That paragraph was
+        rewritten once after the first live failure and produced a **byte-for-byte
+        identical** wrong answer in the second — twelve snake_case keys, a shelf
+        code where a brand name belonged, and a setting whose value was ``1``.
+        So the sentence moved into the tool, and this test pins the new contract.
+        """
+        body = self.body("preferences")
+        assert "`says`" in body
+        assert "read_back.owner_set" in body
+        assert "display" in body and "paise" in body, (
+            "the analogy to money is the argument; keep it in the playbook")
+
+    def test_the_catalogue_listing_has_a_playbook_and_it_mentions_the_paging(self):
+        body = self.body("inventory")
+        assert "list_catalogue" in body
+        for word in ("page_count", "has_more", "PAGE_SIZE_CAPPED"):
+            assert word in body, word
+
+    def test_the_billing_playbook_answers_the_three_question_marks(self):
+        body = self.body("billing")
+        assert "One question, not three" in body
+        assert "discard_draft" in body.split("One question, not three", 1)[1]
+
+
+class TestPreferencesReadBackAsSentences:
+    """F4. The one place a playbook was rewritten, failed again, and moved.
+
+    ``says`` is ``money()``'s ``display`` one domain over. Both exist because the
+    stored form of the datum is not a sayable form of it, and a model asked to do
+    that conversion at composition time will eventually not.
+    """
+
+    def test_every_setting_carries_a_sentence_and_none_of_them_is_a_key(self, agent):
+        data = agent.ok("get_preferences")
+        assert data["preferences"], "the seeded shop has settings"
+        for pref in data["preferences"]:
+            says = pref["says"]
+            assert says and says[0].isupper() and says.endswith("."), pref
+            assert pref["key"] not in says, f"{pref['key']} leaked into its own sentence"
+            assert "_" not in says.replace("\n", " "), says
+
+    def test_a_default_brand_says_the_product_not_the_shelf_code(self, agent, sku):
+        """The join the playbook was asking the model to make mid-composition."""
+        code = sku("maggi")
+        agent.turn("tg:7:pref1")
+        data = agent.ok("set_preference", key="default_brand_noodles", value=code)
+        assert code not in data["says"]
+        assert "Maggi" in data["says"] and data["says"].startswith("When you just say")
+
+        agent.turn("tg:7:pref2")
+        pref = next(p for p in agent.ok("get_preferences")["preferences"]
+                    if p["key"] == "default_brand_noodles")
+        assert pref["says"] == data["says"], (
+            "the confirmation and the later recall must be the same sentence")
+
+    def test_a_boolean_says_what_it_does_rather_than_1(self, agent):
+        pref = next(p for p in agent.ok("get_preferences")["preferences"]
+                    if p["key"] == "low_stock_alert")
+        assert pref["value"] in ("0", "1")
+        assert pref["value"] not in pref["says"]
+        assert "running low" in pref["says"]
+
+    def test_what_the_owner_chose_is_separated_from_how_the_shop_was_set_up(self, agent):
+        """"What do you remember?" is a question about the first list only.
+
+        The live reply ran to twelve lines because the invoice identity block —
+        seeded shop defaults nobody set in conversation — was mixed in with the
+        two settings the owner actually chose.
+        """
+        agent.turn("tg:7:pref3")
+        agent.ok("set_preference", key="default_payment_mode", value="upi")
+        agent.turn("tg:7:pref4")
+        data = agent.ok("get_preferences")
+        assert data["read_back"]["owner_set"] == [
+            "Payments are taken as UPI unless you say otherwise."]
+        assert len(data["read_back"]["shop_setup"]) > 3
+        assert not set(data["read_back"]["owner_set"]) & set(
+            data["read_back"]["shop_setup"])
+
+    def test_a_setting_pointing_at_a_delisted_sku_says_it_is_not_being_applied(
+            self, agent, ctx, sku):
+        """Silence here would read as "no default", which is a different fact."""
+        code = sku("maggi")
+        agent.turn("tg:7:pref5")
+        agent.ok("set_preference", key="default_brand_noodles", value=code)
+        conn = ctx.connection()
+        conn.execute("UPDATE products SET sku_code='GONE' WHERE sku_code=?", (code,))
+        conn.commit()
+        agent.turn("tg:7:pref6")
+        pref = next(p for p in agent.ok("get_preferences")["preferences"]
+                    if p["key"] == "default_brand_noodles")
+        assert "no longer in the catalogue" in pref["says"]
+        assert code not in pref["says"]
+
+    def test_a_note_gets_no_says_because_it_is_not_a_setting(self, agent):
+        """A note is quoted as "you told me…", which is the model's own framing."""
+        agent.turn("tg:7:pref7")
+        data = agent.ok("set_preference", key="note_ramesh",
+                        value="picks up on Fridays")
+        assert "says" not in data
+        assert data["kind"] == "conversation_note"
 
 
 class TestSkillFilesCarryNoCatalogueFacts:

@@ -94,6 +94,9 @@ def _resolve(tool: str, conn: sqlite3.Connection, name: str) -> sqlite3.Row | To
             ("Opening a khata page is a separate, deliberate step — call create_customer "
             "only after the owner confirms."),
         ],
+        # The same closed set as the billing-side refusal, deliberately worded
+        # identically: the owner meets one question here, not two dialects of it.
+        owner_choices=[f"Open a page for {name}", "That's the wrong name"],
     )
 
 
@@ -308,7 +311,13 @@ def record_khata_charge(ctx: ToolContext, conn: sqlite3.Connection, *,
         {
             "customer_name": string("Who paid."),
             "amount_rupees": string("How much, e.g. '300'."),
-            "mode": string("How they paid.", enum=list(SETTLEMENT_MODES), default="cash"),
+            # The sentence matters as much as the list. A refused enum hands the
+            # description back to the model in `argument_means`, so the reason
+            # 'khata' is missing travels with the refusal instead of leaving it
+            # reading as a typo.
+            "mode": string("How they paid. A khata cannot be settled with more khata — "
+                           "that would be a fresh sale on credit, not a payment.",
+                           enum=list(SETTLEMENT_MODES), default="cash"),
             "reference": string("UPI reference or card last four, if given."),
             "confirm_token": string(
                 "Only when re-sending after a KHATA_OVERPAY refusal."),

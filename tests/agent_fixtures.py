@@ -28,7 +28,8 @@ from typing import Any
 
 import pytest
 
-from kirana.agent.artifacts import artifact_records
+from kirana.agent.artifacts import artifact_records, dedupe_records
+from kirana.agent.choices import ChoiceTracker, draft_summary
 from kirana.agent.config import AgentConfig
 from kirana.agent.conversation import TurnOutcome, TurnSink
 from kirana.agent.runtime import AgentRuntime
@@ -131,13 +132,34 @@ class ScriptedConversation:
         self.history.extend(turn.texts)
         for name, _args in turn.calls:
             await sink.on_tool(name)
+
+        draft = None
+        # Result by result, then deduplicated once — the same two steps, in the
+        # same order, as `SdkConversation.send`. This used to be one call over
+        # the whole list, which is a *third* code path that neither production
+        # nor the tests exercised: it scraped the caption material correctly
+        # where production, on its second pass, wiped it. A fixture that is
+        # easier on the code than production hides exactly the defects it is
+        # standing in to catch.
+        records: list[dict[str, Any]] = []
+        tracker = ChoiceTracker()
+        for payload in turn.results:
+            records.extend(artifact_records(payload))
+            tracker.observe(payload)
+            found = draft_summary(payload)
+            if found is not None:
+                draft = found
+
         return TurnOutcome(
             texts=list(turn.texts),
             tool_calls=[name for name, _ in turn.calls],
-            # Scraped from the real tool envelopes by the same function the SDK
+            # Scraped from the real tool envelopes by the same functions the SDK
             # path uses, so an artifact only reaches the transport if a tool
-            # really reported one.
-            artifacts=artifact_records(turn.results),
+            # really reported one — and a choice only if a lookup really came
+            # back ambiguous *as the last thing the turn did*.
+            artifacts=dedupe_records(records),
+            choices=tracker.choices,
+            draft=draft,
             session_id=self._session_id,
             num_turns=len(turn.calls) + 1,
             cost_usd=0.0,

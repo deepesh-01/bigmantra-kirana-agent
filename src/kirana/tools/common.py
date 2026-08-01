@@ -31,12 +31,16 @@ from ..units import (
     UnitError,
     format_base,
     format_quantity,
+    parse_quantity,
+    pluralise_pack,
     resolve_quantity,
+    to_base,
 )
 from .envelope import RefusalCode, ToolResult, money, refuse
 
 __all__ = [
     "MONEY_ARG_HINT",
+    "catalogue_row",
     "cogs_for",
     "fy_label",
     "normalize_name",
@@ -154,6 +158,7 @@ def resolve_qty(row: sqlite3.Row, quantity: str) -> ResolvedQuantity | ToolResul
             next_steps=["Ask the owner for the amount with a unit (e.g. '2 kg', '500 g')."],
         )
     except UnitError as exc:
+        neighbours = _whole_pack_neighbours(row, quantity)
         return refuse(
             "", RefusalCode.BAD_QUANTITY, str(exc),
             details={
@@ -164,11 +169,49 @@ def resolve_qty(row: sqlite3.Row, quantity: str) -> ResolvedQuantity | ToolResul
                     format_base(row["pack_qty_base"], Dimension(row["dimension"]))
                     if row["pack_qty_base"] else None),
                 "sold_by": row["display_unit"],
+                "nearest_whole_packs": [
+                    {"quantity": label, "qty_base": base} for label, base in neighbours],
             },
             next_steps=[
                 "Quote the pack size back to the owner and ask for a quantity that fits it.",
             ],
+            owner_choices=[label for label, _ in neighbours],
         )
+
+
+def _whole_pack_neighbours(row: sqlite3.Row,
+                           quantity: Any) -> tuple[tuple[str, int], ...]:
+    """``'500 g'`` against a 70 g pack → ``(('7 packets', 490), ('8 packets', 560))``.
+
+    The live run's model answered *"only as 70g packets… 7 packets (490g,
+    closest) or 8?"* by doing the division itself. It got it right, and it should
+    never have been asked: quantity arithmetic in the model is the same mistake
+    as money arithmetic in the model, one dimension over. The two flanking whole
+    pack counts are the entire closed set the owner has to choose between, and
+    only the tool knows the pack size.
+
+    Conservative by construction — every path that cannot produce an exact
+    answer returns empty, and an empty set simply means no buttons. The
+    conversion goes through :func:`kirana.units.to_base` rather than a second
+    unit table here.
+    """
+    if row["is_loose"] or not row["pack_qty_base"]:
+        return ()
+    dimension = Dimension(row["dimension"])
+    try:
+        parsed = parse_quantity(str(quantity))
+        if parsed.unit is None or parsed.unit.dimension is not dimension:
+            return ()
+        requested = to_base(parsed.value, parsed.unit.canonical, dimension)
+    except (UnitError, ArithmeticError, ValueError):
+        return ()
+    pack = row["pack_qty_base"]
+    if requested <= 0 or requested % pack == 0:
+        return ()
+    below, above = (requested // pack) * pack, (requested // pack + 1) * pack
+    out = [(say_qty(row, base, with_pack_size=False), base)
+           for base in (below, above) if base > 0]
+    return tuple(out)
 
 
 def _unit_spec(row: Any) -> ProductUnitSpec:
@@ -218,10 +261,16 @@ def say_qty(row: Any, qty_base: int, *, with_pack_size: bool = True) -> str:
     spec = _unit_spec(row)
     if with_pack_size or spec.is_loose or not spec.pack_qty_base:
         return format_quantity(qty_base, spec)
-    # Same pluralisation as units.format_quantity, without the pack size.
+    # The pack size is the only thing dropped. Pluralisation is
+    # units.pluralise_pack, called rather than re-implemented: this branch used
+    # to carry its own `+ "s"` and went on saying "30 pouchs" and "20 dozens"
+    # after units.py was fixed, because a rule written in two places is a rule
+    # that will disagree with itself. It is the same objection as duplicating a
+    # validation rule (see this module's header), and it reached the owner:
+    # `with_pack_size=False` is what renders the oversell refusal's quantities.
     packs, remainder = divmod(qty_base, spec.pack_qty_base)
     noun = spec.display_unit or "packet"
-    text = f"{packs} {noun}" + ("s" if packs != 1 and not noun.endswith("s") else "")
+    text = f"{packs} {pluralise_pack(noun, packs)}"
     if remainder:
         text += f" + {format_base(remainder, spec.dimension)} loose"
     return text
@@ -298,6 +347,45 @@ def product_card(row: sqlite3.Row) -> dict[str, Any]:
             + ". MRP is tax-inclusive; the GST shown is inside it, not added to it."
         ),
         "_on_hand_base": on_hand,
+    }
+
+
+def catalogue_row(row: sqlite3.Row) -> dict[str, Any]:
+    """One line of a **listing**: what a shelf list needs, and nothing else.
+
+    Deliberately the opposite trade from :func:`product_card`. That one is fat
+    because it answers a question about *one* item and a second round trip would
+    tempt the model to answer from memory while it waits. A listing is the other
+    shape: many rows, shallow use. ``product_card`` is roughly twenty keys, and
+    at fifty rows a page most of them — cost, margin, MRP, the tax-inclusivity
+    note, the pack breakdown — are context spent on something the owner did not
+    ask about. Every field left out is one ``find_products`` call away, keyed by
+    the ``sku_code`` this row already carries.
+
+    What survives is exactly what a shopkeeper reads off a stock list: what it
+    is, how it is packed, what it sells for, what slab it is on, how much is
+    there, and when to reorder.
+    """
+    pack = row["pack_qty_base"]
+    return {
+        "sku_code": row["sku_code"],
+        "name": row["name"],
+        "brand": row["brand"],
+        "category": row["category"],
+        "pack_size_display": (format_base(pack, Dimension(row["dimension"]))
+                              if pack else None),
+        "priced_per": say_price_basis(row),
+        "sell_price": money(row["sell_price_paise"]),
+        "gst_rate": bp_to_percent_str(row["gst_rate_bp"]),
+        "hsn_code": row["hsn_code"],
+        "on_hand_display": say_qty(row, row["qty_on_hand_base"]),
+        "reorder_level_display": (say_qty(row, row["reorder_level_base"],
+                                          with_pack_size=False)
+                                  if row["reorder_level_base"] else "not set"),
+        "state": ("out" if row["qty_on_hand_base"] <= 0
+                  else "low" if row["qty_on_hand_base"] <= row["reorder_level_base"]
+                  else "ok"),
+        "is_active": bool(row["is_active"]),
     }
 
 
