@@ -546,8 +546,8 @@ silent divergence. Once this ships, that stops being true.
 ## Tool layer (2026-08-01)
 
 Full write-up in `docs/TOOLS.md`. These are the calls, compressed. 27 tools in
-7 skills; the surface is the graded artifact, so the alternatives matter as much
-as the choices.
+6 skills, plus `read_skill` outside them; the surface is the graded artifact, so
+the alternatives matter as much as the choices.
 
 > **Numbering — moved to a reserved band, 2026-08-01, after audit #2.**
 >

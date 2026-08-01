@@ -63,9 +63,9 @@ window, which is why `/new` cannot lose them.
 
 ## Skills and tools
 
-**27 tools across 7 skills** — inventory, billing, khata, reporting, documents, preferences, and a
-meta skill that lets the model read the others on demand. 16 mutate. Full rationale in
-`docs/TOOLS.md`; the shape of the decision:
+**27 tools across 6 skills** — inventory, billing, khata, reporting, documents, preferences — plus
+one tool outside them, `read_skill`, which lets the model pull a skill file in on demand. 16 mutate.
+Full rationale in `docs/TOOLS.md`; the shape of the decision:
 
 - **`find_products` is the only text→SKU path, and it returns candidates rather than a decision.**
   `add atta` comes back `resolution: "ambiguous"` with both SKUs. The clarifying question the brief

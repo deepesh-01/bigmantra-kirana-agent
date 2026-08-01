@@ -1,6 +1,6 @@
 # The capability surface
 
-27 tools in 7 skills. This document says what each one is, **why it is that
+27 tools in 6 skills, plus `read_skill` outside them. This document says what each one is, **why it is that
 size**, and **what it refuses**. The reasoning is the deliverable; the code is
 in `src/kirana/tools/`.
 
