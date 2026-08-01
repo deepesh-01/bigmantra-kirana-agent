@@ -1817,3 +1817,47 @@ below therefore ends with what can be claimed, in the narrowest form that surviv
   set by `AgentRuntime`. A caller that sets a `turn_key` and re-runs itself gets stable keys but may
   still create new effects. `HARNESS.md` §4 says this in place of the retired caveat, because
   replacing an honest limit with silence would be the same mistake in the other direction.
+
+---
+
+## Session close (2026-08-01 → 02)
+
+### D60. UX is judged by a separate agent, against a running bot, before the recording
+
+- **Context.** Four build agents and an auditor all judged the system by whether it is *correct*.
+  Nothing judged whether it is pleasant to use at a counter with a customer waiting — and the brief's
+  first deliverable is a bot BigMantra drive themselves, so their first impression is formed in about
+  ninety seconds of conversation, not by reading `docs/`.
+- **Alternatives.** (a) Fold UX into the harness engineer's remit. (b) Judge it from `--console`.
+  (c) Leave it to the recording session and fix what jars.
+- **Why a separate agent driving Telegram Web.** (a) asks the author of the transport to critique the
+  transport, and the failure modes here — a fifteen-second silence, markdown rendering as literal
+  asterisks, a message split at a bad boundary — are invisible to whoever wrote the code and knows
+  what it is doing. (b) is worse than useless: console mode hides chunking, typing indicators,
+  attachments and ordering, which is most of what there is to evaluate. (c) discovers the problems
+  while the camera is running.
+- **Consequences.** `telegram-ux-critic` requires the bot to actually be polling and is instructed to
+  stop rather than fall back to console. Two constraints are written into its brief because an
+  unconstrained UX agent would break this project: it must not propose anything that turns the chat
+  into a menu (a button that *submits a decision the model asked for* is fine; one that *routes
+  intent* is the automatic fail), and it must not move a business rule out of the tool layer — in
+  particular an inline-keyboard confirmation must preserve D117's guarantee that redemption happens
+  in a later turn than issuance.
+
+### D61. The bot runs locally for the review rather than being deployed
+
+- **Context.** Deliverable #1 is a live bot, kept running during review.
+- **Alternatives.** (a) Deploy to fly.io. (b) Run locally under `caffeinate`. (c) Both.
+- **Why local, for now.** Telegram long-polls, so the bot dials out and needs no public IP, no port
+  forwarding and no TLS — it works behind NAT from a laptop. It also needs **no
+  `ANTHROPIC_API_KEY`**, because the SDK inherits the `claude` CLI's keychain credentials; only a
+  container forces one to be provisioned. Against that, the Docker image has never been built
+  (Docker is not installed on this machine), so (a) carries an unknown first-build cost at exactly
+  the wrong moment.
+- **Consequences.** Uptime is bounded by the laptop being awake and online. Telegram queues updates
+  for ~24h and the transport processes the backlog on restart, so nothing is *lost* — but a reviewer
+  who waits an hour for a reply has already formed a view. Revisit if the review window stretches
+  beyond a day or two. If it is deployed later, `fly scale count 1` is load-bearing rather than
+  frugal: a second poller would read another instance's in-flight claim as abandoned and tell the
+  owner so. Nothing would apply twice — the claim row carries the instance id — but the message
+  would be wrong.
