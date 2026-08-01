@@ -12,6 +12,13 @@ dependencies = [
     "python-dotenv>=1.0",
 ]
 
+[project.scripts]
+# `kirana` starts the Telegram poller; `kirana-console` drives the same agent
+# from a terminal. Both go through kirana.__main__, which migrates and seeds
+# first, so there is no ordering to remember when restarting the bot.
+kirana = "kirana.__main__:main"
+kirana-console = "kirana.__main__:console_main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",

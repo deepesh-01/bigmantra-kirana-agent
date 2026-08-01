@@ -245,3 +245,38 @@ class TestGroundingContract:
                      "list_artifacts", "get_draft_bill"):
             out = agent(name, **({"queries": ["maggi"]} if name == "find_products" else {}))
             assert json.dumps(out)
+
+
+class TestABuggyToolDoesNotEscapeAsATraceback:
+    """A defect in a tool must still reach the model as a structured refusal.
+
+    Without this backstop the SDK wraps the traceback into a JSONRPC error and
+    the model receives an unstructured blob, so it cannot tell the owner whether
+    anything was applied. Found during harness work: ``dispatch`` caught only
+    ``sqlite3.Error``, ``TypeError`` and ``ValueError``, so a ``KeyError`` from
+    inside a tool escaped.
+    """
+
+    def test_an_unexpected_exception_becomes_an_internal_error_refusal(self, ctx, caplog):
+        from kirana.tools import registry
+        from kirana.tools.envelope import RefusalCode
+
+        def exploding(_ctx, _conn, **_kw):
+            raise KeyError("shelf")
+
+        spec = registry.ToolSpec(
+            name="_exploding_probe", skill="kirana-inventory",
+            description="probe", schema={"type": "object", "properties": {}},
+            fn=exploding, mutating=True,
+        )
+        registry.REGISTRY[spec.name] = spec
+        try:
+            result = registry.dispatch(ctx, spec.name, {})
+        finally:
+            del registry.REGISTRY[spec.name]
+
+        assert result.ok is False
+        assert result.refusal.code == RefusalCode.INTERNAL_ERROR
+        assert "nothing was changed" in result.refusal.message
+        assert "KeyError" in result.refusal.details["error"]
+        assert result.refusal.next_steps, "the model needs to be told what to do next"

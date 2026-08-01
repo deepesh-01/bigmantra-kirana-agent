@@ -830,3 +830,186 @@ as the choices.
   list. Q5 already asks BigMantra whether they want invoice-level or
   tender-level round-off; tender-level is a deliberate schema change if they say
   so, not a toggle. Arbitrated by the coordinator.
+
+---
+
+## Harness layer (2026-08-01)
+
+Full write-up in `docs/HARNESS.md`. These are the calls, compressed. Numbering continues from D29 —
+the tool layer reached D29 while this was being built, so the harness starts at D30 rather than the
+D28 the brief for this piece of work assumed.
+
+### D30. Claude Agent SDK over the Vercel AI SDK or a deep agent
+
+- **Context.** The brief offers Claude Agent SDK, a deep agent, or the Vercel AI SDK, and asks
+  *why*, not *which*. It also requires that business rules be enforced where the data changes,
+  inside the transaction, rather than in the prompt.
+- **Alternatives.** (a) Vercel AI SDK. (b) A deep-agent framework with planner/sub-agent
+  decomposition. (c) LangGraph node-per-command. (d) Claude Agent SDK.
+- **Why (d).** The deciding property is `create_sdk_mcp_server`: tools run **in the calling Python
+  process**, so the oversell guard, the `UPDATE` and the idempotency-key insert are three statements
+  in one `BEGIN IMMEDIATE` block on one connection. That makes the brief's in-transaction
+  requirement literally true rather than a claim about an RPC boundary. (a) is a good harness, but
+  the domain layer is Python — SQLite with `BEGIN IMMEDIATE`, integer paise, 511 tests already
+  green — so it would mean rewriting all of it in TypeScript or inserting an HTTP hop that breaks
+  exactly that guarantee. (b) buys decomposition for a problem with no research phase and no plan
+  worth writing down; a kirana turn is four tool calls deep. (c) is named in the brief as
+  misreading the task, correctly: a node per intent *is* the router, drawn as a graph.
+- **Consequences.** Locked to `claude-agent-sdk==0.2.128` and to the `claude` CLI it drives.
+  Verified on the installed package, not from memory: the platform wheels bundle the CLI binary, so
+  a Linux deploy needs no Node — but it must be a glibc base, because there is no musl wheel and
+  the sdist has no CLI. Also inherited: `setting_sources`, `allowed_tools` and a `ResultMessage`
+  carrying cost, turn count, denials and errors per turn.
+
+### D31. No control loop in this repository
+
+- **Context.** The brief requires "a real control loop — observe → reason → act → feed result back
+  → continue, chaining multiple tool calls within one turn". The tempting reading is that we should
+  write one.
+- **Alternatives.** (a) Write the loop in Python around single-shot model calls. (b) Hand the whole
+  turn to `ClaudeSDKClient` and read the stream to the `ResultMessage`.
+- **Why (b).** (a) is orchestration in Python, which is the thing the brief rules out — it is the
+  router again, one level up. It also duplicates, worse, what the SDK already does. `run_turn` is
+  `await client.query(prompt)` followed by `async for message in client.receive_response()`; every
+  decision between those two lines is the model's.
+- **Consequences.** The harness owns a four-part frame — claim, ground, run with a ceiling, collect
+  — and nothing else. `max_turns` (24) is the iteration ceiling and `KIRANA_TURN_TIMEOUT_S` (240 s)
+  the wall-clock one. Verified live: `bill: 2kg sugar, 4 maggi, 1 tata salt, upi` produces four tool
+  calls and five model turns in a single reply.
+
+### D32. The system prompt carries no business rules, and a test enforces it
+
+- **Context.** "Business rules live in the skills/tools, not the prompt" is an automatic-fail
+  condition. A prompt that asks the model not to oversell is not a guard, and a reviewer greps for
+  exactly that.
+- **Alternatives.** (a) A rich prompt restating the domain — GST slabs, the oversell rule, khata
+  semantics — on the theory that it helps the model. (b) A minimal prompt covering identity,
+  grounding, ambiguity and register only. (c) (b) plus a test that fails the build if a rule creeps
+  back in.
+- **Why (c).** (a) is the failure condition, and it is also redundant: the 27 tool descriptions
+  already carry the domain vocabulary, and the tools enforce the rules whatever the prompt says.
+  (b) is right but decays — prompts accrete, and the next person to debug a wrong answer will reach
+  for a sentence. The test is what makes the decision durable.
+- **Consequences.** `SYSTEM_PROMPT` is 1.6 KB and static.
+  `test_system_prompt_contains_no_business_rules` parametrises 22 forbidden patterns (`\bGST\b`,
+  `\boversell\b`, `\bkhata\b`, `\bidempot`, `\bredeliver`, …) plus a length ceiling. One
+  visible cost: the prompt says "what tax it carries" rather than "GST", which is marginally less
+  direct — accepted, because naming the acronym would read to a reviewer exactly like a rule.
+  A companion test asserts the prompt still *does* its legitimate job (never invent, ask one short
+  question, quote the display strings).
+
+### D33. Preferences are injected per turn from SQLite, not carried in the conversation
+
+- **Context.** Hard part #9: standing preferences must survive a `/new` chat and live outside the
+  context window.
+- **Alternatives.** (a) Tell the model its preferences once at the start of a session. (b) Rely on
+  the model calling `get_preferences` when it thinks it needs to. (c) Read `owner_prefs` at the top
+  of every turn and prepend the result as a fenced block.
+- **Why (c).** (a) is memory *in* the conversation, which is exactly what `/new` throws away, and it
+  goes stale the moment `set_preference` runs. (b) is unreliable in the case that matters most — the
+  model has to know it does not know. (c) makes the property structural: the block is rebuilt from
+  the database every turn, so it cannot be cleared, cannot drift out of a compacted window, and
+  cannot be stale.
+- **Consequences.** ~10 extra lines per turn, which is nothing. The block is explicitly labelled
+  `source="database"` so the model does not mistake it for something the owner typed.
+  `AgentRuntime.reset_chat` can therefore be two lines — disconnect the client, delete one row from
+  `agent_sessions` — and `test_new_touches_no_durable_table` counts eleven durable tables before and
+  after to prove "and nothing else".
+
+### D34. Transport-level dedupe on `update_id`, persisted, in addition to tool-layer idempotency
+
+- **Context.** The tool layer already makes a redelivered update harmless. So why dedupe again?
+- **Alternatives.** (a) Rely on tool-layer idempotency alone. (b) An in-memory set of seen
+  `update_id`s. (c) A persisted claim row, atomic, checked before any model call.
+- **Why (c).** (a) is correct about the *books* and wrong about everything else: the redelivered
+  message still spends a model call and still emits a second reply to the owner, and "your bill is
+  ready" twice is a bug the shopkeeper sees. (b) is correct until the process dies, which is
+  precisely when Telegram redelivers — the one case it exists for. (c) is one `INSERT` inside
+  `BEGIN IMMEDIATE`, so the decision *is* the insert and two racing deliveries cannot both win.
+- **Consequences.** Migration `0002_transport.sql` adds `transport_updates` and `agent_sessions` to
+  the shop database — transport-owned tables, kept in their own migration so the layer boundary
+  stays legible, but in the same file so a deploy has one volume and one backup. States are
+  `in_progress` / `done` / `failed`; a `done` or fresh `in_progress` claim drops the delivery, while
+  a stale `in_progress` (> 10 min, crash debris) or a `failed` one is allowed to rerun, where
+  defence two takes over. `turn_key` is the same string on both seams
+  (`tg:<chat>:<update>`), so they cannot disagree about what "the same update" means, and a test
+  asserts every derived idempotency key starts with it.
+
+### D35. The SDK `session_id` is persisted per chat and resumed after a restart
+
+- **Context.** A conversation should continue across messages and across a deploy, without any
+  durable shop state living in the SDK session.
+- **Alternatives.** (a) A fresh client per turn. (b) A long-lived client per chat, in memory only.
+  (c) A long-lived client per chat, with `ResultMessage.session_id` persisted and passed as
+  `resume` on the first message after a restart.
+- **Why (c).** (a) spawns a CLI subprocess per message (~1–2 s) and loses the conversation anyway.
+  (b) is what most bots do and means every deploy silently amnesiacs every chat mid-bill. (c) costs
+  one row.
+- **Consequences.** `CLAUDE_CONFIG_DIR` has to be on the deployment volume, since that is where the
+  CLI stores the sessions the id refers to — documented, and set in the Dockerfile and `fly.toml`.
+  A stored id the CLI can no longer find is logged and reconnected fresh rather than raised: losing
+  history is survivable, refusing to answer is not, and everything durable is in SQLite regardless.
+
+### D36. Owner identity is the Telegram *user*; the chat is only the conversation
+
+- **Context.** Raised by the coordinator: a group chat has a different id from the person typing in
+  it, and preferences, drafts and sessions have to be keyed off something.
+- **Alternatives.** (a) Key everything off `chat_id`. (b) Key everything off `user_id`. (c) Split
+  them: `user_id` for shop identity, `chat_id` for conversation and dedupe.
+- **Why (c).** Preferences belong to the shopkeeper — "always assume cash" is a fact about him, not
+  about a room — so (a) makes his defaults vanish the moment he messages from a group, which is a
+  bug that only appears live. Conversation belongs to the room, so (b) would merge two chats'
+  histories.
+- **Consequences.** `owner_id = update.effective_user.id`, set on `ToolContext` by `begin_turn` each
+  turn; `chat_id = update.effective_chat.id`, keying `agent_sessions` and `transport_updates`.
+  Preferences shadow a shop-wide `'*'` row, so shop identity (name, GSTIN) is shared and personal
+  defaults are not. Known consequence, accepted: `bills.owner_id` scopes drafts too, so in a group
+  one person's draft is not visible to another. For a single-shop bot with a short allow-list that
+  is the safer direction; shared drafts would be a schema change, not a harness change.
+
+### D37. Artifacts are found in the tool result, not by a database query or by the reply text
+
+- **Context.** The transport has to attach the PDFs and decks a turn produced.
+- **Alternatives.** (a) Ask the model to report the path in its reply and parse it. (b) Query
+  `artifacts` for rows whose `idempotency_key` starts with this turn's key. (c) Take every
+  `artifacts` row created since the turn started. (d) Scrape the artifact records out of the tool
+  results as they stream past.
+- **Why (d).** (a) makes the attachment depend on the model not paraphrasing a filesystem path.
+  (b) was built first and is wrong: `create_invoice_pdf` keys its row by *invoice number*
+  (`invoice_pdf:INV/2026-27/00007`), not by turn — one file per invoice for all time, which is the
+  better domain rule and makes a turn-prefix query find nothing. (c) is a timestamp window, so two
+  overlapping chats attach each other's files. (d) reads the envelope the tools already return, and
+  handles the case that matters: when the document tool returns `reused_existing`, the path is still
+  in the result, so "send me that bill again" resends the original rather than rendering a second.
+- **Consequences.** `kirana/agent/artifacts.py` walks a decoded envelope for any dict with an
+  allowed `kind` and a `path`, deduplicating by path. It is structure-driven, not keyed to tool
+  names, so a new document tool needs no change here. Caught this only because the document layer
+  landed mid-build and the first mechanism silently returned nothing.
+
+### D38. Two chats run concurrently; two turns in one chat serialise
+
+- **Context.** `python-telegram-bot` processes updates sequentially unless told otherwise.
+- **Alternatives.** (a) Sequential everything. (b) `concurrent_updates(True)` and nothing else.
+  (c) `concurrent_updates(True)` plus a per-chat `asyncio.Lock`.
+- **Why (c).** (a) means a 30-second deck blocks every other message. (b) lets two messages from
+  the same person interleave, and the second message in a chat is usually about the bill the first
+  one opened — the books would stay correct (the guards are in the transactions) but the
+  conversation would not make sense. (c) gives both.
+- **Consequences.** One `ToolContext`, one connection, one `Conversation` and one lock per chat.
+  The transport claim happens *before* the lock, so a duplicate delivery arriving mid-turn is
+  dropped immediately instead of queueing behind the original and then being dropped.
+
+### D39. Console mode is the same runtime, and the tests drive it
+
+- **Context.** The product is Telegram-only, but a test suite that needs a bot token is a suite
+  nobody runs.
+- **Alternatives.** (a) Test by mocking `python-telegram-bot`. (b) A separate simplified CLI path.
+  (c) A console session that calls the same `run_turn` with the same turn-key shape.
+- **Why (c).** (a) tests the mock. (b) is a second implementation that will drift from the one that
+  ships. (c) leaves python-telegram-bot itself as the only untested surface, and gives BigMantra a
+  way to drive the agent without Telegram.
+- **Consequences.** `console:<chat>:<n>` turn keys go through the same claim table, so the console
+  exercises the real dedupe path rather than bypassing it — and a test can replay a turn key to
+  simulate a redelivery. The model is substituted in tests via a `conversation_factory` seam;
+  everything below it, including `dispatch`, is production code. Six opt-in live tests
+  (`KIRANA_LIVE_TESTS=1`) cover what a substituted model cannot.

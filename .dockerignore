@@ -1,0 +1,22 @@
+.git
+.venv
+.env
+.env.*
+!.env.example
+**/__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+.ruff_cache
+data
+docs/*.pdf
+session-logs
+tests
+.DS_Store
+
+# The developer's own agent configuration. It must never reach the image: the
+# harness sets setting_sources=None precisely so the shop agent does not inherit
+# this repository's instructions, and shipping them would undo that.
+.claude/agents
+.claude/settings.local.json
+CLAUDE.md

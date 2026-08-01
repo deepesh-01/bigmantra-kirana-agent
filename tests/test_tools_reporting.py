@@ -180,13 +180,28 @@ class TestDocuments:
         assert r["code"] == "INVALID_ARGUMENT"
         assert r["details"]["recent_invoices"][0]["payable"]["display"] == "₹84.00"
 
-    def test_the_stub_refusal_still_carries_the_real_figures(self, agent, sku):
+    def test_the_pdf_tool_returns_a_real_file_carrying_the_real_figures(
+            self, agent, sku):
+        """Was ``test_the_stub_refusal_still_carries_the_real_figures``.
+
+        The renderer used to be a stub and this asserted the ``NOT_IMPLEMENTED``
+        refusal it produced. ``kirana.artifacts.render_invoice_pdf`` is now
+        implemented, so the same call succeeds; the invariant worth keeping is
+        that the tool hands back a real file plus the invoice's own figures.
+        The renderer itself is covered by ``tests/test_artifacts_invoice.py``.
+        """
+        from pathlib import Path
+
         data = sell(agent, sku("maggi"), "6", "cash", "tg:7:70")
         agent.turn("tg:7:71")
-        r = agent.refusal("create_invoice_pdf", bill_id=str(data["bill_id"]))
-        assert r["code"] == "NOT_IMPLEMENTED"
-        assert r["details"]["payload_summary"]["payable"] == "₹84.00"
-        assert "read the invoice figures out" in " ".join(r["next_steps"])
+        out = agent.ok("create_invoice_pdf", bill_id=str(data["bill_id"]))
+        assert out["kind"] == "invoice_pdf"
+        assert out["payable"]["display"] == "₹84.00"
+        assert out["invoice_no"].startswith("INV/")
+        path = Path(out["path"])
+        assert path.exists() and path.read_bytes().startswith(b"%PDF-")
+        assert out["bytes"] == path.stat().st_size
+        assert len(out["sha256"]) == 64
 
     def test_the_invoice_payload_is_complete_and_snapshotted(self, agent, ctx, sku):
         data = sell(agent, sku("maggi"), "6", "cash", "tg:7:80")

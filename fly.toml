@@ -1,0 +1,51 @@
+# Fly.io deployment for the kirana shop agent.
+#
+# Chosen because the bot is a long-polling worker with a SQLite file: it needs a
+# process that stays up and a disk that survives a restart, and nothing else.
+# There is no HTTP port to expose. Nothing in the application code knows this
+# file exists — see docs/HARNESS.md for what a different host would need instead.
+#
+#   fly launch --no-deploy --copy-config
+#   fly volumes create kirana_data --size 1 --region bom
+#   fly secrets set TELEGRAM_BOT_TOKEN=... ANTHROPIC_API_KEY=... KIRANA_OWNER_IDS=...
+#   fly deploy
+#
+# Restart:  fly apps restart kirana-agent
+# Logs:     fly logs -a kirana-agent
+# Shell:    fly ssh console -a kirana-agent -C "python -m kirana --check"
+
+app = "kirana-agent"
+primary_region = "bom"          # Mumbai: closest to the shop, and to Telegram's DC5
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  KIRANA_DB_PATH = "/data/kirana.db"
+  KIRANA_ARTIFACTS_DIR = "/data/artifacts"
+  KIRANA_AGENT_CWD = "/data/agent-cwd"
+  CLAUDE_CONFIG_DIR = "/data/claude"
+  KIRANA_LOG_LEVEL = "INFO"
+  # Left unset here on purpose so the CLI's own default model is used; set
+  # KIRANA_AGENT_MODEL as a secret or here if a specific model is wanted.
+
+[mounts]
+  source = "kirana_data"
+  destination = "/data"
+
+# One machine, always on. Long polling means a stopped machine is a bot that
+# does not answer, so auto-stop is explicitly off — the brief requires the bot to
+# be live while it is being reviewed, and a cold start mid-conversation is worse
+# than the few dollars a month this costs.
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"                # the bundled CLI is a Node binary; 512 MB is tight
+
+[processes]
+  app = "python -m kirana"
+
+# Exactly one poller. Two machines both calling getUpdates would fight over the
+# same offset and duplicate every message — the persisted claim table would stop
+# the double *effects*, but the owner would still see two replies.
+[deploy]
+  strategy = "immediate"

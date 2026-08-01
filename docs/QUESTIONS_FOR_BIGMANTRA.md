@@ -152,6 +152,46 @@ scope?** We left it out because "remove this product" is one keystroke away from
 "delete stock", which the brief forbids, and we would rather have the boundary
 somewhere obvious.
 
+### From the harness (2026-08-01)
+
+**Q15 — Who exactly is allowed to run the shop from Telegram, and is a group chat in scope?**
+We treat the Telegram **user** id as the shop's identity and the **chat** id as the
+conversation, so the owner keeps his standing preferences when he messages from a
+group rather than a DM. The consequence is that a draft bill is scoped to the
+person who opened it: in a group, the owner's son cannot add a line to the
+owner's half-finished bill. For one shopkeeper that is the safe direction. **Do
+you expect two staff at two tills to share one bill in progress?** If so it is a
+shop-scope column on `bills`, which we would rather decide now than retrofit.
+
+**Q16 — Should a redelivered message ever get a second reply?**
+Telegram redelivers on network trouble. We drop the duplicate silently: the owner
+already has the answer, and re-sending it would imply work happened twice. The
+alternative reading is that the *first* reply may never have arrived — the crash
+that caused the redelivery could have happened between the effect and the send.
+We chose silence because a duplicate "₹412 billed, UPI" is worse at a counter
+than a missing one the owner can ask about. **Would you rather the bot re-sent
+the stored reply, marked as a repeat?**
+
+**Q17 — What is the acceptable per-message cost, and should the bot say when it is thinking?**
+Measured on this build against the live model: a one-tool stock question came to
+**$0.15** and 4 seconds; a three-tool "add 1 atta to a new bill" to **$0.09** and
+11 seconds. Call it ₹8–13 a message. We show a typing indicator and, past 12
+seconds, one "working on it" line. For a shop cutting sixty bills a day that
+arithmetic is real. **Is there a per-message or per-day budget we should design
+to?** `max_budget_usd`, a cheaper model, and prompt caching across turns are all
+available; which to reach for depends on whether you care more about latency or
+spend.
+
+**Q18 — How long should a conversation live before it is worth starting fresh?**
+We persist the conversation session per chat indefinitely and only `/new` clears
+it. A shopkeeper who never types `/new` accumulates a very long context, which
+gets slower and more expensive and eventually compacts. Durable state is
+unaffected either way — the books are in SQLite — so this is purely about cost
+and latency. **Would you want an automatic fresh conversation at, say, each day's
+close?** It would pair naturally with `close_day`, and it is the sort of thing
+that should be the owner's habit rather than our surprise.
+
+
 ## Asked
 
 - (date, question, answer)

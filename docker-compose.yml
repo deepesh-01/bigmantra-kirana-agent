@@ -1,0 +1,40 @@
+# Run the shop agent anywhere Docker runs — a VPS, a spare box, a laptop.
+#
+#   cp .env.example .env      # fill in TELEGRAM_BOT_TOKEN, ANTHROPIC_API_KEY,
+#                             # and KIRANA_OWNER_IDS
+#   docker compose up -d
+#   docker compose logs -f
+#   docker compose restart    # this is the "how do I restart it" answer
+#
+# The console mode against the same volume, for driving the agent without
+# Telegram:
+#
+#   docker compose run --rm agent python -m kirana --console
+
+services:
+  agent:
+    build: .
+    image: kirana-agent:latest
+    # Survives a reboot and a crash. A bot that is down when it is being
+    # reviewed fails the deliverable regardless of how good the code is.
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      KIRANA_DB_PATH: /data/kirana.db
+      KIRANA_ARTIFACTS_DIR: /data/artifacts
+      KIRANA_AGENT_CWD: /data/agent-cwd
+      CLAUDE_CONFIG_DIR: /data/claude
+      MPLCONFIGDIR: /data/mpl
+    volumes:
+      # One named volume holds the SQLite database, the generated invoices and
+      # decks, and the CLI's session store. Back this up and you have the shop.
+      - kirana_data:/data
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  kirana_data:

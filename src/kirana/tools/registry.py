@@ -25,6 +25,7 @@ writer queues on ``busy_timeout`` and the two bills serialise. That is hard part
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -37,6 +38,8 @@ from .envelope import RefusalCode, ToolResult, refuse, to_mcp
 from .idempotency import derive_key, run_idempotent
 
 __all__ = ["REGISTRY", "ToolSpec", "dispatch", "register", "specs_for_skill"]
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -119,6 +122,26 @@ def dispatch(ctx: ToolContext, name: str, args: dict[str, Any] | None = None) ->
             name, RefusalCode.INVALID_ARGUMENT, str(exc),
             details={"arguments": args},
             next_steps=["Re-read the tool's arguments and call it again correctly."],
+        )
+    except Exception as exc:
+        # A bug in a tool must not reach the model as a bare exception string.
+        # The transaction has already rolled back (the context managers unwound
+        # on the way out), so nothing was applied — but without this the SDK
+        # turns the traceback into a JSONRPC error and the model gets an
+        # unstructured blob instead of something it knows how to recover from.
+        # Logged at exception level because, unlike every other branch here,
+        # reaching this one is always a defect on our side rather than the
+        # owner's.
+        log.exception("tool %s raised %s", name, type(exc).__name__)
+        return refuse(
+            name, RefusalCode.INTERNAL_ERROR,
+            "That did not go through because of a fault in the till software, "
+            "so nothing was changed.",
+            details={"arguments": args, "error": f"{type(exc).__name__}: {exc}"},
+            next_steps=[
+                "Tell the owner it failed and that nothing was applied.",
+                "Do not retry the same call unchanged; it will fail the same way.",
+            ],
         )
 
 
