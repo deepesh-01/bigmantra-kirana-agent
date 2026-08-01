@@ -114,7 +114,7 @@ plus re-slabbing butter, biscuits and detergent in the seed.
 
 ### From the tool layer (2026-08-01)
 
-**Q10 — Should a bare "put ₹500 on Ramesh's credit" ever move stock or raise a tax invoice?**
+**Q13 — Should a bare "put ₹500 on Ramesh's credit" ever move stock or raise a tax invoice?**
 The brief names this intent literally, and it has no goods attached to it. We
 record it as a khata `charge` entry with a mandatory reason, and the agent says
 out loud that nothing was decremented and no invoice was cut. The alternative
@@ -123,14 +123,14 @@ work out which — which we will not guess at. **Is "credit only, no stock
 movement, no invoice" the behaviour you want to see?** If the intent is really a
 credit sale, the owner has to name the items and we build a bill.
 
-**Q11 — How much should the agent volunteer when a guardrail is only *nearly* triggered?**
+**Q14 — How much should the agent volunteer when a guardrail is only *nearly* triggered?**
 Our refusals are precise: below cost, above MRP, past a credit limit. But a sale
 at 2% margin, or a customer at 95% of their credit limit, passes silently. A
 shopkeeper's assistant arguably ought to mention both. We have not built
 threshold warnings because they are a judgement call that belongs to the owner,
 not to us — **is a "thin margin" nudge in scope, and if so at what threshold?**
 
-**Q12 — Do you want an audit trail of *who* acknowledged an override?**
+**Q15 — Do you want an audit trail of *who* acknowledged an override?**
 Below-cost sales, khata overpayments and stock write-offs all require an explicit
 confirmation, and the flag is stored on the row. What is *not* stored is the
 sentence the owner actually typed to approve it. For a dispute three months later
@@ -138,13 +138,13 @@ sentence the owner actually typed to approve it. For a dispute three months late
 owner's approving message be persisted against the override?** That is a privacy
 and retention decision as much as a technical one, so we would rather ask.
 
-**Q13 — Two customers at the counter: one draft per chat, or many?**
+**Q16 — Two customers at the counter: one draft per chat, or many?**
 Related to Q8. We allow any number of open drafts and make the agent ask which
 bill an item belongs to when there is more than one. It also refuses to close the
 day while a draft is open, listing them. **Is that the flow you expect, or should
 a second "make a bill" implicitly park or replace the first?**
 
-**Q14 — Should a low-margin or zero-stock SKU be delisted automatically?**
+**Q17 — Should a low-margin or zero-stock SKU be delisted automatically?**
 We never deactivate a product on our own; `is_active` is only ever set by a
 person. That means a discontinued line stays in `find_products` forever and keeps
 showing up as "out of stock". **Do you want an explicit delist capability in
@@ -154,7 +154,7 @@ somewhere obvious.
 
 ### From the harness (2026-08-01)
 
-**Q15 — Who exactly is allowed to run the shop from Telegram, and is a group chat in scope?**
+**Q18 — Who exactly is allowed to run the shop from Telegram, and is a group chat in scope?**
 We treat the Telegram **user** id as the shop's identity and the **chat** id as the
 conversation, so the owner keeps his standing preferences when he messages from a
 group rather than a DM. The consequence is that a draft bill is scoped to the
@@ -163,7 +163,7 @@ owner's half-finished bill. For one shopkeeper that is the safe direction. **Do
 you expect two staff at two tills to share one bill in progress?** If so it is a
 shop-scope column on `bills`, which we would rather decide now than retrofit.
 
-**Q16 — Should a redelivered message ever get a second reply?**
+**Q19 — Should a redelivered message ever get a second reply?**
 Telegram redelivers on network trouble. We drop the duplicate silently: the owner
 already has the answer, and re-sending it would imply work happened twice. The
 alternative reading is that the *first* reply may never have arrived — the crash
@@ -172,7 +172,7 @@ We chose silence because a duplicate "₹412 billed, UPI" is worse at a counter
 than a missing one the owner can ask about. **Would you rather the bot re-sent
 the stored reply, marked as a repeat?**
 
-**Q17 — What is the acceptable per-message cost, and should the bot say when it is thinking?**
+**Q20 — What is the acceptable per-message cost, and should the bot say when it is thinking?**
 Measured on this build against the live model: a one-tool stock question came to
 **$0.15** and 4 seconds; a three-tool "add 1 atta to a new bill" to **$0.09** and
 11 seconds. Call it ₹8–13 a message. We show a typing indicator and, past 12
@@ -182,7 +182,7 @@ to?** `max_budget_usd`, a cheaper model, and prompt caching across turns are all
 available; which to reach for depends on whether you care more about latency or
 spend.
 
-**Q18 — How long should a conversation live before it is worth starting fresh?**
+**Q21 — How long should a conversation live before it is worth starting fresh?**
 We persist the conversation session per chat indefinitely and only `/new` clears
 it. A shopkeeper who never types `/new` accumulates a very long context, which
 gets slower and more expensive and eventually compacts. Durable state is
@@ -197,7 +197,7 @@ that should be the owner's habit rather than our surprise.
 *Numbered Q15+ because the tool-layer block above reuses Q10–Q14; the duplication is worth fixing
 when someone next tidies this file.*
 
-**Q15 — Which copy marking do you expect on a counter sale?**
+**Q22 — Which copy marking do you expect on a counter sale?**
 Rule 48(1) prescribes triplicate for a supply of goods — ORIGINAL FOR RECIPIENT / DUPLICATE FOR
 TRANSPORTER / TRIPLICATE FOR SUPPLIER. In practice a kirana hands over one slip and the triplicate
 rule bites on consignments moving under a delivery challan. We print a single copy marked
@@ -205,14 +205,14 @@ rule bites on consignments moving under a delivery challan. We print a single co
 can see both. **Is one marked copy what you expect for over-the-counter retail?** This is the
 compliance point on the invoice we are least sure of.
 
-**Q16 — Is a printed "Authorised Signatory" block enough, or do you want a real DSC?**
+**Q23 — Is a printed "Authorised Signatory" block enough, or do you want a real DSC?**
 Rule 46(q) requires a signature or digital signature, with a proviso for a document issued in
 accordance with the IT Act. We print `For <shop> / Authorised Signatory` and state that the invoice
 is computer-generated. **Do you consider that to satisfy the proviso, or should the demo show a
 digitally signed PDF?** Signing is a different build — a key, a certificate and a signature
 appearance — and it would change the "deterministic bytes" property the artifact hashes rely on.
 
-**Q17 — Should the invoice's rate column be tax-inclusive or ex-tax?**
+**Q24 — Should the invoice's rate column be tax-inclusive or ex-tax?**
 Our prices are MRP and MRP is inclusive, so the Rate column shows ₹62.00 for Amul Butter while the
 Taxable value column shows ₹55.36. The arithmetic is right and a declaration explains it, but the
 two columns visibly do not multiply out, and a reader who expects an ex-tax rate column will do a
@@ -220,21 +220,21 @@ double-take. The alternative is to print an ex-tax rate (₹55.36 × 1 = ₹55.3
 column carry the MRP. **Which reads better to a shopkeeper's customers?** We chose inclusive because
 that is the number on the packet and the number the customer hands over.
 
-**Q18 — What should the analysis deck do when there is one day of data?**
+**Q25 — What should the analysis deck do when there is one day of data?**
 A fresh shop's first week has one trading day. We refuse to draw a trend line through one point:
 the chart becomes columns and the deck says *"Only one trading day in this period. There is no trend
 to read."* on the title slide, the sales slide and the method slide. The alternative is to draw the
 line anyway and let the reader judge. **Is honest-and-empty the right default for a demo**, or would
 you rather we widened the default period until there is enough data to plot?
 
-**Q19 — Should regenerating an invoice PDF be allowed at all?**
+**Q26 — Should regenerating an invoice PDF be allowed at all?**
 Today "send me that bill again" returns the file that was issued, which we think is right — the
 serial is not redrawn and the bytes are identical because the renderer is deterministic. The tool
 also exposes `regenerate=true`, which currently cannot succeed (it collides on the artifact's unique
 key). **Is there a case where the owner should be able to force a rebuild** — a template change, a
 corrected shop address — and if so, should the reissued document be marked as a duplicate?
 
-**Q20 — Margin on the deck: gross, or after the tax you owe?**
+**Q27 — Margin on the deck: gross, or after the tax you owe?**
 Related to Q3. The deck's "Gross margin" is selling price less tax-inclusive landed cost, and a
 footnote says input tax credit is not modelled. For a shop that *is* claiming ITC, that overstates
 both cost and revenue by the tax inside each. **Do you want the deck to show a net-of-tax margin**,
