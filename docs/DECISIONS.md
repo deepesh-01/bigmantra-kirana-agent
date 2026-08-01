@@ -2748,6 +2748,166 @@ what was actually running, and what makes the new version checkable rather than 
   attach *to* — it would have passed with the fix removed, which is the failure mode this whole
   block exists to stop.
 
+### D168. A turn's choices come from all of its tool results, minus any candidate something used
+
+- **Context.** `outcome.choices = owner_choices(last_payload)` read the **last** tool result only,
+  on the reasoning that a model which resolved an ambiguity went on to call something else. True —
+  but so did a model that has *not* resolved it. Three live cases, each a genuine either/or asked in
+  prose and each with no keyboard: `find_products("atta")` came back ambiguous and `open_bill` ran
+  after it; an `INSUFFICIENT_STOCK` refusal authored *"Bill 98 kg instead / Leave it off"* and the
+  model then called `find_products` to quote the stock; the unknown-customer case likewise. The
+  critic's words: *from the counter, buttons appear at random.*
+- **The complication.** "Keep the last non-empty group" — the obvious fix, and what was proposed —
+  breaks the rule D131 sells and a test that exists to protect it: a model that looks up `atta`,
+  picks one and bills it must not leave a finished bill carrying "which atta?" buttons.
+- **Alternatives.** (a) Last non-empty group, and accept the false positives. (b) Drop the group if
+  any tool ran after it — the status quo, restated. (c) Drop the group if something after it
+  **consumed one of its candidates**.
+- **Why (c).** It is the only one that separates the two cases by what actually distinguishes them.
+  In the live cases nothing used a candidate: `open_bill` returns a draft with no lines, and a
+  refusal-authored set has no rows behind it at all. In the protected case the winning
+  `add_bill_lines` result quotes `sku_code: "AASH-ATTA-5KG"` — the model used a candidate, so the
+  question is answered by the work rather than by the owner.
+- **How it stays inside the rules.** Consumption is set membership between `sku_code` strings the
+  *tool layer* minted and the string values of a later envelope. No prose is read, from the owner or
+  from the model; nothing is interpreted, only compared. `ChoiceTracker` is fed one decoded payload
+  at a time by the stream loop, so a tool added next week is covered without this knowing it exists.
+- **Consequences.** `ChoiceTracker` replaces the `last_payload` variable in `SdkConversation.send`
+  and the equivalent line in the test fixture, so both paths agree (D159). Four tests, including the
+  two live cases and the protective one, and one that greps the class for text inspection.
+
+### D169. A tapped button is written into the transcript, by editing the question it answers
+
+- **Context.** `on_choice` answered with a toast, stripped the keyboard and ran the turn. Nothing
+  put the choice in the chat. Verbatim after a tap that followed `/new`: *"New chat. I have
+  forgotten what we were talking about…"* immediately followed by *"Chakki Fresh Atta (loose) —
+  ₹42.00/kg…"*, with **no owner message between them**. After the oversell tap, a ₹6,118.00 bill
+  line appeared with no visible instruction from the owner. A shop's chat is its audit trail, and a
+  keyboard that empties it is worse than no keyboard.
+- **Alternatives.** (a) Send the resolved sentence as its own message before the turn. (b) Edit the
+  offering message to append `→ <choice>`.
+- **Why (b).** It costs no bubble, on a surface where the same run showed bubble count matters
+  (D170). It puts the answer against the question it answers, which is what a reader needs three
+  screens later. And `edit_message_text` with no `reply_markup` **removes the keyboard in the same
+  round trip**, so the echo and the single-tap belt are one call instead of two. (a) is the
+  fallback, taken when the offering message is unknown or the edit is refused: a trace in the wrong
+  shape beats no trace.
+- **What the transport is allowed to write.** `"→ "` and the label. The label is a string the tool
+  layer authored — a catalogue row's `name`, or a refusal's own `owner_choices` entry — so the
+  transport contributes a separator and nothing else. A test asserts exactly that: strip the prefix
+  and what is left is an element of `result.choices`.
+- **Consequences.** The registry entry now carries the offering message's id and text, which is the
+  first time the transport holds a message *body*. It is held for one purpose, never inspected, and
+  it dies with the token — including on `/new` (D164).
+
+### D170. The progress note is deleted when the turn ends
+
+- **Context.** `_Activity.__aexit__` cancelled the ticker and nothing took the note down. With
+  `progress_after_s` at 5 s and a p50 of 6.2 s, **about half of all turns** left a permanent
+  *"Booking the stock in…"* or *"Cutting the bill…"* above the answer; the double-send probe
+  produced four bot bubbles for one question with two of them corpses. The most visible regression
+  of the pass, and the cheapest to fix.
+- **Alternatives.** (a) Delete it. (b) Edit it into the final answer. (c) Leave it as a record of
+  what happened.
+- **Why (a).** (b) means the transport composing the shape of the model's answer, and the note would
+  have to survive as the *first* line of a reply it did not write. (c) is what shipped and it is not
+  a record, it is litter — a progress note is a statement about *now*, and the moment it stops being
+  true it is a lie sitting above the truth.
+- **Consequences.** One `delete_message` in `__aexit__`, suppressed on failure, and `_shown` reset
+  so a re-entered activity re-posts rather than trying to edit a message that is gone. Three tests,
+  including one where Telegram refuses the delete and the turn is unaffected. The typing indicator
+  and the note's cadence are untouched.
+
+### D171. Inline buttons ship **on**
+
+- **Context.** D131 shipped them off with three stated reasons, and said the second UX round should
+  see them and decide. It did — 41 turns with `KIRANA_INLINE_CHOICES=1`.
+- **What the run found working, which is what changed the verdict.** The mechanism held: labels are
+  self-contained catalogue rows, so a tap still read correctly **after the conversation had moved
+  on** and **after `/new`** — the critic called labels-as-nouns rather than "yes"/"option 2" a
+  genuinely good call. The cap held at two. The composer was never replaced. One-way doors were
+  correctly bare: `close_day` asked for confirmation with no keyboard and redeemed on the next typed
+  turn. Every tap ran as an ordinary turn in 3–8 s.
+- **What blocked it, and is now closed.** No trace in the transcript (D169) and buttons appearing at
+  random (D168). The critic's verdict was explicit: with the echo, ship on; without it, the feature
+  makes the chat log worse than having no buttons.
+- **The residual risk, named rather than buried.** The same run caught a tool-authored label
+  contradicting the model's prose: on *"actually make it 500 maggi"* the reply read *"Bill 100
+  instead, or leave Maggi as is (6)?"* while the button said **"Leave it off the bill"** — a
+  different and destructive action, because the static label assumes the line is being *added*
+  rather than amended. The model rescued it; that was luck. The fix is in the tool layer, where the
+  numbers are (`billing.py`, the refusal already knows `line_index`), and it is the one thing that
+  could still argue for turning this back off. `KIRANA_INLINE_CHOICES=0` is one environment
+  variable.
+
+### D172. The pinned running draft is **rejected**, and the code is kept anyway
+
+- **Context.** D133 shipped it off and said its value was genuinely uncertain. The second run turned
+  it on for 41 turns to find out. This is the entry that entry was waiting for.
+- **The good part, which is real.** On amendments it edits in place — no new bubble, no service
+  message — and it unpins cleanly on both finalise and discard.
+- **The verdict: no.** Six costs, five of which are only visible live.
+  1. **It pins empty drafts.** *"1 kilo atta chahiye bill mein"* opened a bill before the owner had
+     chosen which atta, so *"Draft bill · ₹0.00"* sat across the top for three turns.
+  2. **It hijacks the chat-list preview.** The conversation's sidebar preview became
+     `gupta_kirana pinned "Draft bill · ₹0...."`. On a phone that is what the owner sees of this bot.
+  3. **Two extra bubbles per bill** — the pinned message and Telegram's own "pinned" service message.
+  4. **It survives `/new`**, so the reset line sat directly under a stale *"Draft bill · 2 lines ·
+     ₹6,118.00"* bar.
+  5. **With two drafts open it tracked the wrong one**, silently re-pinning to a newer empty bill.
+  6. `"1 lines"` (D174).
+- **What decides it.** The reply text already carries the running total on every amendment, in the
+  owner's own language, from the tool's own `display` string. The pin duplicates that and adds six
+  failure modes — and in a two-minute screen recording it is a permanent grey bar over the top of
+  the chat.
+- **Why the code stays.** Deleting it would leave this entry as an anecdote. A rejected feature that
+  is still runnable behind `KIRANA_PIN_DRAFT=1` is a measurement anyone can repeat, and the two
+  defects worth fixing if it were ever revived — the `/new` survival and the two-draft tracking —
+  are recorded here rather than rediscovered.
+
+### D173. The mid-turn text release is retired: the default is now "never"
+
+- **Context.** D122 held assistant text until the end of the turn and released it early on a turn
+  that had already run past `KIRANA_NARRATE_AFTER_S` (8 s), on the argument that on a slow turn any
+  sentence beats silence. That argument had never been measured.
+- **What the run measured, and it cuts both ways.** The release **fired on 13 of 41 turns** — p90
+  had risen from 9.2 s to 12.4 s, so 8 s was not the rare path it was designed against — and what it
+  released was precisely what D122 exists to suppress: *"15 items hain, cost/margin ke liye
+  **find_products** se pull karta hoon — **list_catalogue** mein wo fields nahi aate."* Meanwhile
+  the risk it insures against **did not occur once**: the typing indicator was continuously visible
+  from ~1.4 s to the reply on every model turn including a 20.8 s one, and the progress note names
+  the current step in the shop's own language — and, after D170, is taken down afterwards.
+- **Alternatives.** (a) Raise the threshold to ~20 s. (b) Default it off and keep the knob.
+  (c) Delete the mechanism.
+- **Why (b).** (a) is the worst of the three: the turns that would still cross a 20 s threshold are
+  the long multi-tool ones, which are exactly the turns with the most scratchpad to leak, so it
+  keeps the cost and loses most of the benefit. (c) throws away a mechanism whose measurement is of
+  *this* shop on *this* model — a slower model, or a shop where a turn routinely runs a minute,
+  would want it back, and `KIRANA_NARRATE_AFTER_S=8` restores it exactly.
+- **The reasoning stated plainly, because it is the general shape.** Two mechanisms already cover
+  "the owner thinks it died", and neither of them can leak a tool name, because neither of them
+  relays anything the model wrote. A third mechanism that covers the same risk *by* relaying what
+  the model wrote is strictly worse insurance. D122's held-by-default half stands unchanged and is
+  now the whole of the behaviour.
+- **Consequences.** `narrate_after_s` defaults to `-1.0`. Every turn speaks once, at the end. The
+  three tests that exercise the threshold's two ends still pass because they set it explicitly,
+  which is the point of a knob.
+
+### D174. Two small ones: `"1 lines"`, and the keyboard on a split reply
+
+- **`"1 lines"`.** `_draft_line` did `f"{line_count} lines"`, observed live as *"Draft bill · 1
+  lines · ₹285.00"*. `kirana.units.pluralise_pack` already holds this rule and already handles the
+  `count == 1` case; it is now called rather than re-implemented. The third copy of a rule is the
+  one that disagrees with the other two.
+- **F12, examined and left alone.** The report flags that `_offer_choices` attaches the keyboard to
+  `sink.last_message_id`, so on a reply long enough to split the buttons land on the second chunk
+  "while the question is in the first". The premise does not hold here: a question is written at the
+  *end* of a reply and `chunk()` splits on paragraph boundaries, so the question is in the last
+  piece. Independently of that, the last piece is the one directly above the composer — the message
+  the owner is looking at — which is where a keyboard belongs whatever the prose does. Choosing any
+  other piece would mean finding the question mark, which is reading the text to make a decision.
+  Pinned by a test with the assumption written into it, so the next reviewer can disagree knowingly.
+
 ### D175. The tool schemas are enforced in `dispatch`, from the schema, rather than in each tool body
 
 - **Context.** Every tool declares a full JSON Schema and the model reads it, but nothing enforced
@@ -2951,166 +3111,6 @@ defect the audit found by reading, confirmed from the owner's seat.
 Two things this run is good for that no test is: it **measured** the two features that shipped off
 and it **measured** a mechanism that had only ever been reasoned about. Three of the seven entries
 below are reversals of earlier decisions on the strength of that.
-
-### D168. A turn's choices come from all of its tool results, minus any candidate something used
-
-- **Context.** `outcome.choices = owner_choices(last_payload)` read the **last** tool result only,
-  on the reasoning that a model which resolved an ambiguity went on to call something else. True —
-  but so did a model that has *not* resolved it. Three live cases, each a genuine either/or asked in
-  prose and each with no keyboard: `find_products("atta")` came back ambiguous and `open_bill` ran
-  after it; an `INSUFFICIENT_STOCK` refusal authored *"Bill 98 kg instead / Leave it off"* and the
-  model then called `find_products` to quote the stock; the unknown-customer case likewise. The
-  critic's words: *from the counter, buttons appear at random.*
-- **The complication.** "Keep the last non-empty group" — the obvious fix, and what was proposed —
-  breaks the rule D131 sells and a test that exists to protect it: a model that looks up `atta`,
-  picks one and bills it must not leave a finished bill carrying "which atta?" buttons.
-- **Alternatives.** (a) Last non-empty group, and accept the false positives. (b) Drop the group if
-  any tool ran after it — the status quo, restated. (c) Drop the group if something after it
-  **consumed one of its candidates**.
-- **Why (c).** It is the only one that separates the two cases by what actually distinguishes them.
-  In the live cases nothing used a candidate: `open_bill` returns a draft with no lines, and a
-  refusal-authored set has no rows behind it at all. In the protected case the winning
-  `add_bill_lines` result quotes `sku_code: "AASH-ATTA-5KG"` — the model used a candidate, so the
-  question is answered by the work rather than by the owner.
-- **How it stays inside the rules.** Consumption is set membership between `sku_code` strings the
-  *tool layer* minted and the string values of a later envelope. No prose is read, from the owner or
-  from the model; nothing is interpreted, only compared. `ChoiceTracker` is fed one decoded payload
-  at a time by the stream loop, so a tool added next week is covered without this knowing it exists.
-- **Consequences.** `ChoiceTracker` replaces the `last_payload` variable in `SdkConversation.send`
-  and the equivalent line in the test fixture, so both paths agree (D159). Four tests, including the
-  two live cases and the protective one, and one that greps the class for text inspection.
-
-### D169. A tapped button is written into the transcript, by editing the question it answers
-
-- **Context.** `on_choice` answered with a toast, stripped the keyboard and ran the turn. Nothing
-  put the choice in the chat. Verbatim after a tap that followed `/new`: *"New chat. I have
-  forgotten what we were talking about…"* immediately followed by *"Chakki Fresh Atta (loose) —
-  ₹42.00/kg…"*, with **no owner message between them**. After the oversell tap, a ₹6,118.00 bill
-  line appeared with no visible instruction from the owner. A shop's chat is its audit trail, and a
-  keyboard that empties it is worse than no keyboard.
-- **Alternatives.** (a) Send the resolved sentence as its own message before the turn. (b) Edit the
-  offering message to append `→ <choice>`.
-- **Why (b).** It costs no bubble, on a surface where the same run showed bubble count matters
-  (D170). It puts the answer against the question it answers, which is what a reader needs three
-  screens later. And `edit_message_text` with no `reply_markup` **removes the keyboard in the same
-  round trip**, so the echo and the single-tap belt are one call instead of two. (a) is the
-  fallback, taken when the offering message is unknown or the edit is refused: a trace in the wrong
-  shape beats no trace.
-- **What the transport is allowed to write.** `"→ "` and the label. The label is a string the tool
-  layer authored — a catalogue row's `name`, or a refusal's own `owner_choices` entry — so the
-  transport contributes a separator and nothing else. A test asserts exactly that: strip the prefix
-  and what is left is an element of `result.choices`.
-- **Consequences.** The registry entry now carries the offering message's id and text, which is the
-  first time the transport holds a message *body*. It is held for one purpose, never inspected, and
-  it dies with the token — including on `/new` (D164).
-
-### D170. The progress note is deleted when the turn ends
-
-- **Context.** `_Activity.__aexit__` cancelled the ticker and nothing took the note down. With
-  `progress_after_s` at 5 s and a p50 of 6.2 s, **about half of all turns** left a permanent
-  *"Booking the stock in…"* or *"Cutting the bill…"* above the answer; the double-send probe
-  produced four bot bubbles for one question with two of them corpses. The most visible regression
-  of the pass, and the cheapest to fix.
-- **Alternatives.** (a) Delete it. (b) Edit it into the final answer. (c) Leave it as a record of
-  what happened.
-- **Why (a).** (b) means the transport composing the shape of the model's answer, and the note would
-  have to survive as the *first* line of a reply it did not write. (c) is what shipped and it is not
-  a record, it is litter — a progress note is a statement about *now*, and the moment it stops being
-  true it is a lie sitting above the truth.
-- **Consequences.** One `delete_message` in `__aexit__`, suppressed on failure, and `_shown` reset
-  so a re-entered activity re-posts rather than trying to edit a message that is gone. Three tests,
-  including one where Telegram refuses the delete and the turn is unaffected. The typing indicator
-  and the note's cadence are untouched.
-
-### D171. Inline buttons ship **on**
-
-- **Context.** D131 shipped them off with three stated reasons, and said the second UX round should
-  see them and decide. It did — 41 turns with `KIRANA_INLINE_CHOICES=1`.
-- **What the run found working, which is what changed the verdict.** The mechanism held: labels are
-  self-contained catalogue rows, so a tap still read correctly **after the conversation had moved
-  on** and **after `/new`** — the critic called labels-as-nouns rather than "yes"/"option 2" a
-  genuinely good call. The cap held at two. The composer was never replaced. One-way doors were
-  correctly bare: `close_day` asked for confirmation with no keyboard and redeemed on the next typed
-  turn. Every tap ran as an ordinary turn in 3–8 s.
-- **What blocked it, and is now closed.** No trace in the transcript (D169) and buttons appearing at
-  random (D168). The critic's verdict was explicit: with the echo, ship on; without it, the feature
-  makes the chat log worse than having no buttons.
-- **The residual risk, named rather than buried.** The same run caught a tool-authored label
-  contradicting the model's prose: on *"actually make it 500 maggi"* the reply read *"Bill 100
-  instead, or leave Maggi as is (6)?"* while the button said **"Leave it off the bill"** — a
-  different and destructive action, because the static label assumes the line is being *added*
-  rather than amended. The model rescued it; that was luck. The fix is in the tool layer, where the
-  numbers are (`billing.py`, the refusal already knows `line_index`), and it is the one thing that
-  could still argue for turning this back off. `KIRANA_INLINE_CHOICES=0` is one environment
-  variable.
-
-### D172. The pinned running draft is **rejected**, and the code is kept anyway
-
-- **Context.** D133 shipped it off and said its value was genuinely uncertain. The second run turned
-  it on for 41 turns to find out. This is the entry that entry was waiting for.
-- **The good part, which is real.** On amendments it edits in place — no new bubble, no service
-  message — and it unpins cleanly on both finalise and discard.
-- **The verdict: no.** Six costs, five of which are only visible live.
-  1. **It pins empty drafts.** *"1 kilo atta chahiye bill mein"* opened a bill before the owner had
-     chosen which atta, so *"Draft bill · ₹0.00"* sat across the top for three turns.
-  2. **It hijacks the chat-list preview.** The conversation's sidebar preview became
-     `gupta_kirana pinned "Draft bill · ₹0...."`. On a phone that is what the owner sees of this bot.
-  3. **Two extra bubbles per bill** — the pinned message and Telegram's own "pinned" service message.
-  4. **It survives `/new`**, so the reset line sat directly under a stale *"Draft bill · 2 lines ·
-     ₹6,118.00"* bar.
-  5. **With two drafts open it tracked the wrong one**, silently re-pinning to a newer empty bill.
-  6. `"1 lines"` (D174).
-- **What decides it.** The reply text already carries the running total on every amendment, in the
-  owner's own language, from the tool's own `display` string. The pin duplicates that and adds six
-  failure modes — and in a two-minute screen recording it is a permanent grey bar over the top of
-  the chat.
-- **Why the code stays.** Deleting it would leave this entry as an anecdote. A rejected feature that
-  is still runnable behind `KIRANA_PIN_DRAFT=1` is a measurement anyone can repeat, and the two
-  defects worth fixing if it were ever revived — the `/new` survival and the two-draft tracking —
-  are recorded here rather than rediscovered.
-
-### D173. The mid-turn text release is retired: the default is now "never"
-
-- **Context.** D122 held assistant text until the end of the turn and released it early on a turn
-  that had already run past `KIRANA_NARRATE_AFTER_S` (8 s), on the argument that on a slow turn any
-  sentence beats silence. That argument had never been measured.
-- **What the run measured, and it cuts both ways.** The release **fired on 13 of 41 turns** — p90
-  had risen from 9.2 s to 12.4 s, so 8 s was not the rare path it was designed against — and what it
-  released was precisely what D122 exists to suppress: *"15 items hain, cost/margin ke liye
-  **find_products** se pull karta hoon — **list_catalogue** mein wo fields nahi aate."* Meanwhile
-  the risk it insures against **did not occur once**: the typing indicator was continuously visible
-  from ~1.4 s to the reply on every model turn including a 20.8 s one, and the progress note names
-  the current step in the shop's own language — and, after D170, is taken down afterwards.
-- **Alternatives.** (a) Raise the threshold to ~20 s. (b) Default it off and keep the knob.
-  (c) Delete the mechanism.
-- **Why (b).** (a) is the worst of the three: the turns that would still cross a 20 s threshold are
-  the long multi-tool ones, which are exactly the turns with the most scratchpad to leak, so it
-  keeps the cost and loses most of the benefit. (c) throws away a mechanism whose measurement is of
-  *this* shop on *this* model — a slower model, or a shop where a turn routinely runs a minute,
-  would want it back, and `KIRANA_NARRATE_AFTER_S=8` restores it exactly.
-- **The reasoning stated plainly, because it is the general shape.** Two mechanisms already cover
-  "the owner thinks it died", and neither of them can leak a tool name, because neither of them
-  relays anything the model wrote. A third mechanism that covers the same risk *by* relaying what
-  the model wrote is strictly worse insurance. D122's held-by-default half stands unchanged and is
-  now the whole of the behaviour.
-- **Consequences.** `narrate_after_s` defaults to `-1.0`. Every turn speaks once, at the end. The
-  three tests that exercise the threshold's two ends still pass because they set it explicitly,
-  which is the point of a knob.
-
-### D174. Two small ones: `"1 lines"`, and the keyboard on a split reply
-
-- **`"1 lines"`.** `_draft_line` did `f"{line_count} lines"`, observed live as *"Draft bill · 1
-  lines · ₹285.00"*. `kirana.units.pluralise_pack` already holds this rule and already handles the
-  `count == 1` case; it is now called rather than re-implemented. The third copy of a rule is the
-  one that disagrees with the other two.
-- **F12, examined and left alone.** The report flags that `_offer_choices` attaches the keyboard to
-  `sink.last_message_id`, so on a reply long enough to split the buttons land on the second chunk
-  "while the question is in the first". The premise does not hold here: a question is written at the
-  *end* of a reply and `chunk()` splits on paragraph boundaries, so the question is in the last
-  piece. Independently of that, the last piece is the one directly above the composer — the message
-  the owner is looking at — which is where a keyboard belongs whatever the prose does. Choosing any
-  other piece would mean finding the question mark, which is reading the text to make a decision.
-  Pinned by a test with the assumption written into it, so the next reviewer can disagree knowingly.
 
 ### D184. `get_preferences` returns a pre-rendered `says` sentence per setting — because guidance lost to this twice
 
