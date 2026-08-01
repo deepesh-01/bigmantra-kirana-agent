@@ -540,3 +540,240 @@ silent divergence. Once this ships, that stops being true.
   JSON tool arguments arrive as floats, so this is the wanted behaviour; documented
   in `DOMAIN.md` §12 rather than worked around, with the note that the guard is
   "losslessly integral", not "is an `int`".
+
+---
+
+## Tool layer (2026-08-01)
+
+Full write-up in `docs/TOOLS.md`. These are the calls, compressed. 27 tools in
+7 skills; the surface is the graded artifact, so the alternatives matter as much
+as the choices.
+
+### D14. Tool granularity: **one meaningful state change, or one meaningful question**
+
+- **Context.** The brief says "how thin each tool should be… is the thing we're
+  evaluating", and names the failure: a tool that swallows a whole request makes
+  the model a passenger.
+- **Alternatives.** (a) Intent-shaped tools (`handle_billing_request(text)`).
+  (b) CRUD-shaped tools (`insert_bill_item`, `get_product_field`). (c) One tool
+  per shopkeeper act, batched where the act itself is plural.
+- **Why (c).** (a) moves the reasoning into our code — the automatic fail. (b) is
+  round trips without decisions: the model spends turns assembling a row and
+  still never gets to choose anything. (c) puts a joint everywhere a shopkeeper
+  would see a distinct act, and nowhere else.
+- **Batching is not coarsening.** `find_products` takes a *list* of queries and
+  `add_bill_lines` a *list* of lines, because "2kg sugar, 1 atta, 4 Maggi,
+  1 butter" is one act at the counter. The model still chose every SKU and every
+  quantity. A tool is coarse when it takes over reasoning, not when it takes a
+  list.
+- **Consequences.** 27 tools, ~4 kB of schema. Two shapes fell out of the rule
+  and are worth naming: there is **no `price_bill`** (every draft read and write
+  already returns the priced draft, and a second path invites a stale quote), and
+  there is **no `get_product`** (`find_products` returns a fat card, because
+  "how much sugar is left and what's it going for" should not cost a round trip
+  while the model is tempted to answer from memory).
+
+### D15. Mutating tools address products by `sku_code`, never by free text
+
+- **Context.** Hard part #1: never invent a product or a price.
+- **Alternatives.** (a) `add_bill_line(bill_id, product_name, qty)` resolving
+  internally, returning candidates on ambiguity. (b) Require a resolved
+  `sku_code`, with `find_products` as the only text→SKU path.
+- **Why (b).** (a) has two routes to ambiguity and lets an unresolved name reach
+  a write path. (b) makes grounding *structural*: there is no code path by which
+  an invented product reaches the ledger, and the disambiguation is necessarily
+  an explicit act by the model.
+- **Consequences.** One extra call at the start of most flows, paid for by
+  batching. A surface test asserts no tool other than `add_product` accepts a
+  slab or an HSN, and none other than `add_product`/`receive_stock` accepts a
+  price.
+
+### D16. Ambiguity is a **success**, and no tool ever breaks a tie
+
+- **Context.** `add atta` must produce a clarifying question from the model.
+- **Alternatives.** (a) Tie-break on stock / margin / recency / alphabetical.
+  (b) Raise an error. (c) Return `resolution: "ambiguous"` with every candidate,
+  as an `ok` result.
+- **Why (c).** Every heuristic in (a) silently picks a different GST slab (loose
+  atta 0% vs Aashirvaad 5%) and a different price, invisibly. (b) makes the model
+  apologise rather than ask. (c) hands the model the two priced candidates and
+  nothing else to do but ask.
+- **A standing preference is flagged, not applied.** `default_brand_atta` appears
+  as `preference_hint` against the matching candidate; the playbook tells the
+  model to use it *and say so*. Memory that quietly changes what a word means is
+  worse than no memory — and the two atta SKUs are taxed differently, so a silent
+  default is a silent tax decision.
+
+### D17. The confirmation handshake is a **signed token the refusal issues**
+
+- **Context.** Three guardrails are "confirm *or* refuse": below-cost sale, khata
+  overpayment, destroying stock. Each needs a way for the owner to say yes.
+- **Alternatives.** (a) A boolean argument (`below_cost_ack: true`). (b) Require
+  the model to echo the computed loss amount. (c) A nonce row in a new table.
+  (d) An HMAC over the refusal's own payload, returned in the refusal.
+- **Why (d).** (a) alone is prompt trust: nothing stops the model setting the flag
+  on the first call to avoid a refusal it never showed anyone — the
+  acknowledgement would be the model's, not the owner's. (b) is brittle if the
+  price legitimately moves between calls and produces a whole class of mismatch
+  errors. (c) needs a migration and leaks state across turns. (d) binds the exact
+  bill, SKU, quantity, price and cost into the MAC, so a pre-emptive
+  acknowledgement is unforgeable and a token cannot be moved to another line.
+- **Consequences.** `src/kirana/tools/confirm.py`, ~90 lines, no schema change.
+  Tokens live 15 minutes; a process restart invalidates them, which fails
+  **closed** — the owner is asked again. The flag still lands in the database
+  (`below_cost_ack`, `overpay_ack`, `write_off_ack`), so the override is audited,
+  not just conversational. `ABOVE_MRP` deliberately has **no** token: unlike a
+  below-cost sale there is no lawful version of it.
+
+### D18. Idempotency keys are **derived from the transport**, never from the model
+
+- **Context.** Hard part #5. Telegram redelivers.
+- **Alternatives.** (a) The model supplies a key. (b) `turn_key` + a per-turn call
+  counter. (c) `turn_key` + `tool_name` + a hash of the arguments.
+- **Why (c).** (a) is not a guard at all: a retrying model mints a fresh key and
+  double-bills. A surface test asserts no tool schema exposes an
+  `idempotency_key`. (b) must be reset exactly once per turn, and if the
+  transport ever forgets, replay protection disappears **silently** — the worst
+  failure shape. (c) needs no coordination, survives a process restart, and is
+  robust to the model reordering its calls between the original and the replay.
+- **Cost, accepted.** Two *deliberately identical* mutating calls in one turn
+  collapse into one. Safe direction for a till, and the tools that might want
+  repetition take lists. The one visible edge is `open_bill` twice with no
+  arguments in one message, which returns the same draft with `replayed: true`.
+- **Same key, different payload.** Unreachable on the derived path (the payload
+  is in the key). Reachable on the *explicit* path — a job, a CLI, a test —
+  where it is a client bug, and is refused with `IDEMPOTENCY_KEY_REUSED`. We
+  deliberately **do not** return the stored result: it answers a different
+  question, and returning it would report success for work never done. The
+  refusal tells the model to re-read state before saying anything to the owner.
+- **Only successes are recorded.** A refusal leaves no effect, so it releases the
+  key — which is precisely what lets D17's handshake work: refuse, ask, retry.
+- **Defence in depth.** The derived key is stamped onto `stock_receipts`,
+  `payments`, `bills`, `khata_entries`, `day_closures` and `artifacts`, each with
+  its own UNIQUE column.
+
+### D19. The oversell pre-check is for the **message**, not the guard — and it is tested that way
+
+- **Context.** A `CHECK` cannot say "Maggi: the bill needs 10 packets and there
+  are 6", and that sentence is what turns a failure into an answerable question.
+- **Alternatives.** (a) Only the CHECK, with a generic refusal. (b) Only an
+  application check. (c) Both, with the pre-check inside the same transaction and
+  documented as cosmetic.
+- **Why (c).** (a) gives the owner nothing to act on. (b) is the read-then-write
+  the brief forbids. (c) gets the good sentence without weakening anything: the
+  pre-check reads *after* `BEGIN IMMEDIATE` has taken the write lock, so it cannot
+  go stale, and the CHECK behind it is what a bug in our code cannot pass.
+- **Consequences.** `_oversell_message()` is a separate function precisely so a
+  test can monkeypatch it away and assert the database still refuses, the bill
+  stays a draft, no payment survives and the invoice serial is not consumed. That
+  is the only honest way to show which of the two is load-bearing.
+  Same pattern, same reasoning, for the above-MRP pre-check.
+
+### D20. The ad-hoc khata charge writes `khata_entries` directly — deliberately
+
+- **Context.** The brief names `put ₹500 on Ramesh's credit`. `payments` requires
+  a `bill_id` for `mode='khata'`, and `DOMAIN.md` says never to insert
+  `khata_entries` directly, so the brief's own example had no sanctioned path.
+- **Alternatives.** (a) Fabricate a one-line bill. (b) Relax the `payments` CHECK
+  to allow bill-less khata. (c) Refuse the intent and insist on a bill.
+  (d) A direct `charge` entry with no `payment_id`, no `bill_id`, a mandatory
+  reason and an idempotency key.
+- **Why (d).** (a) allocates an invoice serial and creates a tax liability for
+  goods nobody identified. (b) collides with settlement: a bill-less `payments`
+  row already *means* a settlement to the trigger, so a charge and a payment
+  would become indistinguishable. (c) contradicts the brief and real counter
+  language. (d) is the smallest honest shape, and the schema now carries a CHECK
+  for exactly it, so the path is sanctioned rather than merely unguarded.
+- **Consequences.** The tool's reply states that **no stock moved and no invoice
+  was cut**, because the owner may have meant to bill goods. The playbook tells
+  the model to build a bill instead whenever goods are named.
+
+### D21. Skill files are **playbooks with no enforcement**, served by our own tool
+
+- **The line.** *If deleting it can make the books wrong, it is a tool, not a
+  skill.* Skills are prompt material and prompt material cannot be a guard. The
+  six files carry sequencing, phrasing and refusal-handling; delete them all and
+  the store stays correct, it just asks worse questions. A test asserts no skill
+  body contains SQL.
+- **Why not the CLI's own Skill tool.** `.claude/skills/` is discovered only when
+  `setting_sources` includes `"project"`, which in *this* repository would also
+  load its `CLAUDE.md` and the five developer subagents in `.claude/agents/`
+  (`adversarial-auditor`, `artifacts-engineer`, …) into a shopkeeper agent. Not
+  hypothetical: `_apply_skills_defaults` in the installed SDK sets
+  `setting_sources = ["user", "project"]` whenever `skills` is set and
+  `setting_sources` is `None`.
+- **What we do instead.** Standard `SKILL.md` files; `skill_index()` (six
+  one-liners, <1.2 kB) goes in the system prompt; the model pulls a body with
+  `read_skill`. `setting_sources=None` is preserved. Same files work unmodified
+  with the built-in Skill tool if that trade ever changes.
+
+### D22. Tools are **synchronous** functions; the async wrapper does nothing else
+
+- **Alternatives.** (a) `async def` tools running SQLite on a thread pool.
+  (b) Sync cores, generated async wrappers.
+- **Why (b).** SQLite is synchronous and these transactions are sub-millisecond;
+  a thread pool would multiply connections — and `BEGIN IMMEDIATE`, the whole
+  concurrency story, is a property of the *connection* — to hide latency that
+  does not exist. When a write genuinely is contended, blocking is the wanted
+  behaviour: the second writer queues on `busy_timeout` and the two bills
+  serialise.
+- **Consequences.** The tests drive `dispatch()`, the same entry point the SDK
+  handler calls, with no event loop.
+
+### D23. `ToolContext` owns the connection, and per-turn state is thread-local
+
+- **Not `db.get_connection()`**: it caches per thread and ignores its `path`
+  argument on every call after the first, which would quietly point every test at
+  whichever database that thread opened first.
+- **`turn_key` and `current_idempotency_key` live in `threading.local`**, so two
+  Telegram updates handled concurrently on one chat's context cannot pick up each
+  other's key. As plain attributes that is a race which would surface as a
+  mysterious `IDEMPOTENCY_KEY_REUSED` under load. One context per chat;
+  `begin_turn()` is the only per-message call the harness makes.
+
+### D24. The artifact seam: the tool owns the data, the renderer owns the bytes
+
+- **Alternatives.** (a) `render_invoice_pdf(bill_id)` querying the database.
+  (b) `render_invoice_pdf(payload_dict, out_path)`, no database access.
+- **Why (b).** Under (a) a PDF regenerated next month picks up today's product
+  rows and prints a *different tax document* under the same serial. Snapshotting
+  is a legal requirement; giving the renderer no database makes it structural. A
+  test asserts `kirana.artifacts` imports no `sqlite3`.
+- **Consequences.** `INVOICE_PAYLOAD_V1` / `ANALYSIS_PAYLOAD_V1` are pinned in
+  the renderer module. The tools are fully implemented — resolve, refuse a draft,
+  build and validate the payload, record the artifact — and the stub refusal
+  carries the **real figures**, so the agent reads out the invoice total instead
+  of claiming a file was sent.
+
+### D25. `close_day` is a separate tool from `get_sales_summary`
+
+- The brief writes them as one capability. They are opposite in kind: one is a
+  question, the other writes a `day_closures` row after which a trigger refuses
+  to date any bill into that day. Merged, an owner asking how the day went could
+  lock the books. `get_gst_summary` is likewise separate from `get_sales_summary`
+  because a single tool with a `group_by` argument returns two incompatible
+  shapes under one schema, which is how a model quotes the wrong column.
+
+### D26. `add_bill_lines` is all-or-nothing, and defaults to `mode: "set"`
+
+- **All-or-nothing.** If any line is refused, none are applied, so the draft is
+  always exactly what the model last saw. Partial success leaves the model
+  guessing about state, and it would have to re-read before every reply.
+- **`set` over `increase`.** "make it 6 Maggi" is the common phrasing and a
+  silently additive default is how bills go wrong. The destructive-but-literal
+  reading is the default; `increase` is explicit; the playbook tells the model to
+  ask when the wording is genuinely unclear ("another 2 Maggi").
+
+### D27. `set_preference` has a closed key namespace
+
+- **Alternatives.** (a) Free-form key/value. (b) A closed enum. (c) Closed, plus
+  two structured openings.
+- **Why (c).** (a) lets the model turn `owner_prefs` into a scratchpad for
+  conversation state, and memory nobody can enumerate or audit is not memory —
+  it is a leak, and hard part #9 is specifically about memory *outside* the
+  context window. (b) blocks "default atta = …", which the brief names. So: the
+  known keys, plus `default_brand_<word>` whose value must resolve to a real SKU,
+  plus `note_<word>` free text under 500 characters. An unknown key is refused
+  **with the real list**, so the model can offer the owner something that works.
+- Format validation (GSTIN, state code, payment mode) is *not* duplicated in the
+  tool. A validation rule written twice is one that will disagree with itself.

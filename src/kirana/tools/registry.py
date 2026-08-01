@@ -1,0 +1,168 @@
+"""Tool registration, dispatch, and the two things every tool gets for free.
+
+A tool is written as a **plain synchronous function** ``fn(ctx, **args) ->
+ToolResult`` and registered with :func:`register`. The registry gives it:
+
+* **a transaction of the right kind** — ``db.transaction()`` (``BEGIN
+  IMMEDIATE``) for mutating tools, ``db.read_only()`` for questions. Reports
+  therefore cannot hold the write lock while the model thinks, and every guard
+  in a mutating tool runs inside the same transaction as the write it protects.
+* **idempotency** — see :mod:`kirana.tools.idempotency`. Mutating tools are
+  wrapped; read-only tools are not, because re-reading is free.
+
+Synchronous, not async, on purpose. SQLite is a synchronous library and these
+transactions are sub-millisecond at kirana scale; pushing them onto a thread
+pool would multiply connections (the ledger's correctness depends on
+per-connection ``BEGIN IMMEDIATE``) to hide latency that does not exist. It also
+means the tests drive the same code path the agent does, with no event loop.
+The ``async`` wrapper the SDK requires is generated here and does nothing else.
+
+When a write *is* contended, blocking is the correct behaviour: the second
+writer queues on ``busy_timeout`` and the two bills serialise. That is hard part
+#6, and it is a property of the connection, not of the concurrency model.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from ..db import read_only
+from .common import translate_db_error
+from .context import ToolContext
+from .envelope import RefusalCode, ToolResult, refuse, to_mcp
+from .idempotency import derive_key, run_idempotent
+
+__all__ = ["REGISTRY", "ToolSpec", "dispatch", "register", "specs_for_skill"]
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    skill: str
+    description: str
+    schema: dict[str, Any]
+    fn: Callable[..., ToolResult]
+    mutating: bool
+    rules: tuple[str, ...] = field(default=())
+
+    @property
+    def qualified(self) -> str:
+        return f"mcp__kirana__{self.name}"
+
+
+REGISTRY: dict[str, ToolSpec] = {}
+
+
+def register(name: str, *, skill: str, description: str, schema: dict[str, Any],
+             mutating: bool, rules: tuple[str, ...] = ()) -> Callable:
+    """Declare a tool. ``rules`` names the business rules enforced inside it."""
+
+    def wrap(fn: Callable[..., ToolResult]) -> Callable[..., ToolResult]:
+        if name in REGISTRY:  # pragma: no cover
+            raise RuntimeError(f"duplicate tool name {name!r}")
+        REGISTRY[name] = ToolSpec(name, skill, description, schema, fn, mutating, rules)
+        return fn
+
+    return wrap
+
+
+def specs_for_skill(skill: str) -> list[ToolSpec]:
+    return [s for s in REGISTRY.values() if s.skill == skill]
+
+
+def _missing_required(spec: ToolSpec, args: dict[str, Any]) -> list[str]:
+    required = spec.schema.get("required") or []
+    return [k for k in required if args.get(k) in (None, "")]
+
+
+def dispatch(ctx: ToolContext, name: str, args: dict[str, Any] | None = None) -> ToolResult:
+    """Run a registered tool. This is the seam the tests and the SDK share."""
+    args = dict(args or {})
+    spec = REGISTRY.get(name)
+    if spec is None:  # pragma: no cover - the SDK never routes an unknown name
+        return refuse(name, RefusalCode.INVALID_ARGUMENT, f"unknown tool {name!r}")
+
+    missing = _missing_required(spec, args)
+    if missing:
+        return refuse(
+            name, RefusalCode.INVALID_ARGUMENT,
+            f"missing required argument(s): {', '.join(missing)}",
+            details={"missing": missing, "schema": spec.schema},
+            next_steps=["Ask the owner for the missing detail rather than assuming one."],
+        )
+
+    explicit_key = args.pop("idempotency_key", None)
+    conn = ctx.connection()
+
+    def body(c: sqlite3.Connection) -> ToolResult:
+        return spec.fn(ctx, c, **args)
+
+    try:
+        if not spec.mutating:
+            with read_only(conn):
+                return body(conn)
+
+        key = explicit_key or derive_key(ctx.turn_key, name, args)
+        ctx.current_idempotency_key = key
+        try:
+            return run_idempotent(conn, tool_name=name, key=key, args=args, body=body)
+        finally:
+            ctx.current_idempotency_key = None
+    except sqlite3.Error as exc:
+        return translate_db_error(name, exc, {"arguments": args})
+    except (TypeError, ValueError) as exc:
+        return refuse(
+            name, RefusalCode.INVALID_ARGUMENT, str(exc),
+            details={"arguments": args},
+            next_steps=["Re-read the tool's arguments and call it again correctly."],
+        )
+
+
+# ---------------------------------------------------------------------------
+# Claude Agent SDK binding
+# ---------------------------------------------------------------------------
+
+
+def build_kirana_server(ctx: ToolContext, *, name: str = "kirana", version: str = "1.0.0"):
+    """Build the in-process MCP server the harness passes to ``ClaudeAgentOptions``.
+
+    In-process matters: the tools share this Python process, this connection
+    factory and these transactions with the rest of the application, which is
+    what makes "the guard and the write are in the same transaction" literally
+    true rather than a claim about an RPC boundary.
+    """
+    from claude_agent_sdk import create_sdk_mcp_server
+    from claude_agent_sdk import tool as sdk_tool
+
+    tools = []
+    for spec in REGISTRY.values():
+        tools.append(_bind(ctx, spec, sdk_tool))
+    return create_sdk_mcp_server(name=name, version=version, tools=tools)
+
+
+def _bind(ctx: ToolContext, spec: ToolSpec, sdk_tool):
+    @sdk_tool(spec.name, spec.description, spec.schema)
+    async def handler(args: dict[str, Any]) -> dict[str, Any]:
+        return to_mcp(dispatch(ctx, spec.name, args))
+
+    return handler
+
+
+def allowed_tools() -> list[str]:
+    """The exact ``allowed_tools`` allow-list for ``ClaudeAgentOptions``."""
+    return [spec.qualified for spec in REGISTRY.values()]
+
+
+def tool_manifest() -> str:
+    """Human-readable inventory. Used by the docs test to keep TOOLS.md honest."""
+    out = []
+    for spec in sorted(REGISTRY.values(), key=lambda s: (s.skill, s.name)):
+        out.append(json.dumps({
+            "skill": spec.skill, "tool": spec.name, "mutating": spec.mutating,
+            "rules": list(spec.rules),
+        }, ensure_ascii=False))
+    return "\n".join(out)

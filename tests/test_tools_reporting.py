@@ -1,0 +1,221 @@
+"""Reporting, preferences and documents: the day close, memory, and the artifact seam."""
+
+from __future__ import annotations
+
+from tools_fixtures import agent, ctx, db_path, sku
+
+__all__ = ["agent", "ctx", "db_path", "sku"]
+
+
+def sell(agent, code: str, qty: str, mode: str = "cash", turn: str = "tg:7:s"):
+    agent.turn(turn)
+    bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+    agent.ok("add_bill_lines", bill_id=str(bill_id),
+             lines=[{"sku_code": code, "quantity": qty}])
+    agent.turn(turn + "f")
+    return agent.ok("finalize_bill", bill_id=str(bill_id), payments=[{"mode": mode}])
+
+
+class TestAskingIsNotClosing:
+    def test_the_summary_changes_nothing(self, agent, ctx, sku):
+        sell(agent, sku("maggi"), "6", "upi", "tg:7:1")
+        data = agent.ok("get_sales_summary")
+        assert data["total_sales"]["display"] == "₹84.00"
+        assert data["tender"]["upi"]["display"] == "₹84.00"
+        assert data["tender"]["cash"]["paise"] == 0
+        assert data["gst_collected"]["paise"] == 900
+        assert data["top_items"][0]["sku_code"] == "MAGGI-70G"
+        assert ctx.connection().execute(
+            "SELECT COUNT(*) FROM day_closures").fetchone()[0] == 0
+
+    def test_margin_and_khata_are_labelled_so_they_are_not_read_as_takings(
+            self, agent, sku):
+        sell(agent, sku("maggi"), "6", "cash", "tg:7:2")
+        data = agent.ok("get_sales_summary")
+        assert data["gross_margin"]["display"] == "₹12.00"   # 6 x (14 - 12)
+        assert "not money in the till" in data["_note"]
+
+
+class TestCloseDay:
+    def test_closing_records_the_event_and_blocks_later_sales(self, agent, ctx, sku):
+        code = sku("maggi")
+        sell(agent, code, "6", "cash", "tg:7:10")
+        agent.turn("tg:7:11")
+        data = agent.ok("close_day")
+        assert data["bill_count"] == 1
+        assert data["cash_in_till"]["display"] == "₹84.00"
+
+        # a sale can no longer be dated into the closed day
+        agent.turn("tg:7:12")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill_id),
+                 lines=[{"sku_code": code, "quantity": "1"}])
+        agent.turn("tg:7:13")
+        r = agent.refusal("finalize_bill", bill_id=str(bill_id),
+                          payments=[{"mode": "cash"}])
+        assert r["code"] == "DAY_CLOSED"
+
+    def test_closing_twice_returns_the_stored_figures(self, agent, sku):
+        sell(agent, sku("maggi"), "6", "cash", "tg:7:20")
+        agent.turn("tg:7:21")
+        agent.ok("close_day")
+        agent.turn("tg:7:22")
+        r = agent.refusal("close_day")
+        assert r["code"] == "ALREADY_CLOSED"
+        assert r["details"]["total_sales"]["display"] == "₹84.00"
+
+    def test_open_drafts_block_the_close_and_are_named(self, agent, sku):
+        agent.turn("tg:7:30")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill_id),
+                 lines=[{"sku_code": sku("maggi"), "quantity": "2"}])
+        agent.turn("tg:7:31")
+        r = agent.refusal("close_day")
+        assert r["code"] == "OPEN_DRAFTS"
+        assert r["details"]["drafts"][0]["bill_id"] == bill_id
+        assert r["details"]["drafts"][0]["totals"]["provisional_payable"]["display"] \
+            == "₹28.00"
+
+        agent.turn("tg:7:32")
+        agent.ok("discard_draft", bill_id=str(bill_id))
+        agent.turn("tg:7:33")
+        agent.ok("close_day")
+
+
+class TestGstSummary:
+    def test_grouped_by_hsn_and_slab_including_the_zero_rated_rows(self, agent, sku):
+        agent.turn("tg:7:40")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill_id), lines=[
+            {"sku_code": sku("maggi"), "quantity": "6"},
+            {"sku_code": sku("loose rice"), "quantity": "5kg"},
+        ])
+        agent.turn("tg:7:41")
+        agent.ok("finalize_bill", bill_id=str(bill_id), payments=[{"mode": "cash"}])
+
+        data = agent.ok("get_gst_summary")
+        rates = {r["gst_rate"]: r for r in data["by_hsn_and_slab"]}
+        assert set(rates) == {"0%", "12%"}
+        assert rates["0%"]["tax"]["paise"] == 0
+        assert rates["0%"]["taxable"]["display"] == "₹310.00"
+        assert data["total_gst"]["paise"] == 900
+
+
+class TestPreferences:
+    def test_a_preference_survives_a_new_context_entirely(self, agent, db_path,
+                                                          tmp_path):
+        """'/new' drops the conversation. It must not drop what the shop knows."""
+        from kirana.tools import ToolContext, dispatch
+        agent.ok("set_preference", key="default_payment_mode", value="upi")
+
+        fresh = ToolContext(owner_id="7", db_path=db_path, actor="test",
+                            artifacts_dir=tmp_path / "a")
+        fresh.begin_turn("tg:7:brand-new-chat")
+        try:
+            out = dispatch(fresh, "get_preferences", {"keys": ["default_payment_mode"]})
+            assert out.data["preferences"][0]["value"] == "upi"
+        finally:
+            fresh.close()
+
+    def test_an_unknown_key_is_refused_with_the_real_ones(self, agent):
+        r = agent.refusal("set_preference", key="favourite_colour", value="blue")
+        assert r["code"] == "UNKNOWN_PREFERENCE"
+        keys = {k["key"] for k in r["details"]["known_keys"]}
+        assert "default_payment_mode" in keys and "shop_gstin" in keys
+
+    def test_a_brand_default_must_name_a_real_sku(self, agent):
+        r = agent.refusal("set_preference", key="default_brand_atta", value="atta")
+        assert r["code"] == "UNKNOWN_PRODUCT"
+        assert {c["sku_code"] for c in r["details"]["did_you_mean"]} == {
+            "AASH-ATTA-5KG", "LOOSE-ATTA"}
+
+    def test_a_malformed_gstin_is_refused_by_the_database_not_by_us(self, agent):
+        r = agent.refusal("set_preference", key="shop_gstin", value="NOT-A-GSTIN")
+        assert r["code"] == "CONSTRAINT_VIOLATION"
+        assert "CHECK" in r["details"]["db_error"]
+
+    def test_a_user_preference_shadows_the_shop_default(self, agent, ctx):
+        assert ctx.pref("default_payment_mode") == "upi"        # seeded shop-wide
+        agent.ok("set_preference", key="default_payment_mode", value="cash")
+        assert ctx.pref("default_payment_mode") == "cash"
+        assert ctx.pref("shop_name") == "Shree Ganesh Kirana Stores"   # inherited
+
+
+class TestDocuments:
+    def test_a_draft_cannot_be_printed(self, agent, sku):
+        agent.turn("tg:7:50")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill_id),
+                 lines=[{"sku_code": sku("maggi"), "quantity": "6"}])
+        agent.turn("tg:7:51")
+        r = agent.refusal("create_invoice_pdf", bill_id=str(bill_id))
+        assert r["code"] == "BILL_NOT_DRAFT"
+        assert "no invoice number" in r["message"]
+
+    def test_that_bill_is_resolved_by_listing_recent_invoices_not_by_guessing(
+            self, agent, sku):
+        sell(agent, sku("maggi"), "6", "cash", "tg:7:60")
+        agent.turn("tg:7:61")
+        r = agent.refusal("create_invoice_pdf")
+        assert r["code"] == "INVALID_ARGUMENT"
+        assert r["details"]["recent_invoices"][0]["payable"]["display"] == "₹84.00"
+
+    def test_the_stub_refusal_still_carries_the_real_figures(self, agent, sku):
+        data = sell(agent, sku("maggi"), "6", "cash", "tg:7:70")
+        agent.turn("tg:7:71")
+        r = agent.refusal("create_invoice_pdf", bill_id=str(data["bill_id"]))
+        assert r["code"] == "NOT_IMPLEMENTED"
+        assert r["details"]["payload_summary"]["payable"] == "₹84.00"
+        assert "read the invoice figures out" in " ".join(r["next_steps"])
+
+    def test_the_invoice_payload_is_complete_and_snapshotted(self, agent, ctx, sku):
+        data = sell(agent, sku("maggi"), "6", "cash", "tg:7:80")
+        from kirana.tools.documents import build_invoice_payload
+        conn = ctx.connection()
+        bill = conn.execute("SELECT * FROM bills WHERE id=?",
+                            (data["bill_id"],)).fetchone()
+        payload = build_invoice_payload(ctx, conn, bill)
+
+        assert payload["payload_version"] == "invoice/1"
+        assert payload["shop"]["gstin"].startswith("27")
+        assert payload["totals"]["amount_in_words"] == "Rupees Eighty Four Only"
+        assert payload["lines"][0]["hsn_code"] == "1902"
+        assert payload["hsn_summary"][0]["tax_paise"] == 900
+
+        # raising the price afterwards must not move the invoice
+        conn.execute("UPDATE products SET mrp_paise=2000, sell_price_paise=2000"
+                     " WHERE sku_code='MAGGI-70G'")
+        again = build_invoice_payload(ctx, conn, bill)
+        assert again["totals"] == payload["totals"]
+        assert again["lines"][0]["unit_price_display"] == "₹14.00"
+
+    def test_the_analysis_payload_has_a_gap_filled_series_and_real_insights(
+            self, agent, ctx, sku):
+        sell(agent, sku("maggi"), "6", "upi", "tg:7:90")
+        from kirana.tools.documents import build_analysis_payload
+        conn = ctx.connection()
+        today = conn.execute("SELECT date('now','+330 minutes') AS d").fetchone()["d"]
+        start = conn.execute("SELECT date(?, '-6 days') AS d", (today,)).fetchone()["d"]
+        payload = build_analysis_payload(ctx, conn, start, today)
+
+        assert payload["payload_version"] == "analysis/1"
+        assert len(payload["daily"]) == 7, "days with no sales must still be plottable"
+        assert payload["daily"][-1]["sales_paise"] == 8400
+        assert payload["headline"]["total_sales_display"] == "₹84.00"
+        assert payload["stock_health"]["ok"] + payload["stock_health"]["low"] \
+            + payload["stock_health"]["out"] == 15
+        assert payload["insights"], "the deck must carry sentences, not just numbers"
+        assert all(isinstance(i, str) for i in payload["insights"])
+
+    def test_the_renderer_is_handed_data_and_no_database(self):
+        """The seam. A renderer that could query could reprint at today's prices."""
+        import inspect
+
+        from kirana import artifacts
+        src = inspect.getsource(artifacts)
+        assert "sqlite3" not in src
+        assert "import" not in src.split("def render_invoice_pdf")[1].split("\n\n")[0]
+        assert list(inspect.signature(
+            artifacts.render_invoice_pdf).parameters) == ["invoice", "out_path"]
+        assert list(inspect.signature(
+            artifacts.render_analysis_pptx).parameters) == ["analysis", "out_path"]

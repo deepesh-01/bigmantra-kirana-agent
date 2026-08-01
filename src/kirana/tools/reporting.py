@@ -1,0 +1,288 @@
+"""Skill: reporting — three tools, and the boundary is the point.
+
+``get_sales_summary`` answers "today's sales?". ``close_day`` *closes the day*.
+They are deliberately not one tool, because the brief phrases them as one
+capability ("Daily close: `today's sales?` / `close the day`") and merging them
+would mean the owner asking a question and accidentally locking the books.
+Closing writes a ``day_closures`` row, after which a trigger refuses to date any
+further sale into that day — that is a real, irreversible event and it needs its
+own verb.
+
+``get_gst_summary`` is separate from ``get_sales_summary`` for a different
+reason: it is grouped by HSN and slab rather than by day and tender, because
+that is the shape GSTR-1 wants. Same rows, different question, different
+grouping — and a single tool with a ``group_by`` argument would return two
+incompatible shapes under one schema, which is how a model ends up quoting the
+wrong column.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from ..gst import bp_to_percent_str
+from ..money import format_paise
+from ..units import Dimension, format_base
+from .context import ToolContext
+from .envelope import RefusalCode, ToolResult, money, ok, refuse
+from .registry import register
+from .schema import integer, obj, string
+
+__all__: list[str] = []
+
+
+def _today(conn: sqlite3.Connection) -> str:
+    return conn.execute("SELECT date('now','+330 minutes') AS d").fetchone()["d"]
+
+
+def _range(conn: sqlite3.Connection, date: str | None, date_from: str | None,
+           date_to: str | None) -> tuple[str, str]:
+    if date:
+        return date, date
+    today = _today(conn)
+    return (date_from or today), (date_to or date_from or today)
+
+
+def _sales_block(conn: sqlite3.Connection, start: str, end: str) -> dict[str, Any]:
+    agg = conn.execute(
+        "SELECT COUNT(DISTINCT id) AS bills,"
+        " COALESCE(SUM(total_taxable_paise),0) AS taxable,"
+        " COALESCE(SUM(total_cgst_paise),0) AS cgst,"
+        " COALESCE(SUM(total_sgst_paise),0) AS sgst,"
+        " COALESCE(SUM(total_igst_paise),0) AS igst,"
+        " COALESCE(SUM(total_payable_paise),0) AS payable"
+        " FROM bills WHERE status='finalized' AND business_date BETWEEN ? AND ?",
+        (start, end),
+    ).fetchone()
+    tender = conn.execute(
+        "SELECT COALESCE(SUM(CASE WHEN p.mode='cash'  THEN p.amount_paise END),0) AS cash,"
+        " COALESCE(SUM(CASE WHEN p.mode='upi'   THEN p.amount_paise END),0) AS upi,"
+        " COALESCE(SUM(CASE WHEN p.mode='card'  THEN p.amount_paise END),0) AS card,"
+        " COALESCE(SUM(CASE WHEN p.mode='khata' THEN p.amount_paise END),0) AS khata"
+        " FROM payments p JOIN bills b ON b.id=p.bill_id"
+        " WHERE b.status='finalized' AND b.business_date BETWEEN ? AND ?",
+        (start, end),
+    ).fetchone()
+    margin = conn.execute(
+        "SELECT COALESCE(SUM(bi.gross_paise - bi.cogs_paise),0) AS m"
+        " FROM bill_items bi JOIN bills b ON b.id=bi.bill_id"
+        " WHERE b.status='finalized' AND b.business_date BETWEEN ? AND ?",
+        (start, end),
+    ).fetchone()["m"]
+    tax = agg["cgst"] + agg["sgst"] + agg["igst"]
+    return {
+        "bill_count": agg["bills"],
+        "taxable": money(agg["taxable"]),
+        "cgst": money(agg["cgst"]),
+        "sgst": money(agg["sgst"]),
+        "igst": money(agg["igst"]),
+        "gst_collected": money(tax),
+        "total_sales": money(agg["payable"]),
+        "gross_margin": money(margin),
+        "tender": {
+            "cash": money(tender["cash"]), "upi": money(tender["upi"]),
+            "card": money(tender["card"]), "khata_credit": money(tender["khata"]),
+        },
+    }
+
+
+def _top_items(conn: sqlite3.Connection, start: str, end: str, limit: int = 5):
+    rows = conn.execute(
+        "SELECT bi.sku_code, bi.name_snapshot, p.dimension,"
+        " SUM(bi.qty_base) AS qty, SUM(bi.gross_paise) AS gross,"
+        " SUM(bi.gross_paise - bi.cogs_paise) AS margin,"
+        " COUNT(DISTINCT bi.bill_id) AS bills"
+        " FROM bill_items bi JOIN bills b ON b.id=bi.bill_id"
+        " JOIN products p ON p.id=bi.product_id"
+        " WHERE b.status='finalized' AND b.business_date BETWEEN ? AND ?"
+        " GROUP BY bi.sku_code, bi.name_snapshot, p.dimension"
+        " ORDER BY gross DESC LIMIT ?",
+        (start, end, limit),
+    ).fetchall()
+    return [{
+        "sku_code": r["sku_code"], "name": r["name_snapshot"],
+        "quantity_display": format_base(r["qty"], Dimension(r["dimension"])),
+        "revenue": money(r["gross"]), "margin": money(r["margin"]),
+        "appeared_on_bills": r["bills"],
+    } for r in rows]
+
+
+# ===========================================================================
+
+@register(
+    "get_sales_summary",
+    skill="reporting",
+    mutating=False,
+    rules=("read-only: asking about the day never closes it",
+           "the business date is IST, so a 23:00 UTC sale belongs to the next Indian day"),
+    description=(
+        "Sales for a day or a date range: total, GST collected, cash/UPI/card/khata "
+        "split, bill count, gross margin and the top items. This is the answer to "
+        "'today's sales?'. It changes nothing — use close_day only when the owner "
+        "actually wants to close the books."
+    ),
+    schema=obj(
+        {
+            "date": string("A single business date, YYYY-MM-DD. Defaults to today (IST)."),
+            "date_from": string("Start of a range, YYYY-MM-DD."),
+            "date_to": string("End of a range, YYYY-MM-DD."),
+            "top_items": integer("How many top items. Default 5.", minimum=1, default=5),
+        },
+        required=[],
+    ),
+)
+def get_sales_summary(ctx: ToolContext, conn: sqlite3.Connection, *,
+                      date: str | None = None, date_from: str | None = None,
+                      date_to: str | None = None, top_items: int = 5) -> ToolResult:
+    start, end = _range(conn, date, date_from, date_to)
+    block = _sales_block(conn, start, end)
+    closed = conn.execute(
+        "SELECT business_date FROM day_closures WHERE business_date BETWEEN ? AND ?",
+        (start, end)).fetchall()
+    drafts = conn.execute(
+        "SELECT COUNT(*) AS c FROM bills WHERE status='draft'").fetchone()["c"]
+    return ok("get_sales_summary", {
+        "from": start, "to": end,
+        **block,
+        "top_items": _top_items(conn, start, end, max(1, int(top_items))),
+        "days_already_closed": [r["business_date"] for r in closed],
+        "open_drafts": drafts,
+        "_note": ("Business dates are IST. 'khata_credit' is the value of goods that "
+                  "left on credit — it is not money in the till."),
+    })
+
+
+@register(
+    "get_gst_summary",
+    skill="reporting",
+    mutating=False,
+    rules=(("tax figures are read from what was stored on each invoice line, never "
+           "recomputed from live product rows"),),
+    description=(
+        "GST collected, broken down by HSN code and slab, for a date range. The shape "
+        "a GSTR-1 return wants. Use it for 'how much GST did I collect this month?' and "
+        "for the tax slide of an analysis deck."
+    ),
+    schema=obj(
+        {
+            "date_from": string("Start, YYYY-MM-DD. Defaults to today."),
+            "date_to": string("End, YYYY-MM-DD. Defaults to date_from."),
+        },
+        required=[],
+    ),
+)
+def get_gst_summary(ctx: ToolContext, conn: sqlite3.Connection, *,
+                    date_from: str | None = None,
+                    date_to: str | None = None) -> ToolResult:
+    start, end = _range(conn, None, date_from, date_to)
+    rows = conn.execute(
+        "SELECT bi.hsn_code, bi.gst_rate_bp,"
+        " SUM(bi.taxable_paise) AS taxable, SUM(bi.cgst_paise) AS cgst,"
+        " SUM(bi.sgst_paise) AS sgst, SUM(bi.igst_paise) AS igst,"
+        " COUNT(DISTINCT bi.bill_id) AS bills"
+        " FROM bill_items bi JOIN bills b ON b.id=bi.bill_id"
+        " WHERE b.status='finalized' AND b.business_date BETWEEN ? AND ?"
+        " GROUP BY bi.hsn_code, bi.gst_rate_bp ORDER BY bi.gst_rate_bp, bi.hsn_code",
+        (start, end),
+    ).fetchall()
+    total_tax = sum(r["cgst"] + r["sgst"] + r["igst"] for r in rows)
+    return ok("get_gst_summary", {
+        "from": start, "to": end,
+        "by_hsn_and_slab": [{
+            "hsn_code": r["hsn_code"], "gst_rate": bp_to_percent_str(r["gst_rate_bp"]),
+            "taxable": money(r["taxable"]), "cgst": money(r["cgst"]),
+            "sgst": money(r["sgst"]), "igst": money(r["igst"]),
+            "tax": money(r["cgst"] + r["sgst"] + r["igst"]),
+            "bills": r["bills"],
+        } for r in rows],
+        "total_taxable": money(sum(r["taxable"] for r in rows)),
+        "total_gst": money(total_tax),
+        "_note": ("Zero-rated rows are real supplies with no tax — report them, do not "
+                  "drop them. Figures come from the slab snapshotted on each invoice "
+                  "line, so a later rate change does not rewrite history."),
+    })
+
+
+@register(
+    "close_day",
+    skill="reporting",
+    mutating=True,
+    rules=(("closing is an event: after it, a trigger refuses to finalize any bill into "
+           "that business date"),
+           "refuses while drafts are still open, naming them",
+           "idempotent: closing twice returns the original closure"),
+    description=(
+        "Close the books for a business day. This is a real, one-way event — after it, "
+        "no bill can be dated into that day. Only call it when the owner says to close "
+        "the day; for 'how did today go?' use get_sales_summary, which changes nothing. "
+        "Refused if drafts are still open, so nothing half-built is lost."
+    ),
+    schema=obj(
+        {
+            "date": string("Business date to close, YYYY-MM-DD. Defaults to today (IST)."),
+            "note": string("Anything the owner wants recorded against the close."),
+        },
+        required=[],
+    ),
+)
+def close_day(ctx: ToolContext, conn: sqlite3.Connection, *, date: str | None = None,
+              note: str | None = None) -> ToolResult:
+    tool = "close_day"
+    business_date = date or _today(conn)
+
+    existing = conn.execute(
+        "SELECT * FROM day_closures WHERE business_date=?", (business_date,)).fetchone()
+    if existing is not None:
+        return refuse(
+            tool, RefusalCode.ALREADY_CLOSED,
+            f"{business_date} was already closed at {existing['closed_at']}.",
+            details={"business_date": business_date,
+                     "bill_count": existing["bill_count"],
+                     "total_sales": money(existing["total_sales_paise"]),
+                     "gst_collected": money(existing["total_tax_paise"])},
+            next_steps=["Read the stored figures back rather than closing again."],
+        )
+
+    drafts = conn.execute(
+        "SELECT id, created_at FROM bills WHERE status='draft' ORDER BY id").fetchall()
+    if drafts:
+        from .billing import _bill, draft_view
+        return refuse(
+            tool, RefusalCode.OPEN_DRAFTS,
+            f"{len(drafts)} bill(s) are still being built. Closing now would strand them.",
+            details={"drafts": [draft_view(conn, _bill(conn, d["id"])) for d in drafts]},
+            next_steps=[
+                "Read the open drafts back to the owner.",
+                ("Ask for each: finalize it (finalize_bill) or throw it away "
+                "(discard_draft), then close again."),
+            ],
+        )
+
+    block = _sales_block(conn, business_date, business_date)
+    conn.execute(
+        "INSERT INTO day_closures(business_date, closed_by, bill_count, total_sales_paise,"
+        " total_tax_paise, cash_paise, upi_paise, card_paise, khata_paise, note,"
+        " idempotency_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (business_date, ctx.actor, block["bill_count"], block["total_sales"]["paise"],
+         block["gst_collected"]["paise"], block["tender"]["cash"]["paise"],
+         block["tender"]["upi"]["paise"], block["tender"]["card"]["paise"],
+         block["tender"]["khata_credit"]["paise"], note, f"close:{business_date}"),
+    )
+
+    outstanding = conn.execute(
+        "SELECT COALESCE(SUM(balance_paise),0) AS b FROM v_khata_balance"
+        " WHERE balance_paise > 0").fetchone()["b"]
+    return ok(tool, {
+        "business_date": business_date,
+        **block,
+        "top_items": _top_items(conn, business_date, business_date, 5),
+        "khata_outstanding_after_close": money(outstanding),
+        "cash_in_till": money(block["tender"]["cash"]["paise"]),
+        "_note": (
+            f"{business_date} is now closed. No further bill can be dated into it. "
+            f"Money actually collected is cash + UPI + card = "
+            f"{format_paise(block['tender']['cash']['paise'] + block['tender']['upi']['paise'] + block['tender']['card']['paise'])}"
+            f"; the khata figure is goods that left on credit."
+        ),
+    })

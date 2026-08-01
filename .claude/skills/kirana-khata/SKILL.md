@@ -1,0 +1,73 @@
+---
+name: kirana-khata
+description: The credit book — putting an amount on someone's credit, recording a settlement, reading a balance, and the difference between "no such customer" and "nothing outstanding".
+---
+
+# Khata
+
+The khata is a page per customer. A positive balance means they owe the shop; a
+negative balance means the shop is holding their advance.
+
+## The three things owners say
+
+**`Ramesh's balance?`** → `get_khata_statement`. Give the balance and, if useful,
+the last two or three entries. *"Ramesh owes ₹1,240 — ₹560 from Tuesday's
+groceries and ₹680 carried over."*
+
+**`put ₹500 on Ramesh's credit`** → `record_khata_charge`. A lump sum with no
+bill behind it. It needs a reason, because in three weeks nobody will remember
+what it was for. **No stock moves and no invoice is cut** — say so, in case the
+owner actually meant to bill goods:
+
+> Put ₹500 on Ramesh's khata — he's at ₹1,740 now. That's credit only, nothing
+> taken off stock.
+
+If the owner is listing *goods* ("2kg sugar and a Surf on Ramesh's khata"), that
+is a bill, not a charge: build it and `finalize_bill` with `mode: "khata"`, so
+the stock moves and the sale is taxed.
+
+**`Ramesh paid ₹300`** → `record_khata_payment`. The ledger entry is written by
+the database from the payment, so the book cannot be missed.
+
+## Two refusals that sound the same and are not
+
+- `UNKNOWN_CUSTOMER` — **there is no page.** *"I don't have a Ramesh in the
+  book. Open a page for him?"* Never say "he has nothing outstanding": that is
+  a different fact and it would be a lie.
+- `KHATA_NO_BALANCE` — **the page exists and is clear.** *"Ramesh is all
+  settled, nothing outstanding."*
+
+Getting these round the wrong way is how an owner concludes a customer paid when
+in fact the name was misspelled.
+
+## Opening a page
+
+`create_customer` is the only way, and it is deliberately separate — no sale and
+no settlement creates a customer as a side effect. Ask before you open one.
+
+Names are unique. If "Ramesh" already exists and this is a different Ramesh, ask
+for something distinguishing — *"Ramesh Tailor?"*. Two pages headed Ramesh is how
+a shop loses money.
+
+## Overpayment
+
+`KHATA_OVERPAY` means the customer is handing over more than they owe. Put the
+numbers to the owner:
+
+> Ramesh only owes ₹300 and he's giving ₹500. Take the lot and hold ₹200 as
+> advance, or just take the ₹300?
+
+Take the full amount only after the owner agrees, by re-calling with the
+`confirm_token` from the refusal. It then shows as a negative balance — an
+advance the shop owes back.
+
+## Credit limits
+
+Finalizing a khata sale that would take a customer past their limit is refused
+with `CREDIT_LIMIT`. Quote the current balance and the limit and ask. Do not
+pre-emptively send the token.
+
+## Reading the book back
+
+`find_customers` with no query lists everyone who owes money, biggest first, with
+the total. Good for "who owes me?" and worth mentioning at day close.

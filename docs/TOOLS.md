@@ -1,0 +1,587 @@
+# The capability surface
+
+27 tools in 7 skills. This document says what each one is, **why it is that
+size**, and **what it refuses**. The reasoning is the deliverable; the code is
+in `src/kirana/tools/`.
+
+Two sentences that govern everything below:
+
+> **A tool is one meaningful state change or one meaningful question, with the
+> business rule enforced inside it.** The model decides the sequence.
+>
+> **Tools refuse with structured, explainable errors; the model turns refusals
+> into human sentences and clarifying questions.** Never the reverse.
+
+---
+
+## 1. How thin, and where the joints are
+
+The failure the brief names is a tool like `handle_billing_request(text)` — the
+model becomes a passenger and the reasoning moves into our code. The opposite
+failure, `get_column(table, id, name)`, drowns the model in round trips. The
+question is where the joints go.
+
+We put them where a **shopkeeper** would see a distinct act:
+
+| joint | why it is a joint |
+|---|---|
+| resolving words → SKUs | it can be *ambiguous*, and only the model can ask |
+| opening a draft | it creates durable state that outlives the message |
+| putting things on the draft | it is where price, tax and the below-cost guard land |
+| finalizing | it is the one transaction that moves money and stock |
+| the khata | a different book entirely; it never touches stock |
+| closing the day | irreversible, and distinct from *asking* about the day |
+
+Three deliberate consequences:
+
+**Batching is not coarsening.** `find_products` takes a *list* of queries and
+`add_bill_lines` takes a *list* of lines, because "2kg sugar, 1 atta, 4 Maggi,
+1 butter" is one act at the counter. The model still chose every SKU and every
+quantity; only the round trips collapsed. A tool is coarse when it *takes over
+reasoning*, not when it takes a list.
+
+**Mutating tools address products by `sku_code`, never by free text.** You
+cannot bill "atta". You must have called `find_products` and chosen. That single
+rule is most of the grounding story: there is no code path by which an invented
+product reaches the ledger.
+
+**There is no `price_bill` tool.** Every draft read and every draft write
+returns the fully priced draft with the per-line tax breakup. A separate pricing
+call would be a third path to the same numbers and an invitation to quote a
+stale one.
+
+## 2. Skills, and why the boundaries fall there
+
+A **skill** here is a playbook: a short procedural note in
+`.claude/skills/kirana-*/SKILL.md` telling the model how to compose tools for a
+recurring situation. A **tool** is an executable capability with a rule inside
+it. The test that separates them:
+
+> **If deleting it can make the books wrong, it is a tool, not a skill.**
+
+Skills are prompt material, and prompt material cannot be a guard. Delete all
+six playbooks and the store stays correct — it just asks worse questions. A test
+(`test_tools_surface.py::TestSkillFiles::test_a_skill_carries_no_enforcement`)
+holds that line.
+
+| skill | tools | boundary |
+|---|---|---|
+| **inventory** | `find_products` `get_stock_ledger` `get_low_stock` `receive_stock` `add_product` `adjust_stock` | the catalogue and the stock ledger |
+| **billing** | `open_bill` `get_draft_bill` `add_bill_lines` `remove_bill_lines` `discard_draft` `finalize_bill` `void_bill` | one transaction with one customer |
+| **khata** | `find_customers` `create_customer` `record_khata_charge` `record_khata_payment` `get_khata_statement` | the credit book; never touches stock |
+| **reporting** | `get_sales_summary` `get_gst_summary` `close_day` | reading the day, and ending it |
+| **documents** | `create_invoice_pdf` `create_analysis_deck` `list_artifacts` | data assembly; rendering is a separate package |
+| **preferences** | `get_preferences` `set_preference` | memory outside the context window |
+| **meta** | `read_skill` | progressive disclosure of the playbooks |
+
+### Why is `finalize_bill` in billing when it moves stock?
+
+Because the invoice write and the stock decrement **must be one transaction**,
+and two tool calls are two transactions with a window between them. If billing
+called an inventory `decrement_stock` tool, an oversell would have to be caught
+after the invoice serial was already allocated, or the serial would have to be
+allocated after the stock moved — both of which leave a state the books cannot
+explain.
+
+It is actually stronger than that. The stock movements are not written by the
+tool at all: `trg_bills_finalize_moves_stock` derives them from `bill_items`
+inside the same `UPDATE` that flips the status. So `finalize_bill` is three
+steps — allocate the serial, insert the payments, flip the status — and there is
+no fourth step a caller can forget, repeat, or size wrongly. The oversell
+`CHECK` fires *inside that UPDATE*, unwinding the statement, and the surrounding
+`BEGIN IMMEDIATE` transaction unwinds the serial and the payments with it.
+
+### Why is `close_day` not part of `get_sales_summary`?
+
+The brief writes them as one capability: *"Daily close: `today's sales?` /
+`close the day`"*. They are opposite in kind. One is a question; the other
+writes a `day_closures` row after which a trigger refuses to date any bill into
+that day. Merging them would let an owner lock the books by asking how the day
+went. Splitting them makes the model choose, which is exactly the sort of
+decision it should be making.
+
+### Why is the ad-hoc khata charge in khata and not billing?
+
+`put ₹500 on Ramesh's credit` names no goods. Fabricating a one-line bill for it
+would allocate an invoice serial and create a tax liability against a number the
+owner just said out loud. It is a ledger entry, and it says so in the reply:
+*"credit only, nothing taken off stock."*
+
+---
+
+## 3. Where each business rule is enforced
+
+Nothing in this table is enforced in a prompt. The "enforced at" column is the
+innermost thing that says no; the tool's job is to turn that into a sentence.
+
+| rule | enforced at | tool refusal |
+|---|---|---|
+| stock cannot go negative | `CHECK (balance_after_base >= 0)`, inside the finalize `UPDATE` | `OVERSELL_REFUSED` |
+| stock only moves via the ledger | `trg_products_qty_is_ledger_derived` | `CONSTRAINT_VIOLATION` |
+| stock moves only on finalize | `trg_bills_finalize_moves_stock` + draft-only item triggers | — (structural) |
+| stock cannot be deleted | no such tool; `CHECK (delta_base > 0 OR movement_type='sale' OR write_off_ack=1)` | `STOCK_WRITE_OFF` |
+| below-cost sale | `CHECK (gross_paise >= cogs_paise OR below_cost_ack = 1)` | `BELOW_COST` |
+| `cogs_paise` cannot be faked | `CHECK (cogs_paise = round(qty × cost_snapshot / basis))` | `CONSTRAINT_VIOLATION` |
+| above-MRP sale | `CHECK (unit_price_paise <= mrp_paise_snapshot)`; tool pre-check for the message | `ABOVE_MRP` |
+| GST maths | `kirana.gst.compute_line/compute_bill`, re-derived by CHECKs at rest | `CONSTRAINT_VIOLATION` |
+| tender must equal the bill | `trg_bills_finalize_payments_reconcile` + `_resolve_payments` | `TENDER_MISMATCH` |
+| unknown customer | resolved in the tool (see below) | `UNKNOWN_CUSTOMER` |
+| khata with nothing outstanding | `trg_khata_settlement_needs_balance` | `KHATA_NO_BALANCE` |
+| silent overpayment | `trg_khata_no_silent_overpay` + `overpay_ack` | `KHATA_OVERPAY` |
+| credit limit | `finalize_bill`, against `customers.credit_limit_paise` | `CREDIT_LIMIT` |
+| one khata page per name | `UNIQUE (customers.normalized_name)` | `DUPLICATE_CUSTOMER` |
+| no sale into a closed day | `trg_bills_no_finalize_into_closed_day` | `DAY_CLOSED` |
+| a finalized invoice is immutable | `trg_bills_finalized_immutable`, `trg_bill_items_*_draft_only` | `BILL_NOT_DRAFT` |
+| a real GST slab only | `CHECK (gst_rate_bp IN (…))` + `parse_slab_arg` | `NOT_A_GST_SLAB` |
+| replay does not re-apply | `idempotency_keys.key PRIMARY KEY`, inside the effect's transaction | replay, or `IDEMPOTENCY_KEY_REUSED` |
+| two writers do not corrupt stock | `BEGIN IMMEDIATE` in `db.py` | `BUSY` if the queue times out |
+
+### The pre-check / guard distinction, stated honestly
+
+`finalize_bill` reads stock and produces a refusal *before* attempting the
+write. That read is inside the same `BEGIN IMMEDIATE` transaction, so it cannot
+go stale — but **it is not the guard.** It exists because a `CHECK` cannot say
+*"Maggi: the bill needs 10 packets and there are 6"*, and that sentence is what
+turns a failure into a question the owner can answer.
+
+`test_tools_billing.py::TestOversellGuard::test_the_database_refuses_even_with_the_tools_own_check_disabled`
+monkeypatches the pre-check out and asserts the database still refuses, the bill
+stays a draft, no payment survives and **the invoice serial is not consumed**.
+That is the only honest way to show which of the two is load-bearing.
+
+### The confirmation handshake is data, not trust
+
+Three guardrails are "confirm **or** refuse", not "refuse": selling below cost
+(clearing near-expiry stock is normal retail), a khata overpayment (that is an
+advance), and destroying stock. Each therefore needs a way for the owner to say
+*do it anyway*.
+
+A boolean `below_cost_ack: true` is not enough on its own — nothing stops the
+model setting it on the first call to avoid a refusal it never showed anyone.
+So the acknowledgement is a **token the refusal issues**:
+
+1. the tool computes the loss and refuses, returning `confirm_token` with the
+   numbers;
+2. the model puts the numbers to the owner in plain language;
+3. if the owner agrees, the model calls again with the token;
+4. the tool recomputes the payload from the *current* arguments and verifies an
+   HMAC over them.
+
+A pre-emptive acknowledgement is impossible: the model cannot manufacture a
+valid token. A token cannot be moved to a different line, quantity, price or
+amount, because those fields are inside the MAC — tested in
+`test_a_token_for_one_quantity_does_not_work_for_another`. Tokens expire in 15
+minutes, and a process restart invalidates outstanding ones, which fails closed:
+the owner is simply asked again. Implementation and the rejected alternatives
+are in `src/kirana/tools/confirm.py`.
+
+Note what has **no** token: `ABOVE_MRP`. Unlike a below-cost sale there is no
+lawful version of selling above MRP, so there is nothing to confirm.
+
+### Unknown customer vs. nothing outstanding
+
+These are different sentences to a shopkeeper — *"who's Ramesh?"* versus
+*"Ramesh is clear"* — and the database cannot tell them apart usefully: the
+settlement trigger fires before the foreign key resolves, so an unknown
+`customer_id` is reported as "no outstanding khata balance to settle". A tool
+that passed that through would have the agent telling the owner that a
+misspelled customer had paid up.
+
+So every khata tool resolves the customer **first** and returns
+`UNKNOWN_CUSTOMER` (with near matches) or `KHATA_NO_BALANCE` (with the real
+balance). `test_tools_khata.py::TestTheTwoRefusalsThatMustNotBeConfused` pins
+that they never collapse into one code.
+
+---
+
+## 4. Idempotency
+
+`ToolContext.turn_key` is set by the transport from the Telegram update id
+(`tg:<chat_id>:<update_id>`). The tool layer derives the per-call key:
+
+```
+key = "<turn_key>#<tool_name>#<sha256(canonical args)[:16]>"
+```
+
+**The model never sees a key and cannot supply one** — a test asserts no tool
+schema has an `idempotency_key` property. A model-minted key is not replay
+protection, because a retrying model would simply mint a fresh one.
+
+*Why the argument fingerprint and not a call counter.* A counter must be reset
+exactly once per turn; if the transport ever forgets, replay protection silently
+disappears. The fingerprint needs no coordination, survives a process restart,
+and is robust to the model reordering its calls between the original and the
+replay.
+
+*The cost of that choice.* Two **deliberately identical** mutating calls in one
+turn collapse into one. That is the safe direction for a till, and the tools
+that might want repetition (`receive_stock`, `add_bill_lines`) take lists, so
+the repetition belongs inside one call. The one visible edge is `open_bill`
+twice with no arguments in a single message, which returns the same draft with
+`replayed: true`.
+
+*Same key, different payload.* On the derived path this is impossible: the
+payload is inside the key. It is reachable on the **explicit** path, where a
+scheduled job, a CLI or a test passes `idempotency_key` itself. That is a client
+bug or a collision, not a redelivery, and it is refused with
+`IDEMPOTENCY_KEY_REUSED`. We deliberately **do not** return the stored result:
+it answers a different question, and handing it back would report success for
+work that was never done. Fail closed, and tell the model to re-read state
+before saying anything to the owner.
+
+*Only successes are recorded.* A structured refusal leaves no effect, so it
+releases the key. This is what lets the confirmation handshake work: "sell below
+cost?" refuses, the owner says yes, and the retry proceeds instead of being
+answered with the stored refusal.
+
+*Defence in depth.* The derived key is also stamped onto `stock_receipts`,
+`payments`, `bills`, `khata_entries`, `day_closures` and `artifacts`, each of
+which has its own `UNIQUE idempotency_key`. A redelivery collides on the row
+itself even if the central table were bypassed.
+
+---
+
+## 5. The tools
+
+Refusal codes are listed per tool. Every refusal carries `code`, a plain
+`message`, a `details` block with the real figures, and `next_steps` written for
+the model. A test asserts no refusal path reachable by the suite has empty
+`next_steps`.
+
+### inventory
+
+#### `find_products`
+`queries: [str]`, `include_inactive?` → per query: `resolution`
+(`unique` | `ambiguous` | `none`), `candidates[]` with price, MRP, cost, margin,
+GST rate, HSN, pack size, live stock, and `quantity_in_query` if a leading
+quantity was peeled off.
+
+*Why it exists.* The only path from the owner's words to a `sku_code`. Every
+price, slab and stock figure in a reply originates here.
+
+*Why this size.* It is one meaningful question — *what could these words mean?*
+— asked about the whole order at once, because an order names several items in
+one breath. It returns a **fat card** rather than a lean summary plus a
+`get_product` tool, because the most common question in the shop ("how much
+sugar is left, and what's it going for?") should not cost a second round trip
+while the model waits and is tempted to answer from memory.
+
+*What it refuses.* Almost nothing: ambiguity is a **success** with
+`resolution: "ambiguous"`, not an error. `'atta'` returns both Aashirvaad 5 kg
+(5%, ₹285) and loose chakki atta (0%, ₹42/kg) and the model asks. There is no
+tie-break — highest stock, best margin, most recently sold and alphabetical were
+all considered and rejected, because each silently picks a different tax rate.
+
+A standing `default_brand_atta` preference is surfaced as `preference_hint`
+against the matching candidate and **is not applied**. The playbook tells the
+model to use it and say so out loud. Memory that quietly changes what a word
+means is worse than no memory.
+
+#### `get_stock_ledger`
+`sku_code`, `limit?` → the recent movements with a running balance.
+Exists so "sugar can't be down to 8kg" has an answer other than an assertion.
+
+#### `get_low_stock`
+`limit?` → everything at or below reorder level, deepest hole first, with a
+suggested order rounded up to whole packs and 30-day sales velocity.
+A different question from `find_products`, over a different view.
+
+#### `receive_stock`
+`lines: [{sku_code, quantity, cost_rupees?, mrp_rupees?, sell_price_rupees?, confirm_token?}]`,
+`supplier?`, `supplier_invoice_no?`, `note?`
+
+*Why this size.* A delivery is one act; all its lines land atomically or none do.
+Prices are **per line and optional** — omitted, the catalogue is untouched, which
+is what should happen when the owner just says "another two cases came in".
+
+*Refuses.* `UNKNOWN_PRODUCT` (with near matches), `BAD_QUANTITY` naming the pack
+size, `ABOVE_MRP`, `NEGATIVE_MARGIN` (token handshake — pricing an item at a
+standing loss is a bigger deal than one clearance line).
+
+#### `add_product`
+`name`, `gst_rate_percent`, `mrp_rupees`, `cost_rupees`, `hsn_code`,
+`pack_size?` | `sold_by?`, `sku_code?`, `brand?`, `category?`,
+`sell_price_rupees?`, `opening_quantity?`, `reorder_level?`, `aliases?`
+
+*Why it is conspicuously different.* This is **the one place** a price and a GST
+slab enter the system from outside the database. It has a distinct name, a long
+explicit argument list and a description that says so. A surface test asserts no
+other tool accepts `gst_rate_percent` or `hsn_code`.
+
+*Refuses.* `DUPLICATE_PRODUCT` returning the existing card (most "new" items are
+already there under another name). `NOT_A_GST_SLAB` listing the real slabs.
+`HSN_REQUIRED` — and the refusal carries **suggestions drawn from HSN codes
+already in use in this shop**, each with the SKUs using it. Nothing is invented;
+the model offers real codes and the owner chooses. `INVALID_ARGUMENT` if neither
+`pack_size` nor `sold_by` is given, because without one the shop cannot price it.
+
+Opening stock is posted as a `stock_movements` row, never as a column — the
+schema refuses a product born with stock, precisely because this capability
+makes that reachable.
+
+#### `adjust_stock`
+`sku_code`, `reason`, `movement?`, `quantity?` | `counted_quantity?`, `confirm_token?`
+
+*Why it exists.* Damage, expiry and stocktake are real. It is also how "don't
+delete stock" is answered: **there is no delete tool and no set-quantity tool**,
+a surface test asserts it, and the only manual path leaves an audited movement.
+
+*Refuses.* `INVALID_ARGUMENT` on a blank reason or on giving both/neither of
+`quantity` and `counted_quantity`. `INSUFFICIENT_STOCK` rather than going
+negative. `STOCK_WRITE_OFF` — destroying stock needs the token handshake, with
+the quantity and its cost value in the refusal. A stocktake that finds *more*
+needs no confirmation.
+
+### billing
+
+#### `open_bill`
+`customer_name?`, `note?` → the (empty) priced draft.
+Warns, rather than deciding, when the owner already has other drafts open — two
+customers at the counter is normal, and which bill this is belongs to the model.
+
+#### `get_draft_bill`
+`bill_id?` → one priced draft, or all open drafts.
+Exists so `drop the butter, make it 6 Maggi` can be resolved against what is
+actually on the bill. Reports that drafts **do not reserve stock**.
+
+#### `add_bill_lines`
+`bill_id`, `lines: [{sku_code, quantity, mode?, discount_rupees?, override_unit_price_rupees?, confirm_token?}]`
+→ the whole recomputed draft.
+
+*`mode`.* `"set"` (default) makes the line exactly this quantity — "make it 6
+Maggi". `"increase"` adds — "two more". A silently additive default is how bills
+go wrong, so the default is the destructive-but-literal one and the playbook
+tells the model to ask when the wording is unclear.
+
+*Prices.* Omitting `override_unit_price_rupees` uses the catalogue price. The
+argument is named to be conspicuous, its description says *only when the owner
+has stated a price*, and every returned line carries `price_source`, with a
+warning in the envelope when it is an override, so the owner can catch a slip.
+
+*All-or-nothing.* If any line is refused, none are applied. The draft is
+therefore always exactly what the model last saw, which matters because the
+alternative — partial success — leaves the model guessing about state.
+
+*Refuses.* `UNKNOWN_PRODUCT`, `BAD_QUANTITY` / `AMBIGUOUS_QUANTITY` (a bare
+number against a loose item the display unit cannot pin down),
+`INSUFFICIENT_STOCK` with `max_billable_display`, `ABOVE_MRP`, `BELOW_COST`
+(token), `BILL_NOT_DRAFT`.
+
+#### `remove_bill_lines`
+`bill_id`, `sku_codes: [str]`. Separate from `add_bill_lines` because it is a
+different intent with a different refusal: `LINE_NOT_ON_BILL` lists what *is* on
+the bill so the model can ask. Removing is not "adding zero" — quantity zero is
+a constraint violation, and the obscurity would be its own bug.
+
+#### `discard_draft` · `finalize_bill` · `void_bill`
+`discard_draft(bill_id)` deletes a draft. It refuses a finalized invoice and
+points at voiding, because GST requires the serial to stay accounted for.
+
+`finalize_bill(bill_id, payments?, customer_name?, confirm_token?)` is described
+in §2 and §3. On `payments`: **the model does not compute the total.** Give the
+modes; leave `amount_rupees` off exactly one entry and it absorbs the remainder
+("₹200 cash, rest UPI"). Omit `payments` entirely and the owner's standing
+default mode covers the whole bill. Returns the invoice number, the per-line and
+HSN-wise tax breakup, the round-off, the amount in words, the tender, the new
+khata balance and any item that dropped to reorder level as a result.
+
+`void_bill(bill_id, reason)` keeps the serial and writes the reversing stock
+movements — via `trg_bills_void_returns_stock`, for the same reason finalize
+does. The reversing *khata* adjustment is written by the tool, because the
+schema reverses stock, not credit.
+**Open question (Q6 for BigMantra):** the law contemplates a credit note, with
+its own serial series, rather than a void. We have built the void because the
+machinery is structural and a mis-cut invoice needs a remedy today; the credit
+note is a bigger build and the question is genuinely open.
+
+### khata
+
+#### `find_customers`
+`query?` → matching customers with derived balances, or everyone who owes money.
+Ambiguity is returned, never resolved.
+
+#### `create_customer`
+`name`, `phone?`, `opening_balance_rupees?`, `credit_limit_rupees?`, `note?`
+
+*Why it is separate.* **No other tool creates a customer as a side effect.**
+"Ramesh paid ₹300" when there is no Ramesh must produce a question, not a new
+page. `DUPLICATE_CUSTOMER` returns the existing page and asks for a
+distinguishing name; a khata book with two pages headed Ramesh is how a shop
+loses money.
+
+#### `record_khata_charge`
+`customer_name`, `amount_rupees`, `reason` — the brief's `put ₹500 on Ramesh's
+credit`.
+
+**This is the one sanctioned direct write to `khata_entries`, and it needed a
+decision.** `payments` requires a `bill_id` for `mode='khata'`, and a bill-less
+`payments` row already means *settlement* to the trigger, so overloading it
+would make a charge and a settlement indistinguishable. Alternatives rejected:
+
+- *fabricate a one-line bill* — allocates an invoice serial and creates a tax
+  liability for goods nobody identified;
+- *relax the `payments` CHECK* — collides with settlement, as above;
+- *refuse the intent and insist on a bill* — the brief names it explicitly, and
+  a shopkeeper genuinely does say this.
+
+So the tool inserts a `charge` entry with no `payment_id`, no `bill_id`, a
+mandatory reason and an idempotency key. The schema now backs exactly that shape
+with a CHECK, so the path is sanctioned rather than merely unguarded.
+The reply must say **no stock moved and no invoice was cut** — the tool returns
+that sentence, in case the owner meant to bill goods.
+
+#### `record_khata_payment`
+`customer_name`, `amount_rupees`, `mode?`, `reference?`, `confirm_token?`
+The ledger entry is written by a trigger on `payments`, not by the tool, so the
+book cannot be missed. Refuses `UNKNOWN_CUSTOMER`, `AMBIGUOUS_CUSTOMER`,
+`KHATA_NO_BALANCE`, `KHATA_OVERPAY` (token → recorded advance), and settling
+khata with khata.
+
+#### `get_khata_statement`
+`customer_name`, `limit?` → balance plus the running statement. Balance-only and
+full statement are a `limit`, not two tools: it is one question, *what does the
+book say?*
+
+### reporting
+
+#### `get_sales_summary`
+`date?` | `date_from?`/`date_to?`, `top_items?` → total, GST collected, tender
+split, bill count, gross margin, top items, and whether the day is already
+closed. Read-only, and the note distinguishes khata credit (goods that left)
+from money in the till.
+
+#### `get_gst_summary`
+`date_from?`, `date_to?` → grouped by HSN and slab, the shape GSTR-1 wants.
+Separate from `get_sales_summary` because a single tool with a `group_by`
+argument would return two incompatible shapes under one schema, which is how a
+model quotes the wrong column. Zero-rated rows are included, not dropped.
+
+#### `close_day`
+`date?`, `note?` → the closure record. Refuses `ALREADY_CLOSED` (returning the
+stored figures) and `OPEN_DRAFTS`, listing each stranded draft with its
+provisional total so the model can ask, per bill, finalize or discard.
+
+### documents
+
+The seam: **the tool owns the data, the renderer owns the bytes.**
+`kirana.artifacts` exposes `render_invoice_pdf(invoice, out_path)` and
+`render_analysis_pptx(analysis, out_path)` — two pure functions taking a dict.
+They have **no database access**, which is what makes it impossible to
+regenerate an old invoice against today's prices; a reprint that differed would
+be a different tax document. Payload schemas are pinned as
+`INVOICE_PAYLOAD_V1` / `ANALYSIS_PAYLOAD_V1`, and a test asserts the renderer
+module imports no `sqlite3`.
+
+The renderers are stubs. The tools are not: they resolve the bill, refuse a
+draft, build and validate the payload, and refuse with `NOT_IMPLEMENTED`
+carrying the **real figures** — payable, line count, headline numbers, insights
+— so the agent reads them out instead of claiming a file was sent.
+
+#### `create_invoice_pdf`
+`bill_id?` | `invoice_no?`, `regenerate?`. With neither, the refusal lists the
+last five invoices with totals so "that bill" is resolved by asking, not
+guessing. Refuses a draft: no invoice number, no legal total. Calling twice
+returns the existing file.
+
+#### `create_analysis_deck`
+`date_from?`, `date_to?`, `title?`. Defaults to the last seven days. The payload
+carries a **gap-filled** daily series so a chart cannot invent days, plus slab
+mix, tender mix, stock health, khata exposure and grounded one-line insights.
+
+#### `list_artifacts`
+`kind?`, `bill_id?`, `limit?`. "Send me that bill again" is a lookup.
+
+### preferences
+
+#### `get_preferences` · `set_preference`
+Read from `owner_prefs` on **every turn**, not carried in the conversation — that
+is what makes them survive `/new`. A per-user row shadows the shop-wide `'*'`
+default.
+
+`set_preference` refuses `UNKNOWN_PREFERENCE` and returns the real key list with
+what each one does. The namespace is closed on purpose, with two openings:
+`default_brand_<word>` (the value must resolve to a real SKU — refused with
+candidates otherwise) and `note_<word>` for free text under 500 characters.
+Without that boundary the model would turn the preferences table into a
+scratchpad for conversation state, and memory nobody can enumerate is not memory.
+
+Format validation is **not** duplicated here: a malformed GSTIN is refused by the
+schema's GLOB CHECK and translated. A validation rule written twice is a
+validation rule that will disagree with itself.
+
+### meta
+
+#### `read_skill`
+`name` → a playbook body. See §6.
+
+---
+
+## 6. Skill files, and why they are not loaded by the CLI
+
+The six playbooks are standard `SKILL.md` files — frontmatter `name` and
+`description`, markdown body — under `.claude/skills/kirana-*/`.
+
+Claude Code discovers `.claude/skills/` only when `setting_sources` includes
+`"project"`. Turning that on **in this repository** would also pull in this
+repo's own `CLAUDE.md` and, worse, the five *developer* subagents in
+`.claude/agents/` (`adversarial-auditor`, `artifacts-engineer`, …), which would
+silently become available to a shopkeeper agent. This is not hypothetical:
+`_apply_skills_defaults` in the installed SDK sets
+`setting_sources = ["user", "project"]` whenever `skills` is set and
+`setting_sources` is `None`.
+
+So the harness keeps `setting_sources=None`, puts `skill_index()` (six
+one-liners, under 1.2 kB) in the system prompt, and the model pulls a body with
+`read_skill` when a request needs more than one tool call. Same files, same
+format — if that trade ever changes they work unmodified with the built-in
+`Skill` tool.
+
+---
+
+## 7. Rejected designs
+
+| rejected | why |
+|---|---|
+| `handle_billing_request(text)` and friends | the failure the brief names: the model becomes a passenger |
+| a tool per column / `get_product_field` | round trips without decisions |
+| `add_bill_line(bill_id, product_name, qty)` taking free text | lets an unresolved name reach the ledger; forcing `sku_code` makes grounding structural |
+| resolving `'atta'` by stock / margin / recency / alphabetical | each silently picks a different GST slab and price |
+| auto-applying `default_brand_atta` in the lookup | a default that changes what a word means without saying so |
+| a `price_bill` tool | a third path to numbers every other draft call already returns |
+| `remove` as `add` with quantity 0 | obscure, and zero is a constraint violation |
+| partial success in `add_bill_lines` | leaves the model guessing what is on the draft |
+| a boolean `below_cost_ack` with no token | the model can set it before anyone was asked |
+| requiring the model to echo the loss amount instead of a token | brittle if the price legitimately moves; the MAC binds the same fields more cleanly |
+| a database table for confirmation nonces | needs a migration and leaks state across turns; an HMAC is stateless and fails closed |
+| model-supplied idempotency keys | a retrying model mints a fresh one and double-bills |
+| a per-turn call counter for keys | must be reset exactly once per turn; if the transport forgets, protection vanishes silently |
+| returning the stored result on same-key-different-payload | reports success for work that was never done |
+| recording refusals in `idempotency_keys` | blocks the confirmation retry, which is the whole point of the handshake |
+| one `close_day` that also answers "today's sales?" | asking would lock the books |
+| one report tool with a `group_by` argument | two incompatible shapes under one schema |
+| a `decrement_stock` tool that billing calls | splits the invoice and the stock write across two transactions |
+| letting the renderers query the database | a reprint could differ from the invoice as issued |
+| async tools on a thread pool | multiplies connections to hide latency that does not exist; `BEGIN IMMEDIATE` is per connection |
+| `db.get_connection()` for the tool layer | it ignores its `path` argument after the first call per thread |
+| plain attributes for `turn_key` | two concurrent turns on one context would swap keys |
+
+---
+
+## 8. Tests
+
+`tests/test_tools_*.py`. Every guard has a test that makes the tool **refuse**,
+and the concurrency test is real threads with real separate connections against
+one database file.
+
+| file | what it pins |
+|---|---|
+| `test_tools_inventory.py` | ambiguity, grounding, the new-product path, write-off handshake |
+| `test_tools_billing.py` | the multi-turn bill, the brief's edit, GST breakup, oversell (including with the tool's own pre-check disabled), below-cost, above-MRP, tender |
+| `test_tools_khata.py` | the credit cycle, the two refusals that must stay distinct, ad-hoc charge, overpayment, credit limit |
+| `test_tools_idempotency.py` | replay of receipt / finalize / payment / charge, same-key-different-payload, refusals releasing the key |
+| `test_tools_concurrency.py` | two bills racing for the last stock, four concurrent finalizes drawing distinct serials, a sale racing a stock-in, ten writers with no lock errors, thread-local turn state |
+| `test_tools_reporting.py` | asking ≠ closing, closed-day refusal, GST grouping, preference survival across a new context, the artifact payloads |
+| `test_tools_surface.py` | schema completeness, the SDK binding, refusal quality, DB-message translation, skill files, and that this document matches the code |
+
+The last one is worth calling out: `TestDocsMatchTheCode` fails if a tool is
+added, renamed or removed without updating this file.

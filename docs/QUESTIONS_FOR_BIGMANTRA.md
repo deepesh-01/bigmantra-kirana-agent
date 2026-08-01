@@ -112,6 +112,46 @@ containing both would accept a combination that cannot exist. **If you would rat
 see the current regime, it is a three-line change** — one constant and two CHECKs —
 plus re-slabbing butter, biscuits and detergent in the seed.
 
+### From the tool layer (2026-08-01)
+
+**Q10 — Should a bare "put ₹500 on Ramesh's credit" ever move stock or raise a tax invoice?**
+The brief names this intent literally, and it has no goods attached to it. We
+record it as a khata `charge` entry with a mandatory reason, and the agent says
+out loud that nothing was decremented and no invoice was cut. The alternative
+reading is that the owner has *just handed over goods* and expects the shop to
+work out which — which we will not guess at. **Is "credit only, no stock
+movement, no invoice" the behaviour you want to see?** If the intent is really a
+credit sale, the owner has to name the items and we build a bill.
+
+**Q11 — How much should the agent volunteer when a guardrail is only *nearly* triggered?**
+Our refusals are precise: below cost, above MRP, past a credit limit. But a sale
+at 2% margin, or a customer at 95% of their credit limit, passes silently. A
+shopkeeper's assistant arguably ought to mention both. We have not built
+threshold warnings because they are a judgement call that belongs to the owner,
+not to us — **is a "thin margin" nudge in scope, and if so at what threshold?**
+
+**Q12 — Do you want an audit trail of *who* acknowledged an override?**
+Below-cost sales, khata overpayments and stock write-offs all require an explicit
+confirmation, and the flag is stored on the row. What is *not* stored is the
+sentence the owner actually typed to approve it. For a dispute three months later
+("I never said to sell those at a loss") the flag alone is thin. **Should the
+owner's approving message be persisted against the override?** That is a privacy
+and retention decision as much as a technical one, so we would rather ask.
+
+**Q13 — Two customers at the counter: one draft per chat, or many?**
+Related to Q8. We allow any number of open drafts and make the agent ask which
+bill an item belongs to when there is more than one. It also refuses to close the
+day while a draft is open, listing them. **Is that the flow you expect, or should
+a second "make a bill" implicitly park or replace the first?**
+
+**Q14 — Should a low-margin or zero-stock SKU be delisted automatically?**
+We never deactivate a product on our own; `is_active` is only ever set by a
+person. That means a discontinued line stays in `find_products` forever and keeps
+showing up as "out of stock". **Do you want an explicit delist capability in
+scope?** We left it out because "remove this product" is one keystroke away from
+"delete stock", which the brief forbids, and we would rather have the boundary
+somewhere obvious.
+
 ## Asked
 
 - (date, question, answer)
