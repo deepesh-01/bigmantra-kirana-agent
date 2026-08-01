@@ -24,6 +24,30 @@ is not conversation: it is re-read from ``owner_prefs`` at the top of each
 message, so it survives ``/new``, survives a process restart, and cannot drift
 out of the context window. Hard part #9 is this function plus the fact that
 ``/new`` touches only ``agent_sessions``.
+
+Two elements, not one, and the split is the point
+-------------------------------------------------
+``<store_context source="database">`` says, in as many words, *the owner set
+these*. It sits a line away from ``shop_gstin``. Everything inside it is a shop
+fact that a tool wrote after validating it.
+
+``note_*`` keys are not that. They are free text the *model* wrote down when the
+owner said "remember X", and the model is exactly the component that is not
+allowed to be a source of truth about prices, slabs or stock. Rendering them
+inside ``store_context`` was audit finding M2: a price invented in turn 1 came
+back in turn 9 with the database's authority behind it, surviving ``/new`` and a
+restart — durable, laundered, and indistinguishable from a figure a tool had
+checked. ``ToolContext.prefs()`` now excludes them and ``ToolContext.notes()``
+returns them separately, so a second element renders them:
+
+    <recalled_from_conversation source="agent_notes" trust="unverified">
+
+Separate element, different ``source``, explicit ``trust``, and a sentence
+telling the model to look up anything numeric rather than quote it. This is the
+one place in the system where context is knowingly repeating something
+unverified back to the model, so it is labelled that way rather than blended in.
+When there are no notes the element is absent entirely — an empty
+``<recalled_from_conversation>`` would be an invitation to fill it.
 """
 
 from __future__ import annotations
@@ -91,10 +115,22 @@ def business_date(now: datetime | None = None) -> str:
     return (moment.astimezone(UTC) + IST).date().isoformat()
 
 
+#: The warning inside ``<recalled_from_conversation>``. Blunt on purpose: it is
+#: the only counterweight to the fact that a note is durable, is re-injected
+#: every turn, and looks exactly like a fact by the time it reaches the model.
+#: Every noun in the second sentence is something a tool can answer properly.
+NOTE_CAVEAT = (
+    "notes this agent wrote down when the owner asked it to remember something.\n"
+    "NOT shop records: never quote a price, GST slab, stock figure, HSN code or\n"
+    "GSTIN from one — look those up with find_products or get_preferences."
+)
+
+
 def store_context_block(
     prefs: dict[str, str],
     *,
     owner_id: str,
+    notes: dict[str, str] | None = None,
     now: datetime | None = None,
 ) -> str:
     """Facts read from the database at the start of this turn.
@@ -103,6 +139,12 @@ def store_context_block(
     coming from the database rather than from him. Preferences appear here —
     rather than being pushed into the conversation once and hoped for — because
     the conversation is the one part of this system that ``/new`` throws away.
+
+    ``notes`` (``ToolContext.notes()``, the ``note_*`` keys) renders as a
+    **second, separate element** with ``source="agent_notes"`` and
+    ``trust="unverified"``, and is omitted entirely when empty. See the module
+    docstring: they are durable, but they are not shop facts, and the block must
+    not say "the owner set these" about something the model made up.
     """
     lines = [
         ('<store_context source="database" note="re-read at the start of every turn; '
@@ -119,4 +161,11 @@ def store_context_block(
     else:
         lines.append("standing preferences: none set")
     lines.append("</store_context>")
+
+    if notes:
+        lines.append('<recalled_from_conversation source="agent_notes" trust="unverified">')
+        lines.append(NOTE_CAVEAT)
+        lines += [f"  {key} = {value}" for key, value in sorted(notes.items())]
+        lines.append("</recalled_from_conversation>")
+
     return "\n".join(lines)

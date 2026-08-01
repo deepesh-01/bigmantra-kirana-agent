@@ -246,8 +246,8 @@ the file and fails that one.
 One path still re-enters the model under an update that has already run: a `failed` claim
 redelivered. There the tool layer is the only thing between the shop and a second effect.
 
-**Keys are positional, not argument-hashed.** `AgentRuntime` opens a `turn_scope(turn_key)` around
-every turn, so `derive_key` can number the mutating calls inside it:
+**Keys are positional, not argument-hashed.** A `turn_scope(turn_key)` is open for the duration of a
+turn, so `derive_key` can number the mutating calls inside it:
 
 ```
 key = "<turn_key>#<tool_name>#n<ordinal>"      # the Nth call of that tool in that turn
@@ -256,13 +256,22 @@ key = "<turn_key>#<tool_name>#n<ordinal>"      # the Nth call of that tool in th
 The first `receive_stock` of `tg:99:7001` is the same key on the original and on the re-run **whatever
 the model called the quantity the second time**. That is the property the audit found missing.
 
+**Every entry point gets this, not just the harness.** `AgentRuntime` opens the scope explicitly;
+`ToolContext.begin_turn` — which *is* the turn boundary, for anything that has one — closes the
+previous scope and arms the next, and `registry.dispatch` calls `ctx.ensure_turn_scope()` before it
+derives a key, opening one only if nobody else has. So a CLI, a job or a test driving `dispatch`
+directly gets positional keying too. (An earlier draft of this page carried a caveat saying they did
+not; that caveat is obsolete and the difference is worth stating, because it was the last place where
+the weaker discipline could be reached by accident.)
+
 `D18` had rejected a call counter, on the grounds that it must be reset exactly once per turn and
 that a transport which forgets makes replay protection disappear silently. Two things answer that
-now. The reset is not a separate thing to remember — the scope is a `with` block entered in the same
-method that claims the update, and leaving it destroys the counters. And forgetting is not silent:
-outside a scope `derive_key` does not use a stale counter, it falls back to the old argument
-fingerprint and marks the key `#h<hash>` instead of `#n<ordinal>`, so the weaker discipline is
-visible in the table and in the logs. A test asserts every key a turn writes carries `n`.
+now. The reset is not a separate thing to remember — the scope's lifetime is a `with` block, and the
+one caller that does not use a `with` block (`begin_turn`) closes the previous scope as its first
+act, so a counter cannot outlive the turn it counts. And forgetting is not silent: with no scope at
+all `derive_key` does not use a stale counter, it falls back to the old argument fingerprint and
+marks the key `#h<hash>` instead of `#n<ordinal>`, so the weaker discipline is visible in the table
+and in the logs. A test asserts every key a turn writes carries `n`.
 
 **Scopes are looked up by `turn_key`, not by thread and not by `ContextVar`.** Both were tried and
 both are wrong here. A `ContextVar` never reaches the tools at all: the Agent SDK dispatches an
@@ -285,14 +294,17 @@ The third row is the replay lock, and it exists because positional keying alone 
 re-run that splits one `receive_stock` into two: the second call's key would be genuinely new.
 Reads are untouched, so the model can still find out what happened and tell the owner.
 
-**One more hole, closed in the same place.** `registry.dispatch` accepts an explicit
-`idempotency_key` for callers that are not the harness, and prefers it over the derived one. No tool
-schema advertises the property — there is a test asserting that — but *not advertised* is not *not
+**One more hole, closed twice.** `registry.dispatch` accepts an explicit `idempotency_key` for
+callers that are not the harness, and used to prefer it over the derived one. No tool schema
+advertises the property — there is a test asserting that — but *not advertised* is not *not
 accepted*, and the in-process MCP path does no JSON-Schema validation, so a model that guessed the
-name could supply three keys and receive the same stock three times. Inside a turn, the only keys
-honoured are the ones that turn's scope issued; anything else is refused before the transaction
-opens. (The tidier fix is for `registry.dispatch` to stop honouring the argument at all when a turn
-is in progress; that file belongs to the tools layer and the change is proposed there.)
+name could supply three keys and receive the same stock three times.
+
+The rule is now **inside a turn, the only keys honoured are the ones that turn's scope issued**, and
+it is enforced at two independent points: `dispatch` refuses an explicit key when a scope exists for
+`ctx.turn_key`, before the transaction opens; and `run_idempotent` refuses a key no live scope
+issued, in case anything ever reaches it by another route. Outside a turn nothing changes, so the
+legitimate explicit-key path — a scheduled job, a CLI — still works.
 
 ### What can honestly be guaranteed
 
@@ -305,10 +317,13 @@ And what is *not* guaranteed, stated because the last version of this page overc
 - **A re-run is not a faithful replay.** If the model's second pass differs, some calls come back as
   refusals rather than stored results. The books stay right; the reply is "that was already
   processed, here is where things stand", not a re-enactment.
-- **The strong keying needs a turn scope.** Something driving `kirana.tools.dispatch` directly — a
-  test, a CLI, a future scheduled job — gets fingerprint keying, which is only stable if the
-  arguments are byte-identical. The key carries `#h` rather than `#n` so this is legible rather than
-  assumed.
+- **The keying needs a turn boundary; the replay *lock* needs the transport.** Positional keying
+  applies to everything that reaches a tool through `dispatch` with a `turn_key` set — which is every
+  real caller. Calling `derive_key` directly without a scope still degrades to `#h`, deliberately and
+  visibly. And the extra rule that a re-run may not create *new* effects is only armed when the
+  transport says `replay=True`, because only the transport knows an update is being re-run: a caller
+  that sets `turn_key` and re-runs itself gets stable keys but not the lock. With no `turn_key` at all
+  there is no replay protection, and the key says so — `no-turn:<uuid>`.
 - **This is a single-process guarantee for the ordinals** (the scope is in memory) and a durable one
   for the effects (`idempotency_keys` plus a `UNIQUE idempotency_key` on six domain tables). A
   process that dies mid-turn does not get to re-run at all — see defence 1 — which is what keeps
@@ -351,13 +366,17 @@ is told in shopkeeper's terms, not `SQLITE_BUSY`.
 This is hard part #9, and the whole point is that it should be true **by construction** rather than
 by anybody remembering to be careful.
 
-| | Conversation | Durable store knowledge |
-|---|---|---|
-| What | the turn history for a chat | stock, khata, bills, artifacts, **owner preferences** |
-| Where | the CLI's session store, keyed by an id in `agent_sessions` | domain tables in `kirana.db` |
-| Scope | per `chat_id` | per `owner_id`, with a shop-wide `'*'` fallback |
-| Enters context | as history | re-read from SQLite and injected every turn |
-| `/new` | deleted | **untouched** |
+| | Conversation | Durable store knowledge | Recalled notes |
+|---|---|---|---|
+| What | the turn history for a chat | stock, khata, bills, artifacts, **owner preferences** | free text the *model* wrote down on request |
+| Where | the CLI's session store, keyed by an id in `agent_sessions` | domain tables in `kirana.db` | `owner_prefs`, under `note_*` |
+| Scope | per `chat_id` | per `owner_id`, with a shop-wide `'*'` fallback | per `owner_id` |
+| Enters context | as history | re-read from SQLite and injected every turn, as `<store_context source="database">` | re-read the same way, as `<recalled_from_conversation trust="unverified">` |
+| Trusted for | nothing factual | everything; a tool validated it | nothing factual — see below |
+| `/new` | deleted | **untouched** | **untouched** |
+
+The third column is durable like the second and trustworthy like the first, which is why it is a
+column rather than a row in one of the others.
 
 `AgentRuntime.reset_chat` disconnects the live SDK client and runs `DELETE FROM agent_sessions WHERE
 chat_id = ?`. Every other table is unreachable from that method. `test_new_touches_no_durable_table`
@@ -419,6 +438,38 @@ compacted context window, and cannot go stale after `set_preference` — the ver
 it. The demo scenario (set a preference, `/new`, show it still applies) is
 `test_new_clears_the_conversation_and_keeps_everything_else`, and it is also verified against the
 live model in `test_agent_live.py::test_a_preference_set_now_applies_after_new`.
+
+### Recall is a third thing, and it gets its own element
+
+"Remember that Ramesh comes on Fridays" is durable memory too, stored as a `note_*` key in the same
+table. It was being rendered inside `<store_context source="database">`, one line from `shop_gstin`,
+under a heading that says *the owner set these*. That was audit finding M2, and it is a laundering
+problem rather than a storage one: a **price the model invented** in turn 1 came back in turn 9
+wearing the database's authority, surviving `/new` and a restart, indistinguishable from a figure a
+tool had checked.
+
+`ToolContext.prefs()` now excludes `note_*` and `ToolContext.notes()` returns them, and
+`store_context_block` renders them as a **separate element** that is omitted entirely when there are
+none:
+
+```
+<recalled_from_conversation source="agent_notes" trust="unverified">
+notes this agent wrote down when the owner asked it to remember something.
+NOT shop records: never quote a price, GST slab, stock figure, HSN code or
+GSTIN from one — look those up with find_products or get_preferences.
+  note_pickup = Ramesh comes on Fridays
+</recalled_from_conversation>
+```
+
+Different element, different `source`, an explicit `trust`, and a caveat naming every category a
+tool can answer properly. This is the one place in the system where context knowingly repeats
+something unverified back to the model, so it is labelled rather than blended in. The split is
+enforced at the source — `prefs()` cannot return a note — so a renderer that forgets to filter loses
+recall instead of laundering it, which is the safe direction to fail. Three tests:
+`test_a_note_can_never_appear_inside_the_store_context_element`,
+`test_the_recall_element_is_absent_entirely_when_there_are_no_notes`, and one end-to-end through
+`_compose` that was watched failing against the pre-fix renderer, where `note_pickup` sat between
+`alert` and `shop_address` inside the database-attributed block.
 
 ### Owner id is the *user*, chat id is the *room*
 
@@ -588,7 +639,10 @@ matplotlib's font cache (`MPLCONFIGDIR`) — one mount, one backup, one restore.
 
 **Exactly one poller.** Two machines calling `getUpdates` for the same bot fight over the offset and
 both receive every message. The persisted claim would stop the double *effects*, but the owner would
-still see two replies, so `fly.toml` runs a single machine with auto-stop off.
+still see two replies. `fly.toml` declares one process (`app = "python -m kirana"`) and no
+`[http_service]`, so there is no autostop machinery to switch off and nothing scales the worker on
+request volume. **Machine count is not in the file** — it is deploy-time state, so `fly scale count 1`
+belongs in the runbook rather than being assumed from this config.
 
 Single-poller is now load-bearing rather than merely tidy, and it is worth being explicit about why.
 The claim's liveness check (§4) reads "held by an instance id that is not mine" as "that process is
@@ -620,9 +674,9 @@ Stated plainly, because a deployment claim that has not been run is not a claim.
 
 ## 9. Tests
 
-`tests/test_agent_*.py` — 92 deterministic, plus 6 live ones behind `KIRANA_LIVE_TESTS=1`. The whole
-suite was 738 passing when this page was last checked against it; the total moves as the other layers
-land, the 92 is the number this document is responsible for.
+`tests/test_agent_*.py` — 95 deterministic, plus 6 live ones behind `KIRANA_LIVE_TESTS=1`. The whole
+suite was 751 passing when this page was last checked against it; the total moves as the other layers
+land, the 95 is the number this document is responsible for.
 
 The deterministic tests substitute the *model* and keep everything else real. `ScriptedConversation`
 sits exactly where `SdkConversation` sits, passed through the same `conversation_factory` seam, and
@@ -635,7 +689,7 @@ flaky.
 | File | n | Covers |
 |---|---|---|
 | `test_agent_idempotency.py` | 15 | a **reworded** re-run applying nothing; the replay lock; a model-minted key refused; a dead process's redelivery answered; scope lookup by `turn_key` under two concurrent chats and from an older task; restart-survival; in-flight duplicate |
-| `test_agent_memory.py` | 10 | prefs injected every turn; `/new` clears one row and nothing else; prefs survive `/new` and a restart; **`/new` mid-turn is not undone**, and the epoch guard on its own; session persisted and resumed; owner id vs chat id |
+| `test_agent_memory.py` | 13 | prefs injected every turn; `/new` clears one row and nothing else; prefs survive `/new` and a restart; **`/new` mid-turn is not undone**, and the epoch guard on its own; **a `note_*` recall never renders inside the database-attributed element**, and the element vanishes when there are none; session persisted and resumed; owner id vs chat id |
 | `test_agent_billing.py` | 5 | a bill across five messages with an edit; a draft surviving a restart; oversell refusal as a usable sentence; two runtimes racing one shelf |
 | `test_agent_transport.py` | 43 | allow-list; stranger never reaches the model; 4096-character splitting; markdown stripping; **prompt hygiene**; no-intent-router source checks; artifact discovery; crash / timeout / retry |
 | `test_agent_runtime.py` | 19 | every `ClaudeAgentOptions` field that matters; console mode; bootstrap and reseed safety; `--check` reporting the binary that will actually be spawned |

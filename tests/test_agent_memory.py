@@ -309,3 +309,81 @@ def test_store_context_block_is_labelled_as_database_not_conversation():
     assert 'source="database"' in block
     assert "survive a /new chat" in block
     assert "default_payment_mode = upi" in block
+
+
+# ---------------------------------------------------------------------------
+# M2 — recall is durable, but it is not a shop fact
+# ---------------------------------------------------------------------------
+
+
+def store_context_element(block: str) -> str:
+    """Just the ``<store_context>…</store_context>`` element, exclusive of the rest."""
+    start = block.index("<store_context")
+    end = block.index("</store_context>") + len("</store_context>")
+    return block[start:end]
+
+
+def test_a_note_can_never_appear_inside_the_store_context_element():
+    """The finding. ``store_context`` asserts *"the owner set these"* about its
+    contents, a line away from ``shop_gstin``. A ``note_*`` key is free text the
+    model wrote down, so a price it invented in turn 1 would come back in turn 9
+    with the database's authority behind it — durable, laundered, and surviving
+    both ``/new`` and a restart.
+    """
+    block = store_context_block(
+        {"default_payment_mode": "upi"},
+        owner_id="7",
+        notes={"note_prices": "sugar is ₹45/kg", "note_pickup": "Ramesh comes on Fridays"},
+    )
+    settings = store_context_element(block)
+    assert "default_payment_mode = upi" in settings
+    for leaked in ("note_prices", "note_pickup", "sugar is ₹45/kg", "Ramesh"):
+        assert leaked not in settings, f"{leaked!r} is inside the database-attributed element"
+
+    # It is a separate element, with a different source and an explicit trust
+    # level — not a sub-heading inside the first one.
+    recalled = block.split("</store_context>", 1)[1]
+    assert '<recalled_from_conversation source="agent_notes" trust="unverified">' in recalled
+    assert 'source="database"' not in recalled
+    assert "note_pickup = Ramesh comes on Fridays" in recalled
+    assert "note_prices = sugar is ₹45/kg" in recalled
+    assert recalled.rstrip().endswith("</recalled_from_conversation>")
+
+    # And the caveat names the things a tool must be asked for instead.
+    for word in ("price", "GST slab", "stock figure", "HSN", "GSTIN", "find_products"):
+        assert word in recalled
+
+
+def test_the_recall_element_is_absent_entirely_when_there_are_no_notes():
+    """An empty ``<recalled_from_conversation>`` is an invitation to fill it."""
+    for notes in (None, {}):
+        block = store_context_block({"shop_name": "Shree Ganesh"}, owner_id="7", notes=notes)
+        assert "recalled_from_conversation" not in block
+        assert "agent_notes" not in block
+        assert block.rstrip().endswith("</store_context>")
+
+
+async def test_a_note_set_in_one_turn_is_recalled_in_the_next_but_not_as_a_setting(
+        runtime_factory):
+    """End to end through the runtime, because the split has to survive `_compose`."""
+    async def remember_then_report(turn) -> None:
+        if "remember" in turn.message:
+            out = turn.call("set_preference", key="note_pickup",
+                            value="Ramesh comes on Fridays")
+            assert out["ok"], out
+            await turn.say("Noted.")
+            return
+        await turn.say("ok")
+
+    runtime, recorder = runtime_factory(remember_then_report)
+    await runtime.run_turn(chat_id=1, owner_id=7, text="remember Ramesh comes on Fridays",
+                           turn_key="tg:1:1", update_id=1)
+    await runtime.run_turn(chat_id=1, owner_id=7, text="anything?",
+                           turn_key="tg:1:2", update_id=2)
+
+    prompt = recorder.prompts[-1]
+    assert "Ramesh comes on Fridays" in prompt, "the note is recalled at all"
+    assert "note_pickup" not in store_context_element(prompt)
+    assert 'trust="unverified"' in prompt
+    # The settings the owner really did configure are still where they were.
+    assert "default_payment_mode = upi" in store_context_element(prompt)

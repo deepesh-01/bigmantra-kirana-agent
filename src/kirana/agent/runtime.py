@@ -434,18 +434,24 @@ class AgentRuntime:
             log.exception("chat %s: could not deliver %r", result.chat_id, text[:40])
 
     def _compose(self, ctx: ToolContext, owner_id: str, text: str) -> str:
-        """Grounded facts first, the owner's words last and verbatim.
+        """Grounded facts first, recalled notes second, the owner's words last.
 
         The preferences in this block came out of SQLite a millisecond ago. They
         are not something the model was told once and has to keep remembering,
         which is why ``/new`` cannot lose them.
+
+        Notes come out of the same table on the same read and go into a
+        *different* element. ``ctx.prefs()`` already excludes them, so the two
+        cannot be conflated by a mistake here — the worst this method can do is
+        forget to pass them, which loses recall rather than laundering it.
         """
         try:
-            prefs = ctx.prefs()
+            prefs, notes = ctx.prefs(), ctx.notes()
         except Exception:
             log.exception("owner %s: could not read preferences", owner_id)
-            prefs = {}
-        return f"{store_context_block(prefs, owner_id=owner_id)}\n\n{text}"
+            prefs, notes = {}, {}
+        block = store_context_block(prefs, owner_id=owner_id, notes=notes)
+        return f"{block}\n\n{text}"
 
     @staticmethod
     def _absorb(result: TurnResult, outcome: TurnOutcome) -> None:

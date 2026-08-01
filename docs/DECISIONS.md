@@ -1764,3 +1764,56 @@ below therefore ends with what can be claimed, in the narrowest form that surviv
   explicit env var, bundled, `PATH`, the SDK's fallback list — and returns *how* it was found so the
   output is auditable. A test pins bundled-over-`PATH`, so a future SDK reordering fails the build
   rather than silently making the docs wrong again.
+
+### D58. Recalled notes render in their **own element**, with `trust="unverified"`
+
+- **Context.** M2, harness half. The tools layer fenced `note_*` at the source — `ctx.prefs()`
+  excludes them, `ctx.notes()` returns them — which left notes reaching no turn block at all: fail
+  closed, correct as an interim state, and not the end state, because "remember X" should still work.
+  `store_context_block` is the renderer and had to grow the second half.
+- **Alternatives.** (a) Put them back in `<store_context>` under their own sub-heading. (b) A separate
+  element with a different `source` and an explicit trust level. (c) Do not inject them at all; make
+  the model call a tool to read a note. (d) Inject them, but strip anything that looks numeric.
+- **Why (b).** (a) is the finding: whatever is inside `<store_context source="database">` is a line
+  away from `shop_gstin` under a heading that says *the owner set these*, and a sub-heading is not a
+  strong enough signal against that framing — the element's own attributes are what the model reads
+  as provenance. (c) is defensible and was close: it makes recall an explicit act. It loses the thing
+  that makes standing preferences work, which is that they apply without the model having to think of
+  asking. (d) is a filter over free text written by the component we are protecting against, and
+  "looks numeric" is not a category — `"Ramesh's usual is the 5kg"` carries no digits and is still a
+  claim about the catalogue.
+- **The asymmetry that decides it.** A note is durable like a preference and unverified like the
+  conversation. It is neither of the two existing categories, so it gets a third label rather than
+  being filed under whichever is closer. `HARNESS.md` §5 grew a column for the same reason.
+- **The caveat is blunt on purpose.** It names price, GST slab, stock figure, HSN code and GSTIN —
+  every category a tool can answer properly — and names `find_products` and `get_preferences` as the
+  way to get them. This is the only place in the system where context knowingly repeats something
+  unverified back to the model, and a mild label would be worse than none, because it would make the
+  block look considered while leaving the framing problem intact.
+- **Empty means absent.** No notes, no element. An empty `<recalled_from_conversation>` is an
+  invitation to fill it, and the block already has a "none set" idiom for preferences that reads as
+  informative there and as a prompt here.
+- **Fails in the safe direction.** The exclusion is at the source, so the worst `_compose` can do is
+  forget to pass `notes` — which loses recall rather than laundering it. That is the right way round,
+  and it is why the fence is in `ToolContext` rather than in this renderer.
+- **Consequences.** `store_context_block(prefs, *, owner_id, notes=None, now=None)`; `NOTE_CAVEAT` in
+  `agent/prompt.py`; `_compose` reads both. Three tests, one of them watched failing against the
+  pre-fix renderer with `note_pickup` sitting between `alert` and `shop_address`.
+
+### D59. D53's raw-`dispatch` caveat is retired — the fix is now universal
+
+- **Context.** D53 shipped positional keying but could only open a scope from `AgentRuntime`, so
+  anything driving `kirana.tools.dispatch` directly kept D18's fingerprint keying. That was recorded
+  honestly as a documented limit rather than papered over.
+- **What changed.** The tools layer took the proposal in D53's consequences: `ToolContext.begin_turn`
+  — which *is* the turn boundary — closes the previous scope and arms the next, and `dispatch` calls
+  `ensure_turn_scope()` before deriving a key, opening one only if nobody already owns it. The
+  arm/open split exists because `turn_scope` raises on a duplicate key and `AgentRuntime` was already
+  correct; opening eagerly in `begin_turn` would have broken the one caller that did not need fixing.
+- **Verified, not assumed.** The same two-call script that produced `3500 → 7000 → 10500` through raw
+  `dispatch` now produces `3500 → 7000 → IDEMPOTENCY_KEY_REUSED`, matching the harness path exactly.
+- **What is still narrower than it sounds.** The *keying* is universal; the **replay lock** is not,
+  and cannot be — only the transport knows an update is being re-run, so `replay=True` is only ever
+  set by `AgentRuntime`. A caller that sets a `turn_key` and re-runs itself gets stable keys but may
+  still create new effects. `HARNESS.md` §4 says this in place of the retired caveat, because
+  replacing an honest limit with silence would be the same mistake in the other direction.
