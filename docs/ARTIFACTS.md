@@ -326,6 +326,7 @@ the failure mode the seam exists to prevent.
 | 5 | `stock_health.reorder_list` carries only display strings (`"8 packets (70 g each)"`), no `on_hand_base` / `reorder_level_base` | A "how far below reorder" chart is impossible; only the ok/low/out counts are numeric | The slide charts the three counts and lists the reorder items as text |
 | 6 | `top_items[].quantity_display` is a string, and units differ across SKUs | "22% of units" is not computable, and would be meaningless across kg and packets anyway | The revenue-vs-margin share reading is used instead, which is the more useful comparison |
 | 7 | `analysis` has no `treatment` field | The GST slide asserts CGST+SGST from `shop.state_name` | Fine for an intra-state-only shop; would need revisiting alongside Q9 |
+| 8 | `declarations[]` is a fixed list, so *"Prices are inclusive of GST. The tax shown is carved out of the price…"* prints on a wholly exempt bill where there is no tax to carve out | Redundant rather than wrong — the exempt note two lines above says no tax was charged | Printed verbatim. Making the renderer drop a declaration conditionally would be the renderer deciding what an invoice says, which is the tool's job |
 
 None of these blocks a deliverable. (1) and (4) are the two worth fixing.
 

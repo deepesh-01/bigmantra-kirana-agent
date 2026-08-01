@@ -192,6 +192,54 @@ close?** It would pair naturally with `close_day`, and it is the sort of thing
 that should be the owner's habit rather than our surprise.
 
 
+### From the artifacts layer (2026-08-01)
+
+*Numbered Q15+ because the tool-layer block above reuses Q10–Q14; the duplication is worth fixing
+when someone next tidies this file.*
+
+**Q15 — Which copy marking do you expect on a counter sale?**
+Rule 48(1) prescribes triplicate for a supply of goods — ORIGINAL FOR RECIPIENT / DUPLICATE FOR
+TRANSPORTER / TRIPLICATE FOR SUPPLIER. In practice a kirana hands over one slip and the triplicate
+rule bites on consignments moving under a delivery challan. We print a single copy marked
+**ORIGINAL FOR RECIPIENT** on the default template, and all three marks on the branded one, so you
+can see both. **Is one marked copy what you expect for over-the-counter retail?** This is the
+compliance point on the invoice we are least sure of.
+
+**Q16 — Is a printed "Authorised Signatory" block enough, or do you want a real DSC?**
+Rule 46(q) requires a signature or digital signature, with a proviso for a document issued in
+accordance with the IT Act. We print `For <shop> / Authorised Signatory` and state that the invoice
+is computer-generated. **Do you consider that to satisfy the proviso, or should the demo show a
+digitally signed PDF?** Signing is a different build — a key, a certificate and a signature
+appearance — and it would change the "deterministic bytes" property the artifact hashes rely on.
+
+**Q17 — Should the invoice's rate column be tax-inclusive or ex-tax?**
+Our prices are MRP and MRP is inclusive, so the Rate column shows ₹62.00 for Amul Butter while the
+Taxable value column shows ₹55.36. The arithmetic is right and a declaration explains it, but the
+two columns visibly do not multiply out, and a reader who expects an ex-tax rate column will do a
+double-take. The alternative is to print an ex-tax rate (₹55.36 × 1 = ₹55.36) and let the Total
+column carry the MRP. **Which reads better to a shopkeeper's customers?** We chose inclusive because
+that is the number on the packet and the number the customer hands over.
+
+**Q18 — What should the analysis deck do when there is one day of data?**
+A fresh shop's first week has one trading day. We refuse to draw a trend line through one point:
+the chart becomes columns and the deck says *"Only one trading day in this period. There is no trend
+to read."* on the title slide, the sales slide and the method slide. The alternative is to draw the
+line anyway and let the reader judge. **Is honest-and-empty the right default for a demo**, or would
+you rather we widened the default period until there is enough data to plot?
+
+**Q19 — Should regenerating an invoice PDF be allowed at all?**
+Today "send me that bill again" returns the file that was issued, which we think is right — the
+serial is not redrawn and the bytes are identical because the renderer is deterministic. The tool
+also exposes `regenerate=true`, which currently cannot succeed (it collides on the artifact's unique
+key). **Is there a case where the owner should be able to force a rebuild** — a template change, a
+corrected shop address — and if so, should the reissued document be marked as a duplicate?
+
+**Q20 — Margin on the deck: gross, or after the tax you owe?**
+Related to Q3. The deck's "Gross margin" is selling price less tax-inclusive landed cost, and a
+footnote says input tax credit is not modelled. For a shop that *is* claiming ITC, that overstates
+both cost and revenue by the tax inside each. **Do you want the deck to show a net-of-tax margin**,
+which is the number an accountant would use, or the number the owner has in his head?
+
 ## Asked
 
 - (date, question, answer)

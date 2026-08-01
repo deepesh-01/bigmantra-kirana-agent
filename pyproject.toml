@@ -24,6 +24,12 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "ruff>=0.6",
+    # Test-only. tests/test_artifacts_invoice.py extracts the text off the
+    # generated PDF and asserts the GSTIN, the serial, the HSN summary and every
+    # money column against the payload. Without an extractor the invoice tests
+    # could only check that a file appeared, which is the test the brief's
+    # "not screenshots or plain text" line is really about.
+    "pypdf>=5.0",
 ]
 
 [tool.pytest.ini_options]
