@@ -695,7 +695,7 @@ single-row lookup on every turn and a tool can enumerate what the shop knows.
 
 `shop_name`, `shop_legal_name`, `shop_address`, `shop_gstin`, `shop_state_code`,
 `shop_state_name`, `shop_phone`, `invoice_series`, `default_payment_mode`,
-`default_brand_atta`, `round_off_invoice_total`, `low_stock_alert`, `language`.
+`default_brand_atta`, `low_stock_alert`, `language`.
 
 Validation lives in CHECK constraints, not in code that might not run:
 

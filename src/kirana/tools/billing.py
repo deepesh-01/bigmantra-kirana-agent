@@ -35,9 +35,15 @@ from typing import Any
 
 from ..gst import TaxLineInput, TaxTreatment, bp_to_percent_str, compute_bill, treatment_for
 from ..money import amount_in_words, format_paise
-from ..units import Dimension, format_base
 from . import confirm
-from .common import cogs_for, fy_label, parse_money_arg, resolve_qty, stock_card
+from .common import (
+    cogs_for,
+    fy_label,
+    parse_money_arg,
+    resolve_qty,
+    say_qty,
+    stock_card,
+)
 from .context import ToolContext
 from .envelope import RefusalCode, ToolResult, money, ok, refuse
 from .inventory import _retool, _unknown_sku
@@ -355,20 +361,20 @@ def add_bill_lines(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
         # --- advisory stock check (see the module docstring; the guard is at finalize)
         on_hand = product["qty_on_hand_base"]
         if qty_base > on_hand:
-            dim = Dimension(product["dimension"])
             pack = product["pack_qty_base"]
             billable = (on_hand // pack) * pack if pack else on_hand
             return refuse(
                 tool, RefusalCode.INSUFFICIENT_STOCK,
-                f"{product['name']}: only {format_base(on_hand, dim)} in stock, and the "
-                f"line asks for {format_base(qty_base, dim)}.",
+                f"{product['name']}: only {say_qty(product, on_hand)} in stock, and "
+                f"the line asks for "
+                f"{say_qty(product, qty_base, with_pack_size=False)}.",
                 details={
                     "sku_code": product["sku_code"], "name": product["name"],
                     "line_index": index,
-                    "requested_display": format_base(qty_base, dim),
+                    "requested_display": say_qty(product, qty_base),
                     "available_display": stock_card(product)["qty_display"],
                     "max_billable_base": billable,
-                    "max_billable_display": (format_base(billable, dim) if billable
+                    "max_billable_display": (say_qty(product, billable) if billable
                                              else "nothing"),
                 },
                 next_steps=[
@@ -832,15 +838,14 @@ def _oversell_message(conn: sqlite3.Connection, rows: list[sqlite3.Row],
         product = conn.execute("SELECT * FROM products WHERE id=?",
                                (r["product_id"],)).fetchone()
         if r["qty_base"] > product["qty_on_hand_base"]:
-            dim = Dimension(product["dimension"])
             return refuse(
                 "finalize_bill", RefusalCode.OVERSELL_REFUSED,
                 f"{product['name']}: the bill needs "
-                f"{format_base(r['qty_base'], dim)} but only "
-                f"{format_base(product['qty_on_hand_base'], dim)} is in stock. "
-                f"Nothing was invoiced and no stock moved.",
+                f"{say_qty(product, r['qty_base'])} and stock is down to "
+                f"{say_qty(product, product['qty_on_hand_base'], with_pack_size=False)}"
+                f". Nothing was invoiced and no stock moved.",
                 details={"sku_code": product["sku_code"], "name": product["name"],
-                         "required_display": format_base(r["qty_base"], dim),
+                         "required_display": say_qty(product, r["qty_base"]),
                          "available": stock_card(product),
                          "bill_id": bill_id},
                 next_steps=[

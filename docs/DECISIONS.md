@@ -777,3 +777,56 @@ as the choices.
   **with the real list**, so the model can offer the owner something that works.
 - Format validation (GSTIN, state code, payment mode) is *not* duplicated in the
   tool. A validation rule written twice is one that will disagree with itself.
+
+### D28. Stock is described in the unit the product is *sold* in, not its base unit
+
+- **Context.** Found by the coordinator driving the brief's oversell scenario.
+  The refusal read *"Maggi 2-Minute Masala Noodles 70g: only 3.5 kg in stock, and
+  the line asks for 7000 kg."* Base units are grams (D1), and `units.format_base`
+  renders a gram count on its own terms — correct for loose sugar, absurd for a
+  packeted noodle. "7000 kg" for 100000 packets reads like a units bug rather
+  than a stock refusal, in the single sentence most likely to appear in the demo.
+- **Alternatives.** (a) Fix the one call site. (b) Return base units and let the
+  model phrase it. (c) One pack-aware formatter used by every model-facing
+  string.
+- **Why (c).** (a) leaves five other call sites wrong and no reason for the next
+  one to be right. (b) hands unit conversion to the model — the same category of
+  mistake as letting it do money arithmetic, and it would have to know the pack
+  size to do it. (c) reuses `units.format_quantity`, which already produces
+  `"6 packets (70 g each)"` on a bill line, so the shop speaks with one voice.
+- **`say_qty(row, qty, with_pack_size=…)`** in `tools/common.py`. The flag exists
+  because the pack size should be stated **once per sentence**: *"only 50 packets
+  (70 g each) in stock, and the line asks for 100000 packets"*. It also drops the
+  parenthetical from repeated columns in a list. Loose items are untouched — they
+  have no parenthetical, and "50 kg of sugar" was always right.
+- **`format_base` is still correct** for a quantity that is not a stock level: a
+  pack size, a loose remainder, a pricing basis for a loose item. That boundary
+  is written into the docstring so the distinction survives the next edit.
+- **Two more instances fell out of the sweep**, which is the argument for sweeping
+  rather than patching: the grammar (*"only 50 packets **is** on the book"*), and
+  the pricing basis, which said *"Prices are per 70 g"* where a shopkeeper says
+  *"per packet (70 g)"* — now `say_price_basis`, giving `dozen (12 pc)` for eggs.
+- **Consequences.** `TestPackagedGoodsAreNeverDescribedInKilograms` is a *sweep*,
+  not a spot-check: it serialises the output of five tools against a packeted SKU
+  and fails on any gram/kilogram figure that is not the pack size itself. A new
+  tool that reaches for `format_base` on a stock level fails that test.
+
+### D29. `round_off_invoice_total` deleted rather than made to work
+
+- **Context.** Flagged during the tool build: the preference was seeded and
+  exposed, and could never have an effect. `bills` carries
+  `CHECK (total_payable_paise % 100 = 0)`, so a non-rounded invoice total is
+  unrepresentable.
+- **Alternatives.** (a) Relax the CHECK so the key means something. (b) Keep the
+  key and ignore it. (c) Delete the key.
+- **Why (c).** (a) is backwards: whole-rupee invoice totals is a real invariant,
+  and the round-off line exists precisely to guarantee it — weakening a
+  constraint to justify a settings key inverts which one is load-bearing. (b) is
+  worse than having no preference at all: the owner sets it, sees no change, and
+  stops trusting the preferences that *do* work.
+- **Consequences.** Removed from `SEED_PREFS` (with a comment where it was, so it
+  is not re-added), from `KNOWN_PREFS`, and from the seeded-key list in
+  `DOMAIN.md` §8. Setting it now returns `UNKNOWN_PREFERENCE` with the real key
+  list. Q5 already asks BigMantra whether they want invoice-level or
+  tender-level round-off; tender-level is a deliberate schema change if they say
+  so, not a toggle. Arbitrated by the coordinator.

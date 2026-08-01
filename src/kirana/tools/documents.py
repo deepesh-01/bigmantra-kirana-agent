@@ -27,7 +27,7 @@ from typing import Any
 from ..artifacts import RendererNotAvailable, render_analysis_pptx, render_invoice_pdf
 from ..gst import bp_to_percent_str
 from ..money import amount_in_words, format_paise
-from ..units import Dimension, format_base
+from .common import say_qty
 from .context import ToolContext
 from .envelope import RefusalCode, ToolResult, money, ok, refuse
 from .registry import register
@@ -180,9 +180,9 @@ def build_analysis_payload(ctx: ToolContext, conn: sqlite3.Connection,
         " FROM products WHERE is_active=1").fetchone()
     reorder = [{
         "sku_code": r["sku_code"], "name": r["name"],
-        "on_hand_display": format_base(r["qty_on_hand_base"], Dimension(r["dimension"])),
-        "suggested_order_display": format_base(
-            max(0, r["shortfall_base"]), Dimension(r["dimension"])),
+        "on_hand_display": say_qty(r, r["qty_on_hand_base"]),
+        "suggested_order_display": say_qty(r, max(0, r["shortfall_base"]),
+                                           with_pack_size=False),
     } for r in conn.execute("SELECT * FROM v_reorder_suggestions LIMIT 10").fetchall()]
 
     debtors = conn.execute(

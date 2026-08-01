@@ -23,7 +23,7 @@ from typing import Any
 
 from ..gst import bp_to_percent_str
 from ..money import format_paise
-from ..units import BASE_UNIT, Dimension, UnitError, format_base, parse_quantity
+from ..units import BASE_UNIT, Dimension, UnitError, parse_quantity
 from . import confirm
 from .common import (
     cogs_for,
@@ -32,6 +32,8 @@ from .common import (
     parse_slab_arg,
     product_card,
     resolve_qty,
+    say_delta,
+    say_qty,
     stock_card,
 )
 from .context import ToolContext
@@ -122,7 +124,6 @@ def get_stock_ledger(ctx: ToolContext, conn: sqlite3.Connection, *,
     row = product_by_sku(conn, sku_code)
     if row is None:
         return _unknown_sku("get_stock_ledger", conn, sku_code, ctx)
-    dim = Dimension(row["dimension"])
     moves = conn.execute(
         "SELECT m.*, b.invoice_no FROM stock_movements m"
         " LEFT JOIN bills b ON b.id = m.ref_id AND m.ref_type = 'bill'"
@@ -135,9 +136,9 @@ def get_stock_ledger(ctx: ToolContext, conn: sqlite3.Connection, *,
             "id": m["id"],
             "type": m["movement_type"],
             "delta_base": m["delta_base"],
-            "delta_display": ("+" if m["delta_base"] > 0 else "-")
-                             + format_base(abs(m["delta_base"]), dim),
-            "balance_after_display": format_base(m["balance_after_base"], dim),
+            "delta_display": say_delta(row, m["delta_base"], with_pack_size=False),
+            "balance_after_display": say_qty(row, m["balance_after_base"],
+                                             with_pack_size=False),
             "reason": m["reason"],
             "invoice_no": m["invoice_no"],
             "at": m["created_at"],
@@ -171,7 +172,6 @@ def get_low_stock(ctx: ToolContext, conn: sqlite3.Connection, *,
     ).fetchall()
     items = []
     for r in rows:
-        dim = Dimension(r["dimension"])
         pack = r["pack_qty_base"]
         shortfall = max(0, r["shortfall_base"])
         suggested = shortfall
@@ -186,12 +186,16 @@ def get_low_stock(ctx: ToolContext, conn: sqlite3.Connection, *,
             "sku_code": r["sku_code"],
             "name": r["name"],
             "brand": r["brand"],
-            "on_hand_display": format_base(r["qty_on_hand_base"], dim),
-            "reorder_level_display": format_base(r["reorder_level_base"], dim),
-            "shortfall_display": format_base(shortfall, dim) if shortfall else "0",
-            "suggested_order_display": format_base(suggested, dim) if suggested else None,
+            "on_hand_display": say_qty(r, r["qty_on_hand_base"]),
+            "reorder_level_display": say_qty(r, r["reorder_level_base"],
+                                             with_pack_size=False),
+            "shortfall_display": (say_qty(r, shortfall, with_pack_size=False)
+                                  if shortfall else "0"),
+            "suggested_order_display": (say_qty(r, suggested, with_pack_size=False)
+                                        if suggested else None),
             "suggested_order_base": suggested,
-            "sold_last_30_days_display": format_base(sold30, dim),
+            "sold_last_30_days_display": (say_qty(r, sold30, with_pack_size=False)
+                                          if sold30 else "none"),
             "state": "out" if r["qty_on_hand_base"] <= 0 else "low",
             "last_cost": money(r["cost_paise"]),
         })
@@ -693,14 +697,14 @@ def adjust_stock(ctx: ToolContext, conn: sqlite3.Connection, *, sku_code: str,
         delta = rq.qty_base if movement_type == "return_in" else -rq.qty_base
 
     if on_hand + delta < 0:
-        dim = Dimension(row["dimension"])
         return refuse(
             tool, RefusalCode.INSUFFICIENT_STOCK,
-            f"{row['name']}: only {format_base(on_hand, dim)} is on the book, so "
-            f"{format_base(abs(delta), dim)} cannot be written off.",
+            f"{row['name']}: only {say_qty(row, on_hand)} on the book, so "
+            f"{say_qty(row, abs(delta), with_pack_size=False)} cannot be "
+            f"written off.",
             details={"sku_code": row["sku_code"], "on_hand": stock_card(row),
                      "requested_base": abs(delta)},
-            next_steps=[(f"Tell the owner the book shows {format_base(on_hand, dim)} and "
+            next_steps=[(f"Tell the owner the book shows {say_qty(row, on_hand)} and "
                         f"ask how much to write off.")],
         )
 
@@ -717,18 +721,17 @@ def adjust_stock(ctx: ToolContext, conn: sqlite3.Connection, *, sku_code: str,
         valid, why = confirm.verify(confirm_token, confirm.ConfirmKind.STOCK_WRITE_OFF,
                                     payload)
         if not valid:
-            dim = Dimension(row["dimension"])
             return refuse(
                 tool, RefusalCode.STOCK_WRITE_OFF,
-                f"Taking {format_base(abs(delta), dim)} of {row['name']} off the book "
+                f"Taking {say_qty(row, abs(delta))} of {row['name']} off the book "
                 f"destroys stock worth {format_paise(loss)}. That needs the owner's "
                 f"say-so — it is not reversible by editing.",
                 details={
                     "sku_code": row["sku_code"], "name": row["name"],
                     "movement": movement_type,
-                    "quantity_display": format_base(abs(delta), dim),
+                    "quantity_display": say_qty(row, abs(delta)),
                     "on_hand_before": stock_card(row),
-                    "on_hand_after_display": format_base(on_hand + delta, dim),
+                    "on_hand_after_display": say_qty(row, on_hand + delta),
                     "value_at_cost": money(loss),
                     "reason": reason.strip(),
                     "confirm_token": confirm.issue(
@@ -752,12 +755,11 @@ def adjust_stock(ctx: ToolContext, conn: sqlite3.Connection, *, sku_code: str,
          row["id"], write_off_ack, ctx.actor),
     )
     fresh = conn.execute("SELECT * FROM products WHERE id=?", (row["id"],)).fetchone()
-    dim = Dimension(row["dimension"])
     return ok(tool, {
         "sku_code": row["sku_code"],
         "name": row["name"],
         "movement": movement_type,
-        "delta_display": ("+" if delta > 0 else "-") + format_base(abs(delta), dim),
+        "delta_display": say_delta(row, delta),
         "reason": reason.strip(),
         "stock": stock_card(fresh),
         "value_written_off": money(cogs_for(row, abs(delta))) if delta < 0 else None,

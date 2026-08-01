@@ -23,7 +23,7 @@ from typing import Any
 
 from ..gst import bp_to_percent_str
 from ..money import format_paise
-from ..units import Dimension, format_base
+from .common import say_qty
 from .context import ToolContext
 from .envelope import RefusalCode, ToolResult, money, ok, refuse
 from .registry import register
@@ -89,20 +89,22 @@ def _sales_block(conn: sqlite3.Connection, start: str, end: str) -> dict[str, An
 
 def _top_items(conn: sqlite3.Connection, start: str, end: str, limit: int = 5):
     rows = conn.execute(
-        "SELECT bi.sku_code, bi.name_snapshot, p.dimension,"
+        "SELECT bi.sku_code, bi.name_snapshot, p.dimension, p.is_loose,"
+        " p.pack_qty_base, p.display_unit, p.name,"
         " SUM(bi.qty_base) AS qty, SUM(bi.gross_paise) AS gross,"
         " SUM(bi.gross_paise - bi.cogs_paise) AS margin,"
         " COUNT(DISTINCT bi.bill_id) AS bills"
         " FROM bill_items bi JOIN bills b ON b.id=bi.bill_id"
         " JOIN products p ON p.id=bi.product_id"
         " WHERE b.status='finalized' AND b.business_date BETWEEN ? AND ?"
-        " GROUP BY bi.sku_code, bi.name_snapshot, p.dimension"
+        " GROUP BY bi.sku_code, bi.name_snapshot, p.dimension, p.is_loose,"
+        " p.pack_qty_base, p.display_unit, p.name"
         " ORDER BY gross DESC LIMIT ?",
         (start, end, limit),
     ).fetchall()
     return [{
         "sku_code": r["sku_code"], "name": r["name_snapshot"],
-        "quantity_display": format_base(r["qty"], Dimension(r["dimension"])),
+        "quantity_display": say_qty(r, r["qty"]),
         "revenue": money(r["gross"]), "margin": money(r["margin"]),
         "appeared_on_bills": r["bills"],
     } for r in rows]

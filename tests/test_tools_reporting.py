@@ -117,6 +117,26 @@ class TestPreferences:
         finally:
             fresh.close()
 
+    def test_the_dead_round_off_key_is_gone(self, agent, ctx):
+        """A setting that cannot change anything is worse than no setting.
+
+        `bills` has CHECK (total_payable_paise % 100 = 0), so a non-rounded
+        invoice total is unrepresentable and `round_off_invoice_total` could
+        never have had an effect. The owner would set it, see no change, and
+        stop trusting the preferences that do work.
+        """
+        keys = {p["key"] for p in agent.ok("get_preferences")["preferences"]}
+        assert "round_off_invoice_total" not in keys
+        assert ctx.connection().execute(
+            "SELECT COUNT(*) FROM owner_prefs WHERE pref_key='round_off_invoice_total'"
+        ).fetchone()[0] == 0
+
+        r = agent.refusal("set_preference", key="round_off_invoice_total", value="0")
+        assert r["code"] == "UNKNOWN_PREFERENCE"
+        # the keys that DO work are still offered
+        assert {"default_payment_mode", "low_stock_alert"} <= {
+            k["key"] for k in r["details"]["known_keys"]}
+
     def test_an_unknown_key_is_refused_with_the_real_ones(self, agent):
         r = agent.refusal("set_preference", key="favourite_colour", value="blue")
         assert r["code"] == "UNKNOWN_PREFERENCE"

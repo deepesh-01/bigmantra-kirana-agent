@@ -50,7 +50,6 @@ KNOWN_PREFS: dict[str, str] = {
                             "'always assume UPI unless I say cash'.",
     "default_brand_atta": "Which SKU 'atta' means when unqualified. Must be a real "
                           "sku_code. Flagged at lookup time, never applied silently.",
-    "round_off_invoice_total": "Show the round-off line on the invoice. '1' or '0'.",
     "low_stock_alert": "Mention items at or below reorder level after a sale.",
     "language": "Reply language: 'en', 'hi' or 'hinglish'.",
 }
@@ -159,7 +158,7 @@ def set_preference(ctx: ToolContext, conn: sqlite3.Connection, *, key: str,
             )
         value_type = "sku"
         text = product["sku_code"]
-    elif normalized in ("round_off_invoice_total", "low_stock_alert"):
+    elif normalized in ("low_stock_alert",):
         truthy = text.lower() in ("1", "true", "yes", "on", "haan")
         text, value_type = ("1" if truthy else "0"), "bool"
 

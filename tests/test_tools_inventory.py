@@ -243,7 +243,9 @@ class TestAdjustStock:
         r = agent.refusal("adjust_stock", sku_code=sku("maggi"),
                           quantity="100 packets", movement="damage", reason="flood")
         assert r["code"] == "INSUFFICIENT_STOCK"
-        assert "3.5 kg" in r["message"]
+        assert r["message"] == (
+            "Maggi 2-Minute Masala Noodles 70g: only 50 packets (70 g each) on the "
+            "book, so 100 packets cannot be written off.")
 
     def test_a_stocktake_posts_the_difference(self, agent, sku):
         code = sku("sugar")
@@ -269,6 +271,123 @@ class TestAdjustStock:
         assert out["refusal"]["code"] == "INVALID_ARGUMENT"
 
 
+class TestPackagedGoodsAreNeverDescribedInKilograms:
+    """A packeted item must be counted in packets, everywhere the model reads.
+
+    The defect this pins: stock levels were rendered with ``units.format_base``,
+    which is correct for loose goods and wrong for packaged ones. The oversell
+    refusal read *"only 3.5 kg in stock, and the line asks for 7000 kg"* for
+    Maggi — a sentence no shopkeeper would say, in the single refusal most
+    likely to be demonstrated. Loose goods must keep kg/g.
+    """
+
+    def test_no_stock_figure_for_a_packeted_item_is_rendered_in_kilograms(
+            self, agent, sku):
+        """Sweep, not spot-check: no gram/kilo unit may appear against Maggi."""
+        import json
+        import re
+
+        maggi = sku("maggi")
+        agent.turn("tg:7:sweep1")
+        blobs = [
+            json.dumps(agent("find_products", queries=["maggi"]), ensure_ascii=False),
+            json.dumps(agent("get_stock_ledger", sku_code=maggi), ensure_ascii=False),
+            json.dumps(agent("adjust_stock", sku_code=maggi, quantity="500 packets",
+                             movement="damage", reason="flood"), ensure_ascii=False),
+            json.dumps(agent("adjust_stock", sku_code=maggi, quantity="3 packets",
+                             movement="damage", reason="crushed"), ensure_ascii=False),
+        ]
+        agent.turn("tg:7:sweep2")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        blobs.append(json.dumps(
+            agent("add_bill_lines", bill_id=str(bill_id),
+                  lines=[{"sku_code": maggi, "quantity": "100000"}]),
+            ensure_ascii=False))
+
+        # The pack size itself is the one legitimate gram figure: "(70 g each)",
+        # "packet (70 g)" as a pricing basis, and the 70g inside the SKU's name.
+        allowed = re.compile(r"70 g each|packet \(70 g\)|\"70g\"|Noodles 70g|70 g\"")
+        for blob in blobs:
+            for hit in re.finditer(r"[\d.]+\s?(?:kg|g)\b", blob):
+                window = blob[max(0, hit.start() - 12):hit.end() + 12]
+                assert allowed.search(window), (
+                    f"packeted goods described by weight: ...{window}...")
+
+    def test_the_oversell_refusal_reads_like_a_shopkeeper(self, agent, sku):
+        agent.turn("tg:7:os")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        r = agent.refusal("add_bill_lines", bill_id=str(bill_id),
+                          lines=[{"sku_code": sku("maggi"), "quantity": "100000"}])
+        assert r["message"] == (
+            "Maggi 2-Minute Masala Noodles 70g: only 50 packets (70 g each) in stock, "
+            "and the line asks for 100000 packets.")
+        assert r["details"]["requested_display"] == "100000 packets (70 g each)"
+        assert r["details"]["max_billable_display"] == "50 packets (70 g each)"
+
+    def test_the_finalize_oversell_refusal_too(self, agent, sku):
+        maggi = sku("maggi")
+        agent.turn("tg:7:f1")
+        first = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(first),
+                 lines=[{"sku_code": maggi, "quantity": "50"}])
+        agent.turn("tg:7:f2")
+        second = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(second),
+                 lines=[{"sku_code": maggi, "quantity": "50"}])
+        agent.turn("tg:7:f3")
+        agent.ok("finalize_bill", bill_id=str(first), payments=[{"mode": "cash"}])
+        agent.turn("tg:7:f4")
+        r = agent.refusal("finalize_bill", bill_id=str(second),
+                          payments=[{"mode": "cash"}])
+        assert r["message"] == (
+            "Maggi 2-Minute Masala Noodles 70g: the bill needs 50 packets (70 g each) "
+            "and stock is down to 0 packets. Nothing was invoiced and no stock moved.")
+
+    def test_a_loose_item_keeps_kilograms(self, agent, sku):
+        agent.turn("tg:7:loose")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        r = agent.refusal("add_bill_lines", bill_id=str(bill_id),
+                          lines=[{"sku_code": sku("sugar"), "quantity": "200kg"}])
+        assert r["message"] == (
+            "Sugar (loose): only 50 kg in stock, and the line asks for 200 kg.")
+        assert "packet" not in r["message"]
+
+    def test_the_pack_size_is_stated_once_per_sentence_not_twice(self, agent, sku):
+        agent.turn("tg:7:once")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        message = agent.refusal(
+            "add_bill_lines", bill_id=str(bill_id),
+            lines=[{"sku_code": sku("maggi"), "quantity": "999"}])["message"]
+        assert message.count("70 g each") == 1
+
+    def test_the_two_renderings_agree_on_everything_but_the_pack_size(self, agent, ctx):
+        from kirana.tools.common import say_qty
+        row = ctx.connection().execute(
+            "SELECT * FROM products WHERE sku_code='MAGGI-70G'").fetchone()
+        full, short = say_qty(row, 420), say_qty(row, 420, with_pack_size=False)
+        assert full == "6 packets (70 g each)"
+        assert short == "6 packets"
+        assert full.startswith(short)
+
+    def test_the_pricing_basis_names_the_pack_not_its_weight(self, agent):
+        """'Prices are per 70 g' is true and is not how a packet is quoted."""
+        cards = {c["sku_code"]: c for c in agent.ok(
+            "find_products", queries=["maggi", "sugar", "eggs", "amul butter"]
+        )["results"] for c in [c["candidates"][0]]}
+        assert cards["MAGGI-70G"]["priced_per"] == "packet (70 g)"
+        assert cards["AMUL-BUTTER-100G"]["priced_per"] == "pack (100 g)"
+        assert cards["EGGS-DOZEN"]["priced_per"] == "dozen (12 pc)"
+        assert cards["LOOSE-SUGAR"]["priced_per"] == "1 kg", "loose stays per kg"
+
+    def test_singular_and_plural_both_read(self, agent, ctx):
+        from kirana.tools.common import say_qty
+        row = ctx.connection().execute(
+            "SELECT * FROM products WHERE sku_code='MAGGI-70G'").fetchone()
+        assert say_qty(row, 70, with_pack_size=False) == "1 packet"
+        assert say_qty(row, 140, with_pack_size=False) == "2 packets"
+        assert say_qty(row, 0, with_pack_size=False) == "0 packets"
+
+
 class TestLowStock:
     def test_the_reorder_list_suggests_whole_packs(self, agent, sku):
         code = sku("maggi")
@@ -280,5 +399,18 @@ class TestLowStock:
         data = agent.ok("get_low_stock")
         item = next(i for i in data["items"] if i["sku_code"] == "MAGGI-70G")
         assert item["state"] == "low"
-        assert item["on_hand_display"] == "350 g"
+        assert item["on_hand_display"] == "5 packets (70 g each)"
+        assert item["reorder_level_display"] == "15 packets"
         assert item["suggested_order_base"] % 70 == 0
+        assert item["suggested_order_display"] == "10 packets"
+
+    def test_a_loose_item_is_still_reported_in_kilograms(self, agent, sku):
+        code = sku("sugar")
+        token = agent.refusal("adjust_stock", sku_code=code, counted_quantity="5kg",
+                              reason="stocktake")["details"]["confirm_token"]
+        agent.ok("adjust_stock", sku_code=code, counted_quantity="5kg",
+                 reason="stocktake", confirm_token=token)
+        item = next(i for i in agent.ok("get_low_stock")["items"]
+                    if i["sku_code"] == "LOOSE-SUGAR")
+        assert item["on_hand_display"] == "5 kg"
+        assert item["reorder_level_display"] == "10 kg"

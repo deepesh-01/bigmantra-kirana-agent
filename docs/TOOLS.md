@@ -248,6 +248,14 @@ Refusal codes are listed per tool. Every refusal carries `code`, a plain
 the model. A test asserts no refusal path reachable by the suite has empty
 `next_steps`.
 
+**Quantities are rendered in the unit the product is sold in**, never in the base
+unit. A packeted item is counted in packets — *"only 50 packets (70 g each) in
+stock, and the line asks for 100000 packets"* — and a loose item in kg or g.
+`say_qty()` is the single formatter; `format_base` survives only for things that
+are not stock levels (a pack size, a pricing basis, a loose remainder). See D28:
+this was a real defect, found by driving the oversell scenario by hand, and the
+regression test is a sweep rather than a spot-check.
+
 ### inventory
 
 #### `find_products`
@@ -499,7 +507,10 @@ is what makes them survive `/new`. A per-user row shadows the shop-wide `'*'`
 default.
 
 `set_preference` refuses `UNKNOWN_PREFERENCE` and returns the real key list with
-what each one does. The namespace is closed on purpose, with two openings:
+what each one does. The list is short because a preference that cannot change
+anything is worse than none: `round_off_invoice_total` was seeded and exposed
+until we noticed `bills` has `CHECK (total_payable_paise % 100 = 0)`, making a
+non-rounded total unrepresentable. It is deleted rather than enabled — see D29. The namespace is closed on purpose, with two openings:
 `default_brand_<word>` (the value must resolve to a real SKU — refused with
 candidates otherwise) and `note_<word>` for free text under 500 characters.
 Without that boundary the model would turn the preferences table into a
@@ -564,6 +575,9 @@ format — if that trade ever changes they work unmodified with the built-in
 | async tools on a thread pool | multiplies connections to hide latency that does not exist; `BEGIN IMMEDIATE` is per connection |
 | `db.get_connection()` for the tool layer | it ignores its `path` argument after the first call per thread |
 | plain attributes for `turn_key` | two concurrent turns on one context would swap keys |
+| `format_base` for stock levels | renders packets as kilograms: "only 3.5 kg of Maggi" (D28) |
+| letting the model convert base units to packets | unit conversion in the model is the same mistake as money arithmetic |
+| relaxing `total_payable_paise % 100 = 0` to make a preference meaningful | inverts which one is load-bearing (D29) |
 
 ---
 

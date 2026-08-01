@@ -30,6 +30,7 @@ from ..units import (
     ResolvedQuantity,
     UnitError,
     format_base,
+    format_quantity,
     resolve_quantity,
 )
 from .envelope import RefusalCode, ToolResult, money, refuse
@@ -42,6 +43,9 @@ __all__ = [
     "parse_money_arg",
     "product_card",
     "resolve_qty",
+    "say_delta",
+    "say_price_basis",
+    "say_qty",
     "spec_of",
     "stock_card",
     "translate_db_error",
@@ -167,6 +171,88 @@ def resolve_qty(row: sqlite3.Row, quantity: str) -> ResolvedQuantity | ToolResul
         )
 
 
+def _unit_spec(row: Any) -> ProductUnitSpec:
+    """A :class:`ProductUnitSpec` from any row that carries the unit columns.
+
+    Tolerant of views (``v_reorder_suggestions``, the ``v_sku_sales`` join)
+    which do not select every column of ``products``.
+    """
+    keys = row.keys() if hasattr(row, "keys") else row
+    pack = row["pack_qty_base"] if "pack_qty_base" in keys else None
+    return ProductUnitSpec(
+        dimension=Dimension(row["dimension"]),
+        is_loose=bool(row["is_loose"]) if "is_loose" in keys else pack is None,
+        pack_qty_base=pack,
+        display_unit=row["display_unit"] if "display_unit" in keys else "",
+        # not read by format_quantity; any positive value satisfies the dataclass
+        price_basis_base_qty=pack or 1000,
+        name=row["name"] if "name" in keys else "",
+    )
+
+
+def say_qty(row: Any, qty_base: int, *, with_pack_size: bool = True) -> str:
+    """A quantity in the words the owner uses for *this* product.
+
+    **Use this, not** :func:`kirana.units.format_base`, in anything the model
+    will read back to a shopkeeper. ``format_base`` renders a base-unit integer
+    on its own terms, which is right for a loose item and wrong for a packaged
+    one: 50 packets of Maggi is 3500 g, and "3.5 kg of Maggi" is not a sentence
+    anyone in a kirana has ever said. Worse, a request for 100000 packets came
+    back as "7000 kg", which reads like a units bug rather than a stock refusal.
+    The oversell refusal is the most likely single sentence to be read out in a
+    demo, so it has to be the sentence a shopkeeper would use.
+
+    :func:`kirana.units.format_quantity` already knows the difference — it is
+    what produces ``"6 packets (70 g each)"`` on a bill line. This wrapper makes
+    it reachable from any row, and adds the one thing a bill line never needs:
+
+    ``with_pack_size=False`` drops the ``(70 g each)`` parenthetical. Use it for
+    the **second and later** mentions of the same product in one sentence, and
+    for repeated columns in a list — "only 50 packets (70 g each) in stock, and
+    the line asks for 100000 packets" reads; saying the pack size twice does
+    not. Loose quantities are unaffected: there is no parenthetical to drop.
+
+    ``format_base`` remains correct for a quantity that is *not* a stock level:
+    a pack size ("70 g each"), a pricing basis ("per 1 kg"), a loose remainder.
+    """
+    spec = _unit_spec(row)
+    if with_pack_size or spec.is_loose or not spec.pack_qty_base:
+        return format_quantity(qty_base, spec)
+    # Same pluralisation as units.format_quantity, without the pack size.
+    packs, remainder = divmod(qty_base, spec.pack_qty_base)
+    noun = spec.display_unit or "packet"
+    text = f"{packs} {noun}" + ("s" if packs != 1 and not noun.endswith("s") else "")
+    if remainder:
+        text += f" + {format_base(remainder, spec.dimension)} loose"
+    return text
+
+
+def say_price_basis(row: Any) -> str:
+    """What one unit of price buys, in the owner's words.
+
+    ``price_basis_base_qty`` is a base-unit integer, so rendering it with
+    ``format_base`` gives "Prices are per 70 g" for Maggi — true, and not how
+    anyone quotes a packet. For a packaged item the basis *is* the pack, so name
+    the pack and put the weight in brackets: "per packet (70 g)", "per dozen
+    (12 pc)". Loose items are already right: "per 1 kg".
+    """
+    spec = _unit_spec(row)
+    keys = row.keys() if hasattr(row, "keys") else row
+    basis = row["price_basis_base_qty"] if "price_basis_base_qty" in keys else None
+    if basis is None:
+        basis = spec.pack_qty_base or 1000
+    if not spec.is_loose and spec.pack_qty_base and basis == spec.pack_qty_base:
+        noun = spec.display_unit or "packet"
+        return f"{noun} ({format_base(basis, spec.dimension)})"
+    return format_base(basis, spec.dimension)
+
+
+def say_delta(row: Any, delta_base: int, *, with_pack_size: bool = True) -> str:
+    """A signed movement, pack-aware. ``'-3 packets (70 g each)'``."""
+    return ("+" if delta_base > 0 else "-") + say_qty(
+        row, abs(delta_base), with_pack_size=with_pack_size)
+
+
 def cogs_for(row: sqlite3.Row, qty_base: int) -> int:
     """Landed cost of the quantity sold, on the same basis as the price.
 
@@ -200,7 +286,7 @@ def product_card(row: sqlite3.Row) -> dict[str, Any]:
         "is_loose": bool(row["is_loose"]),
         "sold_by": row["display_unit"],
         "pack_size_display": format_base(pack, dimension) if pack else None,
-        "priced_per": format_base(row["price_basis_base_qty"], dimension),
+        "priced_per": say_price_basis(row),
         "cost": money(row["cost_paise"]),
         "mrp": money(row["mrp_paise"]),
         "sell_price": money(row["sell_price_paise"]),
@@ -208,7 +294,7 @@ def product_card(row: sqlite3.Row) -> dict[str, Any]:
         "stock": stock_card(row),
         "is_active": bool(row["is_active"]),
         "_note": (
-            "Prices are per " + format_base(row["price_basis_base_qty"], dimension)
+            "Prices are per " + say_price_basis(row)
             + ". MRP is tax-inclusive; the GST shown is inside it, not added to it."
         ),
         "_on_hand_base": on_hand,
@@ -228,16 +314,13 @@ def stock_card(row: sqlite3.Row) -> dict[str, Any]:
         state = "ok"
     card = {
         "qty_base": on_hand,
-        "qty_display": format_base(on_hand, dimension),
+        "qty_display": say_qty(row, on_hand),
         "reorder_level_base": reorder,
-        "reorder_level_display": format_base(reorder, dimension),
+        "reorder_level_display": say_qty(row, reorder) if reorder else "0",
         "state": state,
     }
     if pack:
         card["packs_on_hand"] = on_hand // pack
-        card["qty_display"] = f"{on_hand // pack} {row['display_unit']}" + (
-            "" if on_hand // pack == 1 else "s"
-        ) + f" ({format_base(pack, dimension)} each)"
         if on_hand % pack:
             card["loose_remainder_display"] = format_base(on_hand % pack, dimension)
     return card

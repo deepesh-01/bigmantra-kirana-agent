@@ -488,8 +488,11 @@ SEED_PREFS: tuple[tuple[str, str, str, str], ...] = (
      "Assumed tender when the owner does not say. 'always assume UPI unless I say cash'."),
     ("default_brand_atta", "AASH-ATTA-5KG", "sku",
      "Which product 'atta' means when unqualified. Set by 'default atta = Aashirvaad 5kg'."),
-    ("round_off_invoice_total", "1", "bool",
-     "Round the invoice grand total to the nearest rupee and show the round-off line."),
+    # No `round_off_invoice_total`: `bills` has CHECK (total_payable_paise % 100 = 0),
+    # so a non-rounded invoice total is unrepresentable and the key could never do
+    # anything. A setting that silently does nothing teaches the owner not to trust
+    # the others. Tender-level round-off is Q5 for BigMantra; if they want it, that
+    # is a deliberate schema change, not a preference.
     ("low_stock_alert", "1", "bool", "Mention items at or below reorder level after a sale."),
     ("language", "en", "string", "Reply language. 'en' | 'hi' | 'hinglish'."),
 )
