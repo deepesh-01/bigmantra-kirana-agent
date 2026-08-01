@@ -5,7 +5,83 @@ So these are graded. Ask sharp ones that show domain thinking, not clarification
 
 ## Open
 
-- (add as they arise)
+### From the domain model (2026-08-01)
+
+**Q1 — Which GST rate regime should the seed data reflect?**
+The brief says "packaged staples 5%, FMCG like chocolates/soaps 12–18%", which
+describes the pre-22-September-2025 slabs. The rationalisation that took effect on
+that date moved several of the named SKUs down — butter, biscuits and
+detergents/soaps in particular. We have seeded to the brief's stated regime
+(Amul Butter 12%, Parle-G 18%, Surf Excel 18%) and made the slab a per-SKU column
+snapshotted onto each bill line, so a revision is one UPDATE and does not rewrite
+history. **Should the demo show the current statutory rates instead?** Getting this
+wrong in either direction looks like carelessness, so we would rather ask.
+
+**Q2 — Is the shop a regular GST registrant or under the composition scheme?**
+It changes the output materially. A composition dealer (turnover under ₹1.5 cr,
+1% for a trader) **cannot collect GST from customers, cannot issue a tax invoice,
+and must issue a *bill of supply* carrying the words "composition taxable person,
+not eligible to collect tax on supplies"**. If the shop is under composition, the
+PDF we generate should be a bill of supply with no CGST/SGST columns at all, and
+"GST collected" on the analysis deck becomes "GST payable out of turnover". We
+have built for a regular registrant issuing tax invoices, which we think matches
+the brief's "a bill must show the tax breakup".
+
+**Q3 — Does the shop claim input tax credit?**
+This decides what "cost price" means, and therefore every margin number on the
+analysis deck. We have taken the owner's "cost ₹12" at face value as
+**tax-inclusive landed cost**, so margin = selling price − cost, both inclusive.
+A dealer claiming ITC would want cost net of GST compared against the taxable
+value, which produces different margins on the same transactions. Which one do you
+want the deck to show?
+
+**Q4 — Should a loose, exempt sale carry an HSN code on the printed bill?**
+Rule 46 requires HSN on a tax invoice, and the 4-digit requirement applies below
+₹5 cr turnover — but for a wholly exempt supply (loose rice, loose dal, salt) many
+kirana bills print nothing at all, and strictly the document should then be a bill
+of supply rather than a tax invoice. We store an HSN for every SKU including the
+exempt ones, and currently print it. **Should a bill that is entirely 0%-rated be
+issued as a bill of supply instead of a tax invoice?** In this catalogue that is a
+realistic case: "5 kg rice and 2 packets of salt" is a completely zero-rated bill.
+
+**Q5 — Round-off: on the invoice, or in the tender?**
+We round the invoice grand total to the nearest rupee and carry the difference as
+an explicit round-off line in [−₹0.49, +₹0.50], which is what a printed Indian
+invoice does and keeps the tax figures untouched. The alternative some POS systems
+use is to leave the invoice exact to the paisa and round only the cash tendered,
+which keeps GSTR-1 clean but makes the printed total disagree with what was paid.
+**Which behaviour do you expect to see in the demo?** Relatedly: should the
+round-off apply to UPI/card tenders at all, where the exact paisa *can* be
+collected?
+
+**Q6 — What should happen to stock and to the khata when a finalized bill is voided?**
+Our schema allows `finalized → void` and keeps the invoice number allocated (GST
+requires the serial to remain accounted for). But a void needs to write reversing
+stock movements, and if the bill was on credit, a reversing khata entry. **Is a
+void the right model, or do you expect a credit note (which is what the law
+actually contemplates for a supply already reported)?** A credit note is a separate
+document with its own serial series, which is a bigger build.
+
+**Q7 — Weighing tolerance on loose items.**
+We hold loose stock in grams and refuse quantities that do not land on a whole
+gram. Real counter scales read in 5 g steps and real sacks lose a little to
+spillage and moisture, so the ledger and the physical sack *will* diverge over a
+month. We model corrections as explicit `adjustment` movements with a mandatory
+reason. **Do you want a periodic stocktake/reconciliation flow in scope, or is a
+manual adjustment enough for this exercise?**
+
+**Q8 — Multiple simultaneous draft bills.**
+The brief's concurrency requirement implies two bills can be in flight. We allow
+any number of open drafts per owner rather than constraining to one, which means
+"add 2 more Maggi" is ambiguous if two drafts are open and the agent has to ask
+which. **Is a single open draft per chat the expected model?** One draft would make
+the flow simpler but would break the two-concurrent-bills scenario.
+
+**Q9 — Is there ever an inter-state sale?**
+We have modelled CGST/SGST *and* IGST columns with a `place_of_supply` on the bill,
+because a kirana occasionally bills a customer registered in another state and
+retrofitting IGST later would reshape the schema. The task is intra-state only, so
+this is dead code today. **Worth demonstrating, or noise?**
 
 ## Asked
 
