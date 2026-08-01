@@ -8,6 +8,7 @@ document that explains it. Everything asserted here is a property of the
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -205,6 +206,109 @@ class TestSkillFiles:
         assert any(code in body for code in
                    ("INSUFFICIENT_STOCK", "BELOW_COST", "UNKNOWN_CUSTOMER",
                     "NEGATIVE_MARGIN", "KHATA_NO_BALANCE"))
+
+
+class TestSkillFilesCarryNoCatalogueFacts:
+    """M1. A skill body is prompt content delivered through a *tool result*.
+
+    ``read_skill`` returns it as a tool result, and the system prompt's rule is
+    "if you have not seen it in a tool result this turn, you do not know it". So
+    a price written into a playbook is a price the model is licensed to quote
+    without ever calling ``find_products``.
+
+    The audit found four such facts in `kirana-billing` alone — Aashirvaad 5 kg
+    at 5% and ₹285, loose atta at 0% and ₹42/kg — every one of them an exact
+    match for the seed. All four were *correct on the day they were written*,
+    which is the whole problem: the day the owner changes a price the playbook
+    becomes confidently wrong and nothing fails. The brief's words are "never
+    invent a product, price or GST slab", and a stale fact is an invented one.
+
+    So the rule is not "no numbers in skill files" — a ₹412 bill total in a
+    worked dialogue is obviously an example and teaches the shape of a reply.
+    The rule is **no money figure or slab percentage on the same line as the
+    name of something this shop actually stocks**, because that combination is
+    indistinguishable from a claim about the catalogue.
+    """
+
+    #: Money (``₹285``, ``Rs 42``) or a GST slab (``5%``, ``0 %``). Deliberately
+    #: does not match ``<mrp>`` or ``₹<its price>`` — placeholders are the fix,
+    #: so they must not trip the guard.
+    FIGURE = re.compile(r"₹\s*\d|\bRs\.?\s*\d|\b\d{1,2}(?:\.\d+)?\s*%")
+
+    @staticmethod
+    def catalogue_nouns() -> set[str]:
+        """Every word this shop's catalogue answers to, from the seed itself.
+
+        Built from ``SEED_PRODUCTS`` rather than hard-coded, so adding a SKU
+        widens the guard automatically and the test cannot drift away from what
+        the shop actually sells.
+        """
+        from kirana.seed import SEED_PRODUCTS, normalize_name
+
+        nouns: set[str] = set()
+        for product in SEED_PRODUCTS:
+            for phrase in (product.name, product.brand or "", *product.aliases):
+                for word in normalize_name(phrase).split():
+                    # single letters and pure numbers are not nouns; '5kg'
+                    # normalises to '5 kg' and would match every pack size
+                    if len(word) > 2 and not word.isdigit():
+                        nouns.add(word)
+        # Words that are ordinary English as well as catalogue words. Keeping
+        # them in would make the guard fire on sentences like "the price the
+        # tool returned" and teach people to weaken it.
+        return nouns - {"fresh", "farm", "loose", "original", "total", "easy",
+                        "wash", "whole", "toned", "refined", "instant", "masala",
+                        "minute", "iodised", "glucose", "powder", "detergent",
+                        "chocolate", "sunlite", "sunflower"}
+
+    def test_no_price_or_slab_sits_next_to_a_product_this_shop_stocks(self):
+        nouns = self.catalogue_nouns()
+        offences: list[str] = []
+        for skill in load_skills():
+            for lineno, line in enumerate(skill.body.splitlines(), start=1):
+                if not self.FIGURE.search(line):
+                    continue
+                words = set(re.findall(r"[a-z0-9]+", line.lower()))
+                hits = sorted(words & nouns)
+                if hits:
+                    offences.append(f"{skill.name}:{lineno} {hits} :: {line.strip()}")
+        assert not offences, (
+            "a skill file states a price or a GST slab beside a real catalogue "
+            "item. Replace the number with the behaviour — 'the price the tool "
+            "returned', '<sell_price>' — because this file is prompt content and "
+            "the model will quote it instead of calling find_products:\n"
+            + "\n".join(offences))
+
+    def test_the_four_facts_the_audit_found_are_gone(self):
+        """Named explicitly, so a revert is loud rather than quiet."""
+        bodies = "\n".join(s.body for s in load_skills())
+        for fact in ("₹285", "₹42 a kilo", "5% GST, ₹285", "0% GST, ₹42"):
+            assert fact not in bodies, f"{fact!r} is back in a skill file"
+
+    def test_a_distinctive_seeded_price_does_not_appear_anywhere_in_the_playbooks(self):
+        """The cross-line case the adjacency test cannot see.
+
+        ``> Which atta — Aashirvaad 5 kg at ₹285,`` and the price would be two
+        lines apart in a wrapped paragraph, so line-by-line adjacency is not
+        enough on its own.
+
+        Restricted to MRPs of ₹100 and up on purpose. A two-digit figure like
+        ₹28 is indistinguishable from a plausible example total ("₹28 for two
+        packets") and banning those outright would fire on honest worked
+        dialogue, which teaches the next person to weaken the guard instead of
+        obeying it. Three-digit shelf prices are where a number stops looking
+        like an example and starts looking like a price list.
+        """
+        from kirana.money import format_paise
+        from kirana.seed import SEED_PRODUCTS
+
+        bodies = "\n".join(s.body for s in load_skills())
+        distinctive = {format_paise(p.mrp_paise).replace(".00", "")
+                       for p in SEED_PRODUCTS if p.mrp_paise >= 10_000}
+        # (?![\d.]) so ₹30 does not match inside "₹300"
+        found = sorted(v for v in distinctive
+                       if re.search(re.escape(v) + r"(?![\d.])", bodies))
+        assert not found, f"seeded catalogue prices appear in a playbook: {found}"
 
 
 class TestDocsMatchTheCode:

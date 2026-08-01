@@ -403,6 +403,44 @@ _DB_RULES: tuple[tuple[str, RefusalCode, str, tuple[str, ...]], ...] = (
      ("That product is already on the bill. Setting a new quantity replaces the "
      "line rather than adding a second one."),
      ("Re-call add_bill_lines with mode 'set' for that SKU.",)),
+    # --- owner_prefs format validation.
+    # SQLite reports the *text of the failing CHECK expression*, not just the
+    # table name, so these are the schema's own words matched back to the rule
+    # they encode. Without them a malformed GSTIN reached the model as the
+    # generic "the store's books refused that change", which docs/TOOLS.md
+    # claimed was translated and was not.
+    (r"pref_key <> 'shop_gstin'",
+     RefusalCode.INVALID_ARGUMENT,
+     ("That is not a well-formed GSTIN, so the database would not store it. A GSTIN "
+     "is 15 characters: two state digits, a ten-character PAN, an entity digit, the "
+     "letter Z, and a checksum character — e.g. 27AAAAA0000A1Z5. An invoice carrying "
+     "a malformed one is not a valid tax invoice, which is why this is refused rather "
+     "than saved."),
+     ("Read the GSTIN back to the owner character by character and ask them to "
+      "confirm it.",
+      "Do not pad, reformat or guess at the missing characters.")),
+    (r"pref_key <> 'shop_state_code'",
+     RefusalCode.INVALID_ARGUMENT,
+     ("A GST state code is exactly two digits (27 = Maharashtra, 29 = Karnataka, "
+     "07 = Delhi). It decides CGST+SGST versus IGST on every invoice, so the database "
+     "will not store anything else."),
+     ("Ask the owner which state the shop is registered in and use its two-digit code.",
+      "It should match the first two characters of the shop's GSTIN.")),
+    (r"pref_key <> 'default_payment_mode'",
+     RefusalCode.INVALID_ARGUMENT,
+     "The default tender must be one of cash, upi, card or khata.",
+     ("Ask the owner which of those four they meant.",)),
+    (r"pref_key = lower\(pref_key\)",
+     RefusalCode.INVALID_ARGUMENT,
+     "A preference key must be lower case and cannot be blank.",
+     ("Re-send the same setting with a lower-case key.",)),
+    (r"that preference names a sku_code that does not exist",
+     RefusalCode.UNKNOWN_PRODUCT,
+     ("That preference is supposed to point at a product and the sku_code it names is "
+     "not in the catalogue, so the default would silently do nothing every time the "
+     "owner used the word."),
+     ("Resolve the product with find_products and set the preference to its exact "
+      "sku_code.",)),
     (r"sell_price_paise <= mrp_paise|unit_price_paise <= mrp_paise_snapshot",
      RefusalCode.ABOVE_MRP,
      ("The selling price would be above MRP. Selling above MRP is an offence under "

@@ -312,7 +312,8 @@ def receive_stock(ctx: ToolContext, conn: sqlite3.Connection, *,
             payload = {"sku_code": row["sku_code"], "cost_paise": cost,
                        "sell_price_paise": sell}
             valid, why = confirm.verify(line.get("confirm_token"),
-                                        confirm.ConfirmKind.NEGATIVE_MARGIN, payload)
+                                        confirm.ConfirmKind.NEGATIVE_MARGIN, payload,
+                                        conn=conn, turn_key=ctx.turn_key)
             if not valid:
                 return refuse(
                     tool, RefusalCode.NEGATIVE_MARGIN,
@@ -323,13 +324,16 @@ def receive_stock(ctx: ToolContext, conn: sqlite3.Connection, *,
                         "sku_code": sku, "cost": money(cost), "sell_price": money(sell),
                         "loss_per_unit": money(cost - sell),
                         "confirm_token": confirm.issue(
-                            confirm.ConfirmKind.NEGATIVE_MARGIN, payload),
+                            confirm.ConfirmKind.NEGATIVE_MARGIN, payload,
+                            conn=conn, turn_key=ctx.turn_key, actor=ctx.actor),
                         "token_check": why,
                     },
                     next_steps=[
                         ("Read the cost and the price back to the owner and ask whether "
                         "that is really intended."),
-                        "If yes, call receive_stock again with confirm_token on that line.",
+                        ("Send nothing else this turn. When the owner answers, call "
+                        "receive_stock again with confirm_token on that line — the "
+                        "token is single-use and will not work in this same message."),
                     ],
                 )
 
@@ -714,12 +718,15 @@ def adjust_stock(ctx: ToolContext, conn: sqlite3.Connection, *, sku_code: str,
         # outbound non-sale movement unless write_off_ack = 1, and the flag is
         # only reachable through a token this tool issued in a refusal the owner
         # has seen. See kirana.tools.confirm for why a plain boolean is not
-        # enough.
+        # enough — and why the token is a single-use nonce rather than a bare
+        # MAC. This is the one destructive, non-idempotent act in the system:
+        # calling it twice posts two movements, so a replayable authorisation
+        # here destroys stock, which is exactly what audit finding C2 was.
         loss = cogs_for(row, abs(delta))
         payload = {"sku_code": row["sku_code"], "delta_base": delta,
                    "movement": movement_type, "loss_paise": loss}
         valid, why = confirm.verify(confirm_token, confirm.ConfirmKind.STOCK_WRITE_OFF,
-                                    payload)
+                                    payload, conn=conn, turn_key=ctx.turn_key)
         if not valid:
             return refuse(
                 tool, RefusalCode.STOCK_WRITE_OFF,
@@ -735,14 +742,17 @@ def adjust_stock(ctx: ToolContext, conn: sqlite3.Connection, *, sku_code: str,
                     "value_at_cost": money(loss),
                     "reason": reason.strip(),
                     "confirm_token": confirm.issue(
-                        confirm.ConfirmKind.STOCK_WRITE_OFF, payload),
+                        confirm.ConfirmKind.STOCK_WRITE_OFF, payload,
+                        conn=conn, turn_key=ctx.turn_key, actor=ctx.actor),
                     "token_check": why,
                 },
                 next_steps=[
                     ("Put the quantity and its cost value to the owner and ask them to "
-                    "confirm the write-off."),
-                    ("Only if they confirm, call adjust_stock again with the same "
-                    "arguments plus confirm_token."),
+                    "confirm the write-off. End your turn there — do not call this "
+                    "tool again in the same message."),
+                    ("Only after they answer, call adjust_stock again with the same "
+                    "arguments plus confirm_token. The token authorises exactly one "
+                    "write-off; a second one needs a second question."),
                 ],
             )
         write_off_ack = 1

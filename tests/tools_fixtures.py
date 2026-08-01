@@ -50,6 +50,25 @@ class Agent:
         assert not out["ok"], f"{tool} unexpectedly succeeded: {out.get('data')}"
         return out["refusal"]
 
+    def handshake(self, tool: str, **args: Any) -> dict[str, Any]:
+        """Drive a confirmation the way the transport does: refuse, ask, answer.
+
+        The first call is expected to refuse with a ``confirm_token``. Then a
+        **new turn** starts, because the owner's answer arrives as a fresh
+        Telegram update, and the same call is repeated with the token.
+
+        The new turn is not decoration. ``kirana.tools.confirm`` refuses a token
+        redeemed in the turn that issued it, so a test that skipped this step
+        would be asserting the behaviour the model must not be able to perform.
+        Only for tools that take ``confirm_token`` at the top level; the
+        per-line ones (``add_bill_lines``, ``receive_stock``) are driven by hand.
+        """
+        refusal = self(tool, **args)
+        assert not refusal["ok"], f"{tool} did not ask for confirmation"
+        token = refusal["refusal"]["details"]["confirm_token"]
+        self.turn(f"{self.ctx.turn_key}~owner-said-yes")
+        return self.ok(tool, confirm_token=token, **args)
+
 
 def build_db(path: Path) -> None:
     from kirana.db import connect

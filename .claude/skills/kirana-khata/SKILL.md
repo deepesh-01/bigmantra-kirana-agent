@@ -67,6 +67,14 @@ Finalizing a khata sale that would take a customer past their limit is refused
 with `CREDIT_LIMIT`. Quote the current balance and the limit and ask. Do not
 pre-emptively send the token.
 
+## What a confirm_token is, on this page and everywhere else
+
+Ask the owner, **end your turn**, and send the token back on their next message.
+The tools do not rely on you doing that: a token is single use, and one sent
+back in the same message it was issued in is refused with `token_check` saying
+the owner has not answered yet. So there is no shortcut, and trying one just
+costs a round trip.
+
 ## Reading the book back
 
 `find_customers` with no query lists everyone who owes money, biggest first, with

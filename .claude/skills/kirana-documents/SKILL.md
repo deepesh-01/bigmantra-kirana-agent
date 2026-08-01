@@ -17,8 +17,9 @@ description: Producing the GST invoice PDF and the PPTX analysis deck, resolving
   so and offer to finalize first.
 
 Calling it twice returns the file that already exists rather than making a
-second copy. `list_artifacts` shows what has been generated — check it before
-regenerating anything.
+second copy — the result says `reused_existing`. That is deliberate: an invoice
+is a legal document with a serial, and the one the customer already holds is the
+one to send again. `list_artifacts` is the lookup for "send me that bill again".
 
 ### `regenerate`
 
@@ -40,6 +41,12 @@ they mean.
 `date_to` if the owner named a period. The result carries the headline figures
 and a short list of insights — quote those in the chat as well as sending the
 file, so the owner gets the answer without opening it.
+
+Asking twice for the same period is normal and is not an error. A deck is a
+report over a window whose data keeps moving, so it is rebuilt from the ledger
+as it stands now and the result says `replaced_previous`. Mention that the
+figures are current. Unlike an invoice there is nothing to preserve: the old
+deck was never a document anybody was issued.
 
 ## When a renderer is not available
 

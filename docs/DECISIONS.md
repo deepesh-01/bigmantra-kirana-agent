@@ -549,7 +549,43 @@ Full write-up in `docs/TOOLS.md`. These are the calls, compressed. 27 tools in
 7 skills; the surface is the graded artifact, so the alternatives matter as much
 as the choices.
 
-### D14. Tool granularity: **one meaningful state change, or one meaningful question**
+> **Numbering — moved to a reserved band, 2026-08-01, after audit #2.**
+>
+> This block was originally D14–D29, which collided head-on with the domain
+> layer's second pass (also D14–D23). Both `schema.sql:680` and `DOMAIN.md:474`
+> cited "D16" while two different D16s existed, so a reviewer following the
+> reference had no way to land in the right place — in a document whose entire
+> purpose is that the reasoning can be followed.
+>
+> The tool layer is the block that moved, because the domain numbers are cited
+> from outside this file and these were not.
+>
+> It moved to **D100+** rather than to the next free number, and that is
+> deliberate. Four sub-teams append to this file concurrently; sequential
+> numbering is what produced the collision in the first place, and the artifacts
+> and harness second passes had already taken D49–D57 while this pass was being
+> written. A reserved band cannot be walked into by the next appender. Anyone
+> adding a tool-layer decision should take D121 onward.
+>
+> | was | is | | was | is |
+> |---|---|---|---|---|
+> | D14 | **D100** | | D22 | **D108** |
+> | D15 | **D101** | | D23 | **D109** |
+> | D16 | **D102** | | D24 | **D110** |
+> | D17 | **D103** | | D25 | **D111** |
+> | D18 | **D104** | | D26 | **D112** |
+> | D19 | **D105** | | D27 | **D113** |
+> | D20 | **D106** | | D28 | **D114** |
+> | D21 | **D107** | | D29 | **D115** |
+>
+> D116–D120 are the fixes from audit #2. **D24–D29 are retired numbers** — they
+> belonged to this block and nothing occupies them now. Every remaining "D16" in
+> the repository (`schema.sql`, `DOMAIN.md`) resolves uniquely to the domain
+> layer's D16, the ad-hoc khata charge, which is what both were always pointing
+> at. The harness layer's D53 cites "D18 revised", meaning the old tool-layer
+> D18, now **D104**.
+
+### D100. Tool granularity: **one meaningful state change, or one meaningful question**
 
 - **Context.** The brief says "how thin each tool should be… is the thing we're
   evaluating", and names the failure: a tool that swallows a whole request makes
@@ -573,7 +609,7 @@ as the choices.
   "how much sugar is left and what's it going for" should not cost a round trip
   while the model is tempted to answer from memory).
 
-### D15. Mutating tools address products by `sku_code`, never by free text
+### D101. Mutating tools address products by `sku_code`, never by free text
 
 - **Context.** Hard part #1: never invent a product or a price.
 - **Alternatives.** (a) `add_bill_line(bill_id, product_name, qty)` resolving
@@ -588,7 +624,7 @@ as the choices.
   slab or an HSN, and none other than `add_product`/`receive_stock` accepts a
   price.
 
-### D16. Ambiguity is a **success**, and no tool ever breaks a tie
+### D102. Ambiguity is a **success**, and no tool ever breaks a tie
 
 - **Context.** `add atta` must produce a clarifying question from the model.
 - **Alternatives.** (a) Tie-break on stock / margin / recency / alphabetical.
@@ -604,7 +640,7 @@ as the choices.
   worse than no memory — and the two atta SKUs are taxed differently, so a silent
   default is a silent tax decision.
 
-### D17. The confirmation handshake is a **signed token the refusal issues**
+### D103. The confirmation handshake is a **signed token the refusal issues**
 
 - **Context.** Three guardrails are "confirm *or* refuse": below-cost sale, khata
   overpayment, destroying stock. Each needs a way for the owner to say yes.
@@ -624,8 +660,13 @@ as the choices.
   (`below_cost_ack`, `overpay_ack`, `write_off_ack`), so the override is audited,
   not just conversational. `ABOVE_MRP` deliberately has **no** token: unlike a
   below-cost sale there is no lawful version of it.
+- **⚠ Superseded in part by D116 and D117.** Two claims above did not survive the
+  second audit. Alternative (c) — the nonce row — was rejected for reasons that
+  turned out to be wrong, and is now the design. And this entry, `confirm.py`'s
+  docstring and `TOOLS.md` all said a pre-emptive acknowledgement was
+  *impossible*; it was not. Read D116 and D117 with this one.
 
-### D18. Idempotency keys are **derived from the transport**, never from the model
+### D104. Idempotency keys are **derived from the transport**, never from the model
 
 - **Context.** Hard part #5. Telegram redelivers.
 - **Alternatives.** (a) The model supplies a key. (b) `turn_key` + a per-turn call
@@ -647,12 +688,12 @@ as the choices.
   question, and returning it would report success for work never done. The
   refusal tells the model to re-read state before saying anything to the owner.
 - **Only successes are recorded.** A refusal leaves no effect, so it releases the
-  key — which is precisely what lets D17's handshake work: refuse, ask, retry.
+  key — which is precisely what lets D103's handshake work: refuse, ask, retry.
 - **Defence in depth.** The derived key is stamped onto `stock_receipts`,
   `payments`, `bills`, `khata_entries`, `day_closures` and `artifacts`, each with
   its own UNIQUE column.
 
-### D19. The oversell pre-check is for the **message**, not the guard — and it is tested that way
+### D105. The oversell pre-check is for the **message**, not the guard — and it is tested that way
 
 - **Context.** A `CHECK` cannot say "Maggi: the bill needs 10 packets and there
   are 6", and that sentence is what turns a failure into an answerable question.
@@ -669,7 +710,7 @@ as the choices.
   is the only honest way to show which of the two is load-bearing.
   Same pattern, same reasoning, for the above-MRP pre-check.
 
-### D20. The ad-hoc khata charge writes `khata_entries` directly — deliberately
+### D106. The ad-hoc khata charge writes `khata_entries` directly — deliberately
 
 - **Context.** The brief names `put ₹500 on Ramesh's credit`. `payments` requires
   a `bill_id` for `mode='khata'`, and `DOMAIN.md` says never to insert
@@ -688,7 +729,7 @@ as the choices.
   was cut**, because the owner may have meant to bill goods. The playbook tells
   the model to build a bill instead whenever goods are named.
 
-### D21. Skill files are **playbooks with no enforcement**, served by our own tool
+### D107. Skill files are **playbooks with no enforcement**, served by our own tool
 
 - **The line.** *If deleting it can make the books wrong, it is a tool, not a
   skill.* Skills are prompt material and prompt material cannot be a guard. The
@@ -707,7 +748,7 @@ as the choices.
   `read_skill`. `setting_sources=None` is preserved. Same files work unmodified
   with the built-in Skill tool if that trade ever changes.
 
-### D22. Tools are **synchronous** functions; the async wrapper does nothing else
+### D108. Tools are **synchronous** functions; the async wrapper does nothing else
 
 - **Alternatives.** (a) `async def` tools running SQLite on a thread pool.
   (b) Sync cores, generated async wrappers.
@@ -720,7 +761,7 @@ as the choices.
 - **Consequences.** The tests drive `dispatch()`, the same entry point the SDK
   handler calls, with no event loop.
 
-### D23. `ToolContext` owns the connection, and per-turn state is thread-local
+### D109. `ToolContext` owns the connection, and per-turn state is thread-local
 
 - **Not `db.get_connection()`**: it caches per thread and ignores its `path`
   argument on every call after the first, which would quietly point every test at
@@ -731,7 +772,7 @@ as the choices.
   mysterious `IDEMPOTENCY_KEY_REUSED` under load. One context per chat;
   `begin_turn()` is the only per-message call the harness makes.
 
-### D24. The artifact seam: the tool owns the data, the renderer owns the bytes
+### D110. The artifact seam: the tool owns the data, the renderer owns the bytes
 
 - **Alternatives.** (a) `render_invoice_pdf(bill_id)` querying the database.
   (b) `render_invoice_pdf(payload_dict, out_path)`, no database access.
@@ -745,7 +786,7 @@ as the choices.
   carries the **real figures**, so the agent reads out the invoice total instead
   of claiming a file was sent.
 
-### D25. `close_day` is a separate tool from `get_sales_summary`
+### D111. `close_day` is a separate tool from `get_sales_summary`
 
 - The brief writes them as one capability. They are opposite in kind: one is a
   question, the other writes a `day_closures` row after which a trigger refuses
@@ -754,7 +795,7 @@ as the choices.
   because a single tool with a `group_by` argument returns two incompatible
   shapes under one schema, which is how a model quotes the wrong column.
 
-### D26. `add_bill_lines` is all-or-nothing, and defaults to `mode: "set"`
+### D112. `add_bill_lines` is all-or-nothing, and defaults to `mode: "set"`
 
 - **All-or-nothing.** If any line is refused, none are applied, so the draft is
   always exactly what the model last saw. Partial success leaves the model
@@ -764,7 +805,7 @@ as the choices.
   reading is the default; `increase` is explicit; the playbook tells the model to
   ask when the wording is genuinely unclear ("another 2 Maggi").
 
-### D27. `set_preference` has a closed key namespace
+### D113. `set_preference` has a closed key namespace
 
 - **Alternatives.** (a) Free-form key/value. (b) A closed enum. (c) Closed, plus
   two structured openings.
@@ -778,7 +819,7 @@ as the choices.
 - Format validation (GSTIN, state code, payment mode) is *not* duplicated in the
   tool. A validation rule written twice is one that will disagree with itself.
 
-### D28. Stock is described in the unit the product is *sold* in, not its base unit
+### D114. Stock is described in the unit the product is *sold* in, not its base unit
 
 - **Context.** Found by the coordinator driving the brief's oversell scenario.
   The refusal read *"Maggi 2-Minute Masala Noodles 70g: only 3.5 kg in stock, and
@@ -811,7 +852,7 @@ as the choices.
   and fails on any gram/kilogram figure that is not the pack size itself. A new
   tool that reaches for `format_base` on a stock level fails that test.
 
-### D29. `round_off_invoice_total` deleted rather than made to work
+### D115. `round_off_invoice_total` deleted rather than made to work
 
 - **Context.** Flagged during the tool build: the preference was seeded and
   exposed, and could never have an effect. `bills` carries
@@ -833,11 +874,231 @@ as the choices.
 
 ---
 
+## Tool layer, second pass (2026-08-01) — after adversarial audit #2
+
+Five findings in the tool and skill surface. D116–D120 are the fixes. Three of them
+are corrections to earlier decisions in this file rather than new ground, and
+they are written as corrections on purpose: the point of this document is that
+someone can see what was believed and when it stopped being true.
+
+### D116. A confirmation token is a **single-use nonce**, not a bare MAC
+
+- **Context (audit finding C2).** `confirm.issue(STOCK_WRITE_OFF, {sku_code,
+  delta_base, movement, loss_paise})` had no nonce, no balance and no record of
+  being spent. One "yes, write off 2 packets" therefore authorised *unbounded*
+  two-packet write-offs for fifteen minutes:
+
+  ```
+  before                          50 packets
+  adjust_stock 2 packets damage → token issued
+  turn tg:7:101 + same token    → ok, 48
+  turn tg:7:102 + same token    → ok, 46
+  turn tg:7:103 + same token    → ok, 44
+  ```
+
+  `KHATA_OVERPAY` and `CREDIT_LIMIT` were safe, and it is worth being precise
+  about *why*: their payloads carry `balance_paise`, so the MAC stops matching
+  the moment the balance moves. The one destructive, **non-idempotent** act —
+  the one where calling again posts another movement — was the one with no state
+  in the MAC. Safety by coincidence, and the coincidence did not cover the case
+  that mattered.
+
+  The existing test made this easy to miss. `test_a_write_off_token_cannot_be_reused_for_a_bigger_quantity`
+  passed, and reading it, replay looks covered. Nothing asserted the *same*
+  quantity.
+- **Alternatives.** (a) Put a nonce in the MAC but keep it stateless. (b) Give
+  the write-off payload something that self-invalidates, like the current
+  on-hand quantity, matching the overpayment pattern. (c) A nonce row in a table,
+  spent inside the effect's transaction. (d) Shorten the TTL.
+- **Why (c).** (a) is not a fix — a stateless MAC cannot know a nonce has been
+  used; that is the definition of stateless. (b) is tempting because it needs no
+  migration and it is the pattern already in the codebase, but it is wrong twice
+  over: it only fixes write-off, leaving the next irreversible tool to rediscover
+  the hole, and it makes correctness depend on the payload happening to contain a
+  moving figure, which is not a property anyone can check by reading a call site.
+  (d) narrows the window without closing it, and a shorter TTL makes the honest
+  path fail more often.
+- **The reversal, stated plainly.** D103 rejected (c) as "needs a migration and
+  leaks state across turns". The migration objection was real when there was no
+  migration mechanism to hang it on; there is one now
+  (`src/kirana/migrations/`), and it cost 60 lines. The "leaks state across
+  turns" objection was simply backwards. Leaking exactly one fact across turns —
+  *this token was issued in turn X and has not been spent* — is the entire
+  requirement. A stateless MAC was chosen for a property that was a liability.
+- **Consequences.** `confirmations` in `0003_confirmations.sql`; the token format
+  moves from `cfm1.<exp>.<mac>` to `cfm2.<exp>.<nonce>.<mac>`, so tokens
+  outstanding across the upgrade fail closed. Redemption is
+  `UPDATE … WHERE redeemed_at IS NULL` **inside the calling tool's transaction**,
+  which gives the property that matters: if the effect rolls back, the token is
+  unspent again, because nothing happened. Rows are pruned opportunistically a
+  day after expiry, so a recently-spent token can still be explained ("that
+  confirmation was already used at 14:02") rather than merely being unknown.
+  All seven token kinds are single-use, not just the destructive one —
+  uniformity is cheaper to reason about than a rule about which acts are
+  replay-safe.
+
+### D117. A token cannot be redeemed in the **turn that issued it**
+
+- **Context (audit finding C3).** `confirm.py` claimed "a pre-emptive
+  acknowledgement is impossible because the model cannot manufacture a valid
+  token". It does not have to manufacture one — the refusal *hands* it one, and
+  the SDK agent loop lets it call again in the same turn:
+
+  ```
+  add_bill_lines(..., override_unit_price_rupees: "1")  -> BELOW_COST, confirm_token
+  add_bill_lines(..., confirm_token: <that token>)      -> ok, acknowledged
+  ```
+
+  No text reached the owner between the two calls. The token bound the *act*; it
+  did not bind a *round trip*. Everything that made "the model puts the numbers
+  to the owner" true was one line of `kirana-billing/SKILL.md` — a business rule
+  in the prompt, guarding the guardrail the brief names by name. That is the
+  automatic-fail shape, in the one place we had claimed it was impossible.
+- **Alternatives.** (a) Leave it and be honest in the docs. (b) Require the model
+  to pass `asked_owner: true`. (c) Require the model to echo the owner's reply
+  text into the tool. (d) Bind the token to the issuing `turn_key` and require a
+  different one at redemption. (e) Have the runtime revoke outstanding tokens
+  when a turn ends without text.
+- **Why (d).** (a) documents a hole rather than closing one, and the brief is
+  specific that guardrails are enforced where the data changes. (b) is the
+  boolean-ack failure one level up: the model asserts it asked. (c) is worse —
+  the model would be writing both halves of the transcript, and a tool has no way
+  to tell a quoted reply from an invented one. (e) is the most complete idea and
+  belongs to the harness, not here; it needs the runtime to know a turn produced
+  no assistant text, and it would still need (d) underneath as the enforcement
+  point. (d) needs one column, is checked at the write, and costs nothing on the
+  honest path.
+- **What it proves, and what it does not.** It proves the token was issued in one
+  inbound message and redeemed in a *later* one. It does **not** prove the model
+  asked a question, or a good one. A model that stays silent for a turn and
+  redeems on the owner's next unrelated message still gets through. Closing that
+  means reading the outbound text, which a tool cannot do — and pretending
+  otherwise is how the first version of this claim went wrong. What is closed is
+  the failure that actually occurs: the agent loop answering its own question.
+  `confirm.py`, `TOOLS.md` §3 and D103 all now say this instead of "impossible".
+- **Consequences.** A turn key of `None` is recorded as the sentinel `'no-turn'`
+  rather than NULL, which makes the rule total: two calls that both have no turn
+  scope are, as far as anything here can observe, the same turn, and the second
+  is refused. Tests drive the handshake through `Agent.handshake()`, which starts
+  a new turn between the question and the answer — the transport's own shape.
+  One existing test,
+  `test_the_owner_can_confirm_and_retry_the_same_call`, was *demonstrating this
+  bug as a feature*; it is rewritten to pin the key-release property with a
+  refusal that has nothing to do with confirmation.
+
+### D118. `note_*` is conversation recall, and is fenced out of the grounded block
+
+- **Context (audit finding M2).** `set_preference` accepts any `note_<word>` with
+  500 characters of free text, and the runtime rendered every preference into a
+  block labelled `source="database"`, introduced as *"the owner set these"*,
+  beside `shop_gstin`. So:
+
+  ```
+  note_prices = Maggi 70g MRP is Rs 25, GST 28%.
+  ```
+
+  A price the model invented in turn one became durable,
+  database-attributed truth in every later turn, surviving `/new` and a restart.
+  This is the answer to "can the agent write a price that did not come from the
+  DB": yes, through here. The real figures are different, and nothing would ever
+  have noticed.
+- **Alternatives.** (a) Remove `note_*`. (b) Refuse a note whose text contains a
+  currency symbol or a percentage. (c) Keep it, but separate it from settings at
+  the source and attribute it to the conversation. (d) Keep it and add a warning
+  to the skill file.
+- **Why (c).** (a) removes a real capability — the owner does say "remember that
+  Ramesh picks up on Fridays" — to fix an *attribution* bug. (b) is a keyword
+  filter dressed as a guard: "Ramesh usually takes about ₹500 of stock" is a
+  perfectly good note, and the problem was never the characters in the text. (d)
+  is prompt-trust, and prompt-trust is what the finding was about.
+- **Consequences.** `ToolContext.prefs()` excludes `note_*` outright and a new
+  `notes()` returns them; the exclusion is at the source rather than at each
+  render site, because a filter every caller must remember is a filter one caller
+  will forget. `get_preferences` returns them under `conversation_notes`, each
+  with a `source: "agent_note"`, a `recorded_at`, and a blunt `trust` line
+  repeated per note — the failure mode is a model skimming a list and treating
+  row nine like row one. `set_preference` writes the issuing `turn_key` into the
+  row's `description`, so a note traces back to a message. The harness change —
+  rendering `notes()` in its own labelled block, attributed to the conversation
+  rather than to the database — is specified to the harness owner; until it
+  lands, notes simply do not reach the turn block at all, which is the fail-closed
+  direction.
+
+### D119. `close_day` and `void_bill` join the same handshake
+
+- **Context (audit finding M7).** Two irreversible acts were guarded only by
+  prompt text. `close_day()` with no arguments succeeded first time, writing a
+  `day_closures` row after which no sale can be finalized into that date, with no
+  reopen tool. `void_bill` reversed stock and khata irreversibly, and its
+  *description* said "ask the owner to confirm before calling this". The
+  asymmetry is what a reviewer notices: **writing off two packets of Maggi needed
+  an HMAC; locking the day's books did not.**
+- **Alternatives.** (a) Leave them and rely on the playbooks. (b) Add a
+  `reopen_day` tool so closing stops being one-way. (c) Put both on the existing
+  token handshake. (d) A generic `are_you_sure` argument on every mutating tool.
+- **Why (c).** (a) is the finding. (b) makes the books rewritable in order to
+  avoid asking one question, which inverts which thing is load-bearing — the
+  one-way door is correct behaviour, and the fix is to knock. (d) makes
+  confirmation a habit rather than a signal; a token on `open_bill` teaches the
+  model that tokens are noise, and then the one on `adjust_stock` is noise too.
+- **Where the line is.** A token guards a **door that does not open again**, not
+  a destructive-sounding verb. `discard_draft` deliberately keeps none: a draft
+  has no serial, has moved no stock and has no legal existence.
+- **A pleasant consequence.** For `close_day` the refusal turns out to be the
+  message the owner needed anyway — takings, tender split, GST, top items — so
+  the guard and the good reply are the same object. And because the payload
+  carries those figures, a bill finalized between the question and the answer
+  invalidates the token and the owner is asked again with the new numbers. They
+  agreed to *those* figures. The ordering matters too: `ALREADY_CLOSED` and
+  `OPEN_DRAFTS` are both checked before the confirmation, so asking to close a
+  closed day gets "it was closed at 21:40, here are the figures" rather than a
+  question about closing it.
+
+### D120. A skill file may state behaviour; it may not state a catalogue fact
+
+- **Context (audit finding M1).** `kirana-billing/SKILL.md` said the shop stocks
+  Aashirvaad 5 kg at *5% GST, ₹285* and loose chakki atta at *0% GST, ₹42/kg*,
+  and gave the model a sentence to say quoting both. All four facts were an exact
+  match for the seed. `kirana-reporting` asserted the slabs of four products and
+  `kirana-inventory` asserted a pack size.
+- **Why this is not pedantry.** A skill body reaches the model through
+  `read_skill`, which is a **tool result**. The system prompt's grounding rule is
+  "if you have not seen it in a tool result this turn, you do not know it" — so
+  the skill file does not merely tempt the model to quote ₹285 without calling
+  `find_products`, it *licenses* it. Today the number is right. The day the owner
+  changes a price it is confidently wrong, invisibly, and no test fails. The
+  brief's words are "never invent a product, price or GST slab"; a stale fact is
+  an invented one with better provenance.
+- **Alternatives.** (a) Keep the numbers, add "these may be out of date". (b)
+  Generate the skill bodies from the seed at load time. (c) Replace every
+  catalogue fact with the behaviour — "the price the tool returned",
+  `<sell_price>` — and grep for regressions.
+- **Why (c).** (a) is a footnote against a concrete number, and the number wins.
+  (b) is worse than the disease: it would make the playbook a *live price list*
+  delivered as prompt content, so the model would have a reason to trust it.
+- **Where the line falls.** Not "no numbers". A ₹412 bill total in a worked
+  dialogue, or "put ₹500 on Ramesh's credit" quoted from the brief, teaches the
+  shape of a reply and cannot be mistaken for a claim about the catalogue. The
+  test is a money figure or a slab percentage **beside the name of something this
+  shop stocks**.
+- **Consequences.** `TestSkillFilesCarryNoCatalogueFacts` builds its list of
+  catalogue words from `SEED_PRODUCTS` itself, so adding a SKU widens the guard
+  automatically. Two worked examples were reworked rather than annotated: the
+  delivery example keeps Maggi but replaces the figures with placeholders, and
+  the `add_product` example switched from Amul Butter — which is *already
+  seeded*, quietly contradicting the "check `find_products` first, most 'new'
+  items are already there" advice on the next line — to something the shop
+  genuinely does not stock.
+
+---
+
 ## Harness layer (2026-08-01)
 
-Full write-up in `docs/HARNESS.md`. These are the calls, compressed. Numbering continues from D29 —
-the tool layer reached D29 while this was being built, so the harness starts at D30 rather than the
-D28 the brief for this piece of work assumed.
+Full write-up in `docs/HARNESS.md`. These are the calls, compressed. The harness starts at D30 rather
+than the D28 the brief for this piece of work assumed, because the tool layer had reached D29 while
+this was being built. *(That tool-layer block has since been renumbered to D49–D69 to remove a
+collision with the domain layer — see the note at the head of "Tool layer". D30–D39 here are
+unaffected.)*
 
 ### D30. Claude Agent SDK over the Vercel AI SDK or a deep agent
 
@@ -1293,3 +1554,155 @@ alternative that was rejected.*
   its invariant and now asserts success; three tests join it — the drift refusal, the
   missing-file repair, and the deck rebuild. The plain path also checks the recorded file still
   exists before reusing the row, so the tool cannot hand the Telegram transport a path to nothing.
+
+---
+
+## Harness layer, second pass (2026-08-01) — after the second adversarial audit
+
+Four findings at the harness/idempotency seam, one of them serious enough to invalidate a guarantee
+this repository had written down twice. The pattern worth naming, above any individual bug: **the
+docs were stronger than the code**, and that had now happened in two consecutive audits. Each entry
+below therefore ends with what can be claimed, in the narrowest form that survives the test.
+
+### D53. Idempotency keys are **positional within a turn**, not argument hashes — D18 revised
+
+- **Context.** C1, and the worst of the four. `derive_key` hashed the canonical arguments, and the
+  arguments come from a sampling model. On the one path where the tool-layer defence is load-bearing
+  — a re-run of an update that has already run — a re-worded second pass produced a different key and
+  the effect applied twice. Reproduced through the real tool layer, one `turn_key`, one update:
+  `"50 packets"` → 3500 g, then `"50"` → 7000 g, then 10500 g.
+- **Alternatives.** (a) Make the transport claim authoritative and crash-safe so the tool-layer key is
+  never the only defence. (b) Key on `(turn_key, tool_name, ordinal)`. (c) Normalise the argument
+  space so `"50 packets"` and `"50"` canonicalise identically before hashing. (d) All of the above,
+  in layers.
+- **Why (d), with (b) as the mechanism.** (c) fixes this case and not the general one — the next
+  divergence is a re-ordered `lines` array or a rounded rupee string, and each is a new patch. (a) is
+  necessary and is D54, but it cannot be the whole answer: a `failed` claim is legitimately
+  retryable, so *some* re-run path has to exist and has to be safe. (b) makes the key stable under
+  re-wording by construction, which is the property that was missing.
+- **Why this is not the counter D18 rejected.** D18's objection was that a counter "has to be reset
+  exactly once per turn, and if the transport ever forgets, replay protection silently disappears".
+  Both halves are answered. The reset is not a separate step to remember: `turn_scope(turn_key)` is a
+  context manager entered in the same method that claims the update, and leaving it destroys the
+  counters, so a counter cannot outlive the turn it counts. And forgetting is not silent: outside a
+  scope `derive_key` does **not** fall back to a stale counter, it falls back to D18's argument
+  fingerprint and marks the key `#h<hash>` where a scoped key is `#n<ordinal>`. The weaker discipline
+  is legible in the table, in the logs, and in an assertion.
+- **Misalignment fails closed.** The residual risk of positional keying is that the re-run's Nth call
+  of a tool is a *different* call from the original's Nth. That is caught rather than applied: the
+  stored `request_fingerprint` is compared on every collision, and a mismatch is
+  `IDEMPOTENCY_KEY_REUSED` with nothing applied and no stale result handed back. D18's fingerprint
+  did not go away; it stopped being the key and became the check.
+- **The replay lock.** Positional keying alone does not cover a re-run that does *more* than the
+  original — split one `receive_stock` into two and the second key is genuinely new. A scope opened
+  with `replay=True` therefore refuses any mutating call with no stored counterpart
+  (`CONSTRAINT_VIOLATION`, `reason: "replay_lock"`). Reads are untouched, so the model can still find
+  out what happened and report it.
+- **Scopes are keyed by `turn_key`, not by thread and not by `ContextVar`.** Both were implemented
+  and both are wrong. A `ContextVar` never reaches the tools: the Agent SDK dispatches an in-process
+  MCP call from a task spawned at *connect* time (`_task_compat.spawn_detached`, called from
+  `Query.start` and `_spawn_control_request_handler`), which copied its context before any turn
+  existed. A thread-local does reach them — one event loop, one thread — but two chats run
+  concurrently by design (D38), so "the scope on this thread" is whichever turn most recently
+  suspended, and the wrong answer there is a silent downgrade to fingerprint keying. `turn_key` is
+  already the unique identity of an update and the call already carries it on `ToolContext.turn_key`,
+  so the lookup needs no ambient state. Two tests pin it: two interleaved chats, and a dispatch from
+  a task created before the turn began.
+- **A cost of D18 is refunded.** D18 accepted that two *deliberately identical* mutating calls in one
+  turn collapse into one — "the one visible edge is `open_bill` twice with no arguments". Under
+  positional keying they are ordinals 0 and 1 and both run, which is the better behaviour. `TOOLS.md`
+  documents the old edge and needs the paragraph removed; that file belongs to the tools layer.
+- **What can be claimed.** *For one Telegram `update_id`, no mutating tool call is ever applied more
+  than once, however differently the model phrases itself on a second pass.* Not claimed: that a
+  re-run is a faithful replay (a diverging re-run gets refusals, not stored results), and not claimed
+  for callers that cannot open a scope, which get D18's fingerprint keying and say so in the key.
+- **Consequences.** `src/kirana/tools/idempotency.py` grows the scope, the positional derivation and
+  the replay lock. `tests/test_agent_idempotency.py` 7 → 15. The old
+  `test_a_crashed_turn_reruns_without_double_applying` is deleted: its script was fixed, so the
+  re-run's arguments were identical as a property of the fixture rather than of the system, and it
+  could not fail. Its replacement varies the phrasing and was watched failing against the old
+  implementation (`assert 10500 == 3500 + 3500`) before being made to pass.
+
+### D54. Claim liveness is **who holds it**, not how long they have held it
+
+- **Context.** M5. `STALE_TURN_SECONDS = 600`, but a process that dies mid-turn restarts in seconds
+  and Telegram redelivers immediately. The claim still read `in_progress` and still looked fresh, so
+  the redelivery was dropped as "in flight": no reply, no error, nothing the owner could see. The
+  ten-minute path documented in `HARNESS.md` was unreachable on any realistic crash timeline.
+- **Alternatives.** (a) Shorten the timer. (b) A heartbeat column the running turn touches. (c) A
+  process/boot id on the claim row. (d) Leave it and document the hole.
+- **Why (c).** (a) trades one wrong answer for another — short enough to catch a crash is short
+  enough to abandon a slow-but-alive turn, and a bill can legitimately run a minute. (b) is correct
+  and is the right answer for a multi-poller deployment, but it needs a writer on a timer and a
+  second failure mode when that writer stalls. (c) answers the question in one comparison with no
+  timer at all, and the deployment already guarantees exactly one poller. The timer survives as a
+  backstop for the one case an id cannot cover: this process still alive, holding a claim for a turn
+  that is genuinely gone.
+- **And it does not re-run.** Failing closed was already right; the fix is to stop failing *silently*.
+  Re-sampling the model against a shop whose state has already partly moved cannot reproduce the
+  original turn — it can only produce a mixture of replays and refusals with a confident sentence on
+  the end. So an abandoned claim is closed out as `failed` and the owner is told plainly that the
+  message died part way and may have partly landed. A flat, accurate report beats a re-enactment.
+- **Cost, accepted.** With two pollers a live turn on machine A looks abandoned to machine B. The
+  consequence is bounded — B refuses to run it, so nothing applies twice — but the message would be
+  wrong. `fly.toml` runs one machine; if that ever changes the fix is (b), not a longer timer.
+- **Consequences.** `claimed_by` in migration `0004`; a new `abandoned` claim reason; `ABANDONED_TURN`
+  in the runtime. Related: every harness-authored sentence now goes out through the **sink** rather
+  than only into `TurnResult.texts`, because the transport streams from the sink and never reads
+  `texts` back — so the timeout note and the crash note had been composed and never delivered.
+
+### D55. `/new` supersedes a chat rather than locking it, and an **epoch guard** makes it stick
+
+- **Context.** M4. `reset_chat` took no per-chat lock while `concurrent_updates(True)` was on, so an
+  in-flight turn finished after `/new` and re-inserted the `agent_sessions` row it had just deleted.
+  The owner is told the conversation is cleared and his next message resumes the old one. This is
+  exactly the §6 recording scenario.
+- **Alternatives.** (a) Take the per-chat lock in `reset_chat`. (b) Cancel the in-flight turn. (c) An
+  in-memory "superseded" flag checked before the save. (d) A durable per-chat epoch, bumped and
+  deleted in one transaction, with the session write conditional on it inside the same transaction.
+- **Why (d), with (c) alongside it for output.** (a) makes `/new` wait up to the 240 s turn timeout
+  for its own reply, which is a worse bug than the race. (b) leaves a `CancelledError` propagating
+  through the Telegram handler and risks tearing SQLite connections out from under a committing
+  tool. (c) alone still has a window: check flag, `/new` runs, write. (d) has no window at all,
+  because the read of the epoch and the write of the row are in one `BEGIN IMMEDIATE` — the same
+  shape as every other guard here, the check inside the transaction that performs the effect.
+- **The layering is deliberate.** The epoch is the guarantee; the in-memory flag is a courtesy that
+  stops a dead conversation narrating, and deferred teardown is housekeeping. Stating which is which
+  matters, because only the first survives someone forgetting the other two.
+- **Durable state is never rolled back.** A bill the superseded turn had already finalised stays
+  finalised, and the owner gets one line saying so. `/new` clears conversation; it has never had, and
+  must never have, the power to reverse a committed sale.
+- **Consequences.** `chat_resets` in migration `0004`; `save_session(..., epoch=)` returns a boolean;
+  three tests, all watched failing against the old `reset_chat`.
+
+### D56. A model-supplied `idempotency_key` is refused inside a turn
+
+- **Context.** M3. `registry.dispatch` does `args.pop("idempotency_key", None)` and prefers it over
+  the derived key. `TOOLS.md` justified this with a test asserting no tool schema exposes the
+  property — which proves the model is not *told*, not that it cannot *send*. The in-process MCP path
+  does no JSON-Schema validation, so three model-chosen keys received the same stock three times.
+- **Alternatives.** (a) `registry.dispatch` ignores the argument entirely. (b) It ignores the argument
+  when a turn is in progress. (c) JSON-Schema validation on the MCP path. (d) The idempotency layer
+  refuses a key its own turn scope did not issue.
+- **Why (d) here, with (b) proposed.** (b) is the cleanest fix and belongs in `registry.py`, which is
+  the tools layer's file — it is written up for them rather than edited across the boundary. (a)
+  breaks the legitimate explicit-key path that a scheduled job or a CLI would use, and which
+  `test_tools_idempotency.py` covers. (c) is a larger change to a seam the SDK owns. (d) closes the
+  hole completely inside the one tools file this work owns, and states the rule in the place the rule
+  belongs: **inside a turn, the only keys honoured are the ones that turn's scope issued.** Outside a
+  turn nothing changes, so the job/CLI path is untouched.
+- **Consequences.** An `INVALID_ARGUMENT` refusal naming the rejected key, before the transaction
+  opens. `test_a_model_supplied_idempotency_key_is_refused`: three guesses, three refusals, zero
+  packets received. Belt and braces would be (b) as well, and it should still be done.
+
+### D57. `--check` reports the binary that will actually be spawned
+
+- **Context.** `--check` printed `shutil.which("claude")` — `~/.local/bin/claude` on this machine —
+  while the runtime used the binary bundled in the `claude-agent-sdk` wheel inside `.venv`.
+- **Why it matters.** Locally, nothing. But `HARNESS.md` §8's whole deployment argument is that the
+  bundled binary exists (no Node in the image, glibc base not Alpine), so a check that reports a
+  different binary is worse than no check: it is evidence for a claim it does not actually support.
+- **Consequences.** `resolve_cli_path` in `agent/config.py` mirrors the SDK's `_find_cli` order —
+  explicit env var, bundled, `PATH`, the SDK's fallback list — and returns *how* it was found so the
+  output is auditable. A test pins bundled-over-`PATH`, so a future SDK reordering fails the build
+  rather than silently making the docs wrong again.

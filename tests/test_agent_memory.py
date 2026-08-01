@@ -163,6 +163,146 @@ async def test_owner_identity_is_the_user_not_the_chat(runtime_factory):
     assert "default_payment_mode = upi" in recorder.prompts[-1]
 
 
+# ---------------------------------------------------------------------------
+# M4 — `/new` sent while a turn is still running
+# ---------------------------------------------------------------------------
+
+
+class _Capture:
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    async def on_text(self, text: str) -> None:
+        self.texts.append(text)
+
+    async def on_tool(self, tool_name: str) -> None:
+        return None
+
+
+async def test_new_is_not_undone_by_a_turn_that_was_already_running(runtime_factory):
+    """The §6 recording scenario, with the timing the reviewer will actually hit.
+
+    ``reset_chat`` takes no lock and ``concurrent_updates(True)`` is on, so a
+    turn started a moment before `/new` finishes a moment after it and writes its
+    session id back — re-inserting the row `/new` just deleted. The owner is told
+    the conversation was cleared and his next message resumes the old one. The
+    turn timeout is 240 s, so the window is the width of a whole turn.
+
+    Durable state was never the exposed half; the conversation was.
+    """
+    import asyncio
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(turn) -> None:
+        started.set()
+        await release.wait()
+        await turn.say("Billed, ₹412.00 cash.")
+
+    runtime, _ = runtime_factory(slow)
+    db = runtime.config.db_path
+
+    # One completed turn first, so `/new` has something to clear — exactly the
+    # shape of the reproduction.
+    release.set()
+    await runtime.run_turn(chat_id=1, owner_id=7, text="hello",
+                           turn_key="tg:1:1", update_id=1)
+    first_session = rows(db, "SELECT session_id FROM agent_sessions")[0]["session_id"]
+    assert first_session
+
+    # Now a turn that is still running when `/new` lands.
+    started.clear()
+    release.clear()
+    sink = _Capture()
+    inflight = asyncio.create_task(runtime.run_turn(
+        chat_id=1, owner_id=7, text="bill 2kg sugar", turn_key="tg:1:2",
+        update_id=2, sink=sink))
+    await started.wait()
+
+    cleared = await runtime.reset_chat(1)
+    assert cleared
+    assert rows(db, "SELECT * FROM agent_sessions") == []
+
+    release.set()
+    result = await inflight
+
+    # The row `/new` deleted stays deleted.
+    assert rows(db, "SELECT * FROM agent_sessions") == []
+    assert result.superseded
+    # And the orphan stopped narrating into a conversation the owner had ended —
+    # one honest line instead of the rest of its reply.
+    from kirana.agent.runtime import SUPERSEDED_TURN
+
+    assert sink.texts == [SUPERSEDED_TURN]
+
+    # The next message therefore starts a genuinely fresh conversation.
+    async def report(turn) -> None:
+        await turn.say(f"history={len(turn.history)}")
+
+    runtime2, recorder2 = runtime_factory(report)
+    await runtime2.run_turn(chat_id=1, owner_id=7, text="and now?",
+                            turn_key="tg:1:3", update_id=3)
+    assert recorder2.turns[-1].history == []
+
+
+async def test_new_during_a_turn_keeps_the_work_that_turn_had_already_done(
+        runtime_factory):
+    """`/new` clears conversation. It does not roll back a bill mid-flight."""
+    import asyncio
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def bill_then_wait(turn) -> None:
+        found = turn.call("find_products", queries=["2kg sugar"])
+        sku = found["data"]["results"][0]["candidates"][0]["sku_code"]
+        bill_id = str(turn.call("open_bill")["data"]["bill"]["bill_id"])
+        turn.call("add_bill_lines", bill_id=bill_id,
+                  lines=[{"sku_code": sku, "quantity": "2kg"}])
+        out = turn.call("finalize_bill", bill_id=bill_id, payments=[{"mode": "cash"}])
+        assert out["ok"], out
+        started.set()
+        await release.wait()
+        await turn.say("Billed.")
+
+    runtime, _ = runtime_factory(bill_then_wait)
+    db = runtime.config.db_path
+
+    task = asyncio.create_task(runtime.run_turn(
+        chat_id=1, owner_id=7, text="bill 2kg sugar, cash", turn_key="tg:1:1",
+        update_id=1))
+    await started.wait()
+    await runtime.reset_chat(1)
+    release.set()
+    await task
+
+    assert rows(db, "SELECT COUNT(*) AS n FROM bills WHERE status='finalized'")[0]["n"] == 1
+    assert rows(db, "SELECT * FROM agent_sessions") == []
+
+
+async def test_the_epoch_guard_is_what_holds_not_the_ordering(runtime_factory):
+    """Stated at the seam, because the in-memory flag is a courtesy and this is not.
+
+    ``save_session`` reads the epoch and writes the row inside one
+    ``BEGIN IMMEDIATE``. A write carrying a stale epoch is refused there, whether
+    or not anything upstream remembered to check a flag first.
+    """
+    runtime, _ = runtime_factory(script)
+    store = runtime.store
+    assert store.chat_epoch("42") == 0
+
+    assert store.save_session("42", "session-a", "7", epoch=0) is True
+    store.clear_session("42")
+    assert store.chat_epoch("42") == 1
+
+    # A turn that started under epoch 0 finishing after the reset.
+    assert store.save_session("42", "session-a", "7", epoch=0) is False
+    assert store.get_session("42") is None
+
+    # A turn that started after it is written normally.
+    assert store.save_session("42", "session-b", "7", epoch=1) is True
+    assert store.get_session("42") == "session-b"
+
+
 def test_store_context_block_is_labelled_as_database_not_conversation():
     block = store_context_block({"default_payment_mode": "upi"}, owner_id="7")
     assert block.startswith("<store_context")

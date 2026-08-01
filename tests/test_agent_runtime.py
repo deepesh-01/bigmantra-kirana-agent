@@ -248,3 +248,55 @@ def test_check_mode_runs_without_a_token(monkeypatch, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "NO TOKEN" in out
     assert "OPEN TO EVERYONE" in out
+
+
+def test_check_reports_the_binary_that_will_actually_be_spawned(monkeypatch, tmp_path,
+                                                                capsys):
+    """It used to print the first ``claude`` on PATH; the SDK prefers the bundled one.
+
+    Harmless locally, and not harmless in the deployment section of
+    ``docs/HARNESS.md``, which turns on *which* binary runs — bundled means no
+    Node in the image and a glibc base rather than Alpine.
+    """
+    from kirana import __main__ as entry
+    from kirana.__main__ import main
+
+    monkeypatch.setattr(entry, "load_dotenv_if_present", lambda: None)
+    monkeypatch.setenv("KIRANA_DB_PATH", str(tmp_path / "c.db"))
+    monkeypatch.setenv("KIRANA_ARTIFACTS_DIR", str(tmp_path / "art"))
+    monkeypatch.delenv("KIRANA_CLAUDE_CLI_PATH", raising=False)
+    assert main(["--check"]) == 0
+    out = capsys.readouterr().out
+
+    # Same answer the SDK's own _find_cli would give, computed the same way.
+    import claude_agent_sdk
+
+    bundled = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+    if bundled.is_file():
+        assert str(bundled) in out
+        assert "bundled in the claude-agent-sdk wheel" in out
+    else:  # pragma: no cover - a source install with no platform wheel
+        assert "cli_path" in out
+
+
+def test_an_explicit_cli_path_wins_and_says_so():
+    from kirana.agent.config import resolve_cli_path
+
+    assert resolve_cli_path("/opt/claude") == ("/opt/claude", "KIRANA_CLAUDE_CLI_PATH")
+
+
+def test_the_bundled_binary_is_preferred_over_path(monkeypatch, tmp_path):
+    """Pinned, because the preference is the SDK's and could change under us."""
+    import shutil
+
+    from kirana.agent.config import resolve_cli_path
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/somewhere/on/path/claude")
+    path, how = resolve_cli_path(None)
+    import claude_agent_sdk
+
+    bundled = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+    if bundled.is_file():
+        assert (path, how) == (str(bundled), "bundled in the claude-agent-sdk wheel")
+    else:  # pragma: no cover
+        assert (path, how) == ("/somewhere/on/path/claude", "PATH")

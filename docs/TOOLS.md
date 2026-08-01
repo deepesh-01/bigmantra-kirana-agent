@@ -64,6 +64,22 @@ six playbooks and the store stays correct — it just asks worse questions. A te
 (`test_tools_surface.py::TestSkillFiles::test_a_skill_carries_no_enforcement`)
 holds that line.
 
+There is a second rule, and it took an audit to find:
+
+> **A skill file may state behaviour. It may not state a fact about the
+> catalogue.**
+
+A skill body reaches the model through `read_skill`, which is a *tool result* —
+and the system prompt's grounding rule is "if you have not seen it in a tool
+result this turn, you do not know it". So a price written into a playbook is a
+price the model is licensed to quote without ever calling `find_products`. The
+billing playbook carried four such facts, all of them exact matches for the seed
+and all correct on the day they were written; the day the owner changes a price
+they become confidently wrong and nothing fails.
+`TestSkillFilesCarryNoCatalogueFacts` now greps every playbook for a money
+figure or a slab percentage sitting next to a word the real catalogue answers
+to. See D69.
+
 | skill | tools | boundary |
 |---|---|---|
 | **inventory** | `find_products` `get_stock_ledger` `get_low_stock` `receive_stock` `add_product` `adjust_stock` | the catalogue and the stock ledger |
@@ -135,6 +151,12 @@ innermost thing that says no; the tool's job is to turn that into a sentence.
 | a real GST slab only | `CHECK (gst_rate_bp IN (…))` + `parse_slab_arg` | `NOT_A_GST_SLAB` |
 | replay does not re-apply | `idempotency_keys.key PRIMARY KEY`, inside the effect's transaction | replay, or `IDEMPOTENCY_KEY_REUSED` |
 | two writers do not corrupt stock | `BEGIN IMMEDIATE` in `db.py` | `BUSY` if the queue times out |
+| one "yes" authorises one act | `confirmations.nonce` spent by `UPDATE … WHERE redeemed_at IS NULL`, in the effect's transaction | the guard's own code, with `token_check` saying "already used" |
+| the owner is asked before an override | the issuing `turn_key` on the nonce row must differ from the redeeming one | the guard's own code, with `token_check` saying "has not answered it yet" |
+| the day's books are locked deliberately | `close_day` + a `day_close` token bound to the day's figures | `CONFIRMATION_REQUIRED` |
+| an issued invoice is unwound deliberately | `void_bill` + a `void_invoice` token bound to the payable and khata | `CONFIRMATION_REQUIRED` |
+| a remembered note is never a shop fact | `ToolContext.prefs()` excludes `note_*`; only `notes()` returns them | — (structural) |
+| a GSTIN on an invoice is well-formed | `CHECK (pref_value GLOB …)` on `owner_prefs` | `INVALID_ARGUMENT`, translated from the CHECK's own text |
 
 ### The pre-check / guard distinction, stated honestly
 
@@ -151,32 +173,94 @@ That is the only honest way to show which of the two is load-bearing.
 
 ### The confirmation handshake is data, not trust
 
-Three guardrails are "confirm **or** refuse", not "refuse": selling below cost
-(clearing near-expiry stock is normal retail), a khata overpayment (that is an
-advance), and destroying stock. Each therefore needs a way for the owner to say
-*do it anyway*.
+Several guardrails are "confirm **or** refuse", not "refuse", because each has a
+lawful version: selling below cost (clearing near-expiry stock is normal
+retail), a khata overpayment (that is an advance), destroying damaged stock,
+closing the day, voiding a mis-cut invoice. Each therefore needs a way for the
+owner to say *do it anyway*.
 
 A boolean `below_cost_ack: true` is not enough on its own — nothing stops the
 model setting it on the first call to avoid a refusal it never showed anyone.
 So the acknowledgement is a **token the refusal issues**:
 
-1. the tool computes the loss and refuses, returning `confirm_token` with the
-   numbers;
-2. the model puts the numbers to the owner in plain language;
-3. if the owner agrees, the model calls again with the token;
-4. the tool recomputes the payload from the *current* arguments and verifies an
-   HMAC over them.
+1. the tool computes the consequence and refuses, returning `confirm_token`
+   with the numbers;
+2. the model puts the numbers to the owner and **ends its turn**;
+3. the owner answers, which arrives as a new Telegram update;
+4. the model calls again with the token, and the tool checks four things.
 
-A pre-emptive acknowledgement is impossible: the model cannot manufacture a
-valid token. A token cannot be moved to a different line, quantity, price or
-amount, because those fields are inside the MAC — tested in
-`test_a_token_for_one_quantity_does_not_work_for_another`. Tokens expire in 15
-minutes, and a process restart invalidates outstanding ones, which fails closed:
-the owner is simply asked again. Implementation and the rejected alternatives
-are in `src/kirana/tools/confirm.py`.
+**The four checks, and what each one is for.**
+
+| check | stops |
+|---|---|
+| HMAC over `{kind, payload, expiry, nonce}`, payload recomputed from the *current* arguments | forging a token; moving one to a different line, quantity, price or amount; using a below-cost token for an overpayment |
+| 15-minute expiry | an abandoned conversation leaving a live authorisation |
+| single use — a nonce row in `confirmations`, spent by `UPDATE … WHERE redeemed_at IS NULL` in the effect's own transaction | one "yes, write off 2 packets" authorising an unbounded number of two-packet write-offs |
+| the redeeming `turn_key` must differ from the issuing one | the model completing the handshake inside one turn, with nothing said to the owner |
+
+The last two were added after the second adversarial audit, and both were real.
+The **single-use** hole (C2) mattered because `adjust_stock` is the one
+destructive, *non-idempotent* act in the system — calling it again posts another
+movement. Overpayment and credit-limit tokens happened to be safe, because their
+payloads carry `balance_paise` and so self-invalidate the moment the balance
+moves; the one destructive guardrail was the one with no state in the MAC. Safety
+by coincidence.
+
+The **round-trip** hole (C3) mattered more. The refusal hands the model a valid
+token, and the SDK agent loop lets it call the same tool again before emitting a
+word, so this completed with the owner never seeing it:
+
+```
+add_bill_lines(..., override_unit_price_rupees: "1")   -> BELOW_COST + confirm_token
+add_bill_lines(..., confirm_token: <that token>)       -> ok, below_cost_acknowledged
+```
+
+The token bound the *act*; it did not bind a *round trip*. Until this was fixed,
+"the model puts the numbers to the owner" was enforced only by a sentence in
+`kirana-billing/SKILL.md` — a business rule living in the prompt, guarding the
+guardrail the brief names by name. Now the nonce row records the turn that
+issued it and refuses to be spent in that turn.
+
+**What this proves, stated honestly.** Not that the model asked a good question,
+or any question. It proves the token was issued in one inbound message, redeemed
+in a *later* one, and redeemed at most once. A model that stays silent for a turn
+and redeems on the owner's next unrelated message still gets through; closing
+that would mean reading the outbound text, which a tool cannot do. What is closed
+is the failure that actually occurs — the agent loop answering its own question.
+
+Tokens expire in 15 minutes, and a process restart invalidates outstanding ones
+(the signing key is per-process), which fails closed: the owner is asked again.
+Implementation and the rejected alternatives are in
+`src/kirana/tools/confirm.py`; the table is
+`src/kirana/migrations/0003_confirmations.sql`.
 
 Note what has **no** token: `ABOVE_MRP`. Unlike a below-cost sale there is no
 lawful version of selling above MRP, so there is nothing to confirm.
+
+### Which irreversible acts take a token, and why all of them do
+
+The asymmetry a reviewer notices first is the one that was there: **writing off
+two packets of Maggi needed an HMAC; locking the day's books did not.**
+`close_day()` with no arguments succeeded outright, and there is no reopen tool.
+`void_bill` reversed stock and khata irreversibly with nothing but *"ask the
+owner to confirm before calling this"* in its description — prompt text guarding
+a one-way door.
+
+Both now take the same handshake, and in both cases the refusal turns out to be
+the message the owner needed anyway:
+
+- `close_day` refuses with `CONFIRMATION_REQUIRED` carrying the day's takings,
+  tender split, GST and top items — which is exactly what has to be read out
+  before anyone says "yes, close it". The payload includes those figures, so a
+  bill finalized between the question and the answer invalidates the token and
+  the owner is asked again with the new numbers.
+- `void_bill` refuses with the invoice number, the payable, the stock that goes
+  back on the shelf and any khata that would be reversed.
+
+`discard_draft` deliberately has **no** token: a draft has no serial, has moved
+no stock and has no legal existence, so throwing one away is not irreversible in
+any sense that matters. That is the line — a token guards a door that does not
+open again, not merely a destructive-sounding verb.
 
 ### Unknown customer vs. nothing outstanding
 
@@ -252,7 +336,7 @@ the model. A test asserts no refusal path reachable by the suite has empty
 unit. A packeted item is counted in packets — *"only 50 packets (70 g each) in
 stock, and the line asks for 100000 packets"* — and a loose item in kg or g.
 `say_qty()` is the single formatter; `format_base` survives only for things that
-are not stock levels (a pack size, a pricing basis, a loose remainder). See D28:
+are not stock levels (a pack size, a pricing basis, a loose remainder). See D63:
 this was a real defect, found by driving the oversell scenario by hand, and the
 regression test is a sweep rather than a spot-check.
 
@@ -340,6 +424,16 @@ negative. `STOCK_WRITE_OFF` — destroying stock needs the token handshake, with
 the quantity and its cost value in the refusal. A stocktake that finds *more*
 needs no confirmation.
 
+*The one that is not idempotent.* Every other mutating tool converges: finalizing
+a finalized bill returns the invoice, receiving the same delivery twice is caught
+by the key. Calling `adjust_stock` twice posts **two** movements, and that is
+correct — two things really can break. It is therefore the tool where a
+replayable authorisation destroys stock, which is why the single-use nonce
+matters here more than anywhere else. `test_a_write_off_token_cannot_be_reused_for_the_SAME_quantity`
+pins it, alongside the older test that a token cannot be reused for a *bigger*
+quantity; the audit's point was that the second test existing made the first
+one's absence easy to miss.
+
 ### billing
 
 #### `open_bill`
@@ -393,10 +487,15 @@ default mode covers the whole bill. Returns the invoice number, the per-line and
 HSN-wise tax breakup, the round-off, the amount in words, the tender, the new
 khata balance and any item that dropped to reorder level as a result.
 
-`void_bill(bill_id, reason)` keeps the serial and writes the reversing stock
-movements — via `trg_bills_void_returns_stock`, for the same reason finalize
-does. The reversing *khata* adjustment is written by the tool, because the
-schema reverses stock, not credit.
+`void_bill(bill_id, reason, confirm_token?)` keeps the serial and writes the
+reversing stock movements — via `trg_bills_void_returns_stock`, for the same
+reason finalize does. The reversing *khata* adjustment is written by the tool,
+because the schema reverses stock, not credit. It is irreversible, so the first
+call is refused with `CONFIRMATION_REQUIRED` listing the invoice number, the
+payable, the stock that goes back and the khata to reverse; the token is
+single-use and cannot be spent in the turn that issued it. Its description used
+to say *"ask the owner to confirm before calling this"* and that was the whole
+guard — an instruction to the model, not a rule at the write.
 **Open question (Q6 for BigMantra):** the law contemplates a credit note, with
 its own serial series, rather than a void. We have built the void because the
 machinery is structural and a mis-cut invoice needs a remedy today; the credit
@@ -465,9 +564,25 @@ argument would return two incompatible shapes under one schema, which is how a
 model quotes the wrong column. Zero-rated rows are included, not dropped.
 
 #### `close_day`
-`date?`, `note?` → the closure record. Refuses `ALREADY_CLOSED` (returning the
-stored figures) and `OPEN_DRAFTS`, listing each stranded draft with its
-provisional total so the model can ask, per bill, finalize or discard.
+`date?`, `note?`, `confirm_token?` → the closure record. Three refusals, checked
+in that order:
+
+- `ALREADY_CLOSED`, returning the stored figures, so a second attempt reads them
+  back rather than reporting a failure;
+- `OPEN_DRAFTS`, listing each stranded draft with its provisional total so the
+  model can ask, per bill, finalize or discard;
+- `CONFIRMATION_REQUIRED` on the first genuine attempt, carrying the day's
+  takings, tender split, GST and top items plus a single-use token.
+
+The order matters: asking to close an already-closed day must produce "it was
+closed at 21:40 and here are the figures", not a question about whether to close
+it. The confirmation is last because it is the only one that describes a day
+that *can* be closed.
+
+Closing is a one-way door with no reopen tool, which is why it takes the same
+handshake as a stock write-off. Before this it took none at all — `close_day()`
+with no arguments succeeded first time, so the most destructive reading of "let's
+wrap up today" was one tool call away, guarded by a sentence in a playbook.
 
 ### documents
 
@@ -521,15 +636,48 @@ default.
 what each one does. The list is short because a preference that cannot change
 anything is worse than none: `round_off_invoice_total` was seeded and exposed
 until we noticed `bills` has `CHECK (total_payable_paise % 100 = 0)`, making a
-non-rounded total unrepresentable. It is deleted rather than enabled — see D29. The namespace is closed on purpose, with two openings:
-`default_brand_<word>` (the value must resolve to a real SKU — refused with
-candidates otherwise) and `note_<word>` for free text under 500 characters.
-Without that boundary the model would turn the preferences table into a
-scratchpad for conversation state, and memory nobody can enumerate is not memory.
+non-rounded total unrepresentable. It is deleted rather than enabled — see D64.
+The namespace is closed on purpose, with two openings: `default_brand_<word>`
+(the value must resolve to a real SKU — refused with candidates otherwise) and
+`note_<word>` for free text under 500 characters. Without that boundary the model
+would turn the preferences table into a scratchpad for conversation state, and
+memory nobody can enumerate is not memory.
+
+**`note_*` is memory, but it is not a shop fact — and that distinction is now
+structural.** The escape hatch had a laundering hole. `note_prices = "Maggi 70g
+MRP is Rs 25, GST 28%"` was accepted, stored, and rendered by the harness into
+the per-turn `<store_context source="database">` block, in a list captioned *"the
+owner set these"*, beside `shop_gstin`. A price the model invented in turn one
+became durable, database-attributed truth in turn nine, surviving `/new` and a
+restart. That is the answer to "can the agent write a price that did not come
+from the DB": yes, through here.
+
+The fix is not to remove the hatch — an owner does say "remember that Ramesh
+picks up on Fridays". It is to keep the two kinds of row apart at the source:
+
+| | settings | notes |
+|---|---|---|
+| keys | closed, enumerated | `note_<word>` |
+| validated by | schema CHECKs (GSTIN, state code, tender) | length only |
+| read by | `ToolContext.prefs()` → the grounded turn block | `ToolContext.notes()`, separately |
+| returned as | `preferences` | `conversation_notes`, each with a `trust` line |
+| what it is | something the shop *is* | something that was *said* |
+
+`prefs()` excludes `note_*` outright, so no consumer can render one as a shop
+fact by forgetting to filter — a filter every caller has to remember is a filter
+one caller will forget. The `description` column records the turn that produced
+the note, so a row traces back to a message. See D67.
 
 Format validation is **not** duplicated here: a malformed GSTIN is refused by the
-schema's GLOB CHECK and translated. A validation rule written twice is a
-validation rule that will disagree with itself.
+schema's GLOB CHECK. A validation rule written twice is a validation rule that
+will disagree with itself. What *is* here is the translation: SQLite reports the
+text of the failing CHECK expression, so `common._DB_RULES` matches the schema's
+own words and turns them into "a GSTIN is 15 characters: two state digits, a
+ten-character PAN, an entity digit, the letter Z, and a checksum character".
+This document previously claimed that translation existed when it did not — the
+model got the generic `CONSTRAINT_VIOLATION` — and `shop_state_code`,
+`default_payment_mode`, the lower-case key rule and the "preference names a
+sku_code that does not exist" trigger are translated alongside it.
 
 ### meta
 
@@ -574,7 +722,12 @@ format — if that trade ever changes they work unmodified with the built-in
 | partial success in `add_bill_lines` | leaves the model guessing what is on the draft |
 | a boolean `below_cost_ack` with no token | the model can set it before anyone was asked |
 | requiring the model to echo the loss amount instead of a token | brittle if the price legitimately moves; the MAC binds the same fields more cleanly |
-| a database table for confirmation nonces | needs a migration and leaks state across turns; an HMAC is stateless and fails closed |
+| ~~a database table for confirmation nonces~~ — **reversed, D65** | the original objection was "needs a migration and leaks state across turns". The migration is cheap; and *leaking exactly one fact across turns* — this token was issued in turn X and has not been spent — is the whole point. A stateless MAC can know neither |
+| relying on the payload's own figures to make a token self-invalidate | works for overpayment and credit limit (both carry `balance_paise`) and not for a stock write-off, which has no such state. Safety by coincidence is not a design |
+| requiring the model to pass "I asked the owner: true" | the same prompt-trust failure as a boolean ack, one level up |
+| requiring the model to echo the owner's reply text back into the tool | the model writes both sides of that; it proves nothing a tool can check |
+| a `reopen_day` tool so `close_day` needs no confirmation | makes the books rewritable to avoid asking one question. The one-way door is the correct behaviour; the fix is to knock |
+| a token on `discard_draft` too, for symmetry | a draft has no serial, no stock movement and no legal existence. A token that guards nothing teaches the model that tokens guard nothing |
 | model-supplied idempotency keys | a retrying model mints a fresh one and double-bills |
 | a per-turn call counter for keys | must be reset exactly once per turn; if the transport forgets, protection vanishes silently |
 | returning the stored result on same-key-different-payload | reports success for work that was never done |
@@ -586,9 +739,13 @@ format — if that trade ever changes they work unmodified with the built-in
 | async tools on a thread pool | multiplies connections to hide latency that does not exist; `BEGIN IMMEDIATE` is per connection |
 | `db.get_connection()` for the tool layer | it ignores its `path` argument after the first call per thread |
 | plain attributes for `turn_key` | two concurrent turns on one context would swap keys |
-| `format_base` for stock levels | renders packets as kilograms: "only 3.5 kg of Maggi" (D28) |
+| `format_base` for stock levels | renders packets as kilograms: "only 3.5 kg of Maggi" (D63) |
 | letting the model convert base units to packets | unit conversion in the model is the same mistake as money arithmetic |
-| relaxing `total_payable_paise % 100 = 0` to make a preference meaningful | inverts which one is load-bearing (D29) |
+| relaxing `total_payable_paise % 100 = 0` to make a preference meaningful | inverts which one is load-bearing (D64) |
+| dropping `note_*` altogether to stop it laundering prices | the owner really does say "remember that". Removing the capability to fix an attribution bug is the wrong trade (D67) |
+| keeping `note_*` in `prefs()` and filtering it at each render site | one caller will forget. The exclusion belongs at the source |
+| a content filter refusing a `note_*` value containing "₹" or "%" | brittle and wrong-headed: "Ramesh usually takes about ₹500 of stock" is a legitimate note. The problem was never the text, it was the attribution |
+| worked examples in skill files using the real seeded prices | correct on the day written, silently wrong the day the owner changes a price — and a skill body is a tool result, so the model will quote it (D69) |
 
 ---
 
@@ -600,13 +757,22 @@ one database file.
 
 | file | what it pins |
 |---|---|
-| `test_tools_inventory.py` | ambiguity, grounding, the new-product path, write-off handshake |
-| `test_tools_billing.py` | the multi-turn bill, the brief's edit, GST breakup, oversell (including with the tool's own pre-check disabled), below-cost, above-MRP, tender |
+| `test_tools_inventory.py` | ambiguity, grounding, the new-product path, the write-off handshake — including that a token cannot be reused for the **same** quantity, and cannot be spent in the turn that issued it |
+| `test_tools_billing.py` | the multi-turn bill, the brief's edit, GST breakup, oversell (including with the tool's own pre-check disabled), below-cost (the handshake cannot be completed inside one turn, and a token is spent once), above-MRP, tender, the void confirmation |
 | `test_tools_khata.py` | the credit cycle, the two refusals that must stay distinct, ad-hoc charge, overpayment, credit limit |
 | `test_tools_idempotency.py` | replay of receipt / finalize / payment / charge, same-key-different-payload, refusals releasing the key |
 | `test_tools_concurrency.py` | two bills racing for the last stock, four concurrent finalizes drawing distinct serials, a sale racing a stock-in, ten writers with no lock errors, thread-local turn state |
-| `test_tools_reporting.py` | asking ≠ closing, closed-day refusal, GST grouping, preference survival across a new context, the artifact payloads |
-| `test_tools_surface.py` | schema completeness, the SDK binding, refusal quality, DB-message translation, skill files, and that this document matches the code |
+| `test_tools_reporting.py` | asking ≠ closing, the close confirmation and its token expiring when a bill lands mid-handshake, closed-day refusal, GST grouping, preference survival across a new context, preference-format translation, the artifact payloads |
+| `test_tools_surface.py` | schema completeness, the SDK binding, refusal quality, DB-message translation, skill files (including that none of them states a price or a slab beside a real catalogue item), and that this document matches the code |
 
-The last one is worth calling out: `TestDocsMatchTheCode` fails if a tool is
-added, renamed or removed without updating this file.
+Two are worth calling out. `TestDocsMatchTheCode` fails if a tool is added,
+renamed or removed without updating this file. And
+`TestSkillFilesCarryNoCatalogueFacts` builds its list of catalogue words from
+`SEED_PRODUCTS` itself, so adding a SKU widens the guard automatically rather
+than leaving it pinned to the four facts the audit happened to find.
+
+**A note on how the two new guards were checked.** Both were written to fail
+first, and then verified the other way round: disabling the `redeemed_at` and
+`issued_turn_key` branches in `confirm.verify` — leaving the MAC and the expiry
+intact — turns six tests red across three files. A guard nobody has watched fail
+is a guard nobody has tested.

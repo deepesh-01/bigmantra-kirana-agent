@@ -432,7 +432,8 @@ def add_bill_lines(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
                        "qty_base": qty_base, "gross_paise": lt.gross_paise,
                        "cogs_paise": cogs}
             valid, why = confirm.verify(line.get("confirm_token"),
-                                        confirm.ConfirmKind.BELOW_COST, payload)
+                                        confirm.ConfirmKind.BELOW_COST, payload,
+                                        conn=conn, turn_key=ctx.turn_key)
             if not valid:
                 return refuse(
                     tool, RefusalCode.BELOW_COST,
@@ -449,15 +450,17 @@ def add_bill_lines(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
                         "loss": money(cogs - lt.gross_paise),
                         "unit_price": money(unit_price),
                         "catalogue_price": money(product["sell_price_paise"]),
-                        "confirm_token": confirm.issue(confirm.ConfirmKind.BELOW_COST,
-                                                       payload),
+                        "confirm_token": confirm.issue(
+                            confirm.ConfirmKind.BELOW_COST, payload,
+                            conn=conn, turn_key=ctx.turn_key, actor=ctx.actor),
                         "token_check": why,
                     },
                     next_steps=[
                         ("Put the loss to the owner in rupees and ask whether to clear it "
-                        "at that price anyway."),
-                        ("Only if they say yes, call add_bill_lines again with the same "
-                        "line plus confirm_token."),
+                        "at that price anyway. End your turn on the question."),
+                        ("Only after they answer, call add_bill_lines again with the same "
+                        "line plus confirm_token. Sending it back in this same message "
+                        "is refused — the owner cannot have answered yet."),
                         "The acknowledgement is recorded against the invoice line.",
                     ],
                 )
@@ -729,7 +732,8 @@ def finalize_bill(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
                 payload = {"customer_id": customer["id"], "amount_paise": khata_total,
                            "balance_paise": balance, "limit_paise": limit}
                 valid, why = confirm.verify(confirm_token,
-                                            confirm.ConfirmKind.CREDIT_LIMIT, payload)
+                                            confirm.ConfirmKind.CREDIT_LIMIT, payload,
+                                            conn=conn, turn_key=ctx.turn_key)
                 if not valid:
                     return refuse(
                         tool, RefusalCode.CREDIT_LIMIT,
@@ -740,11 +744,14 @@ def finalize_bill(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
                                  "balance": money(balance), "limit": money(limit),
                                  "after_sale": money(balance + khata_total),
                                  "confirm_token": confirm.issue(
-                                     confirm.ConfirmKind.CREDIT_LIMIT, payload),
+                                     confirm.ConfirmKind.CREDIT_LIMIT, payload,
+                                     conn=conn, turn_key=ctx.turn_key,
+                                     actor=ctx.actor),
                                  "token_check": why},
                         next_steps=[("Tell the owner the balance and the limit and ask "
-                                    "whether to allow it."),
-                                    "If yes, re-call finalize_bill with confirm_token."])
+                                    "whether to allow it, and end your turn there."),
+                                    ("After they answer, re-call finalize_bill with "
+                                    "confirm_token.")])
 
     shortfall = _oversell_message(conn, rows, bill["id"])
     if shortfall is not None:
@@ -983,23 +990,31 @@ def _finalized_view(conn: sqlite3.Connection, bill: sqlite3.Row) -> dict[str, An
     mutating=True,
     rules=("a finalized invoice is voided, never deleted — the serial stays accounted for",
            ("voiding writes reversing stock movements and, for a credit sale, a "
-           "reversing khata adjustment")),
+           "reversing khata adjustment"),
+           ("irreversible: refused with CONFIRMATION_REQUIRED and a single-use token "
+           "until the owner has been shown what unwinds")),
     description=(
         "Void a finalized invoice that was cut in error. The serial is kept (GST "
         "requires it), the stock goes back on the shelf as reversing movements, and a "
-        "credit sale's khata charge is reversed. Requires a reason. Ask the owner to "
-        "confirm before calling this — it cannot be undone."
+        "credit sale's khata charge is reversed. Requires a reason. It cannot be undone, "
+        "so the first call is REFUSED with the invoice number, the total, the stock that "
+        "would go back and any khata that would be reversed, plus a confirm_token: read "
+        "those to the owner, and only call again with the token once they have answered."
     ),
     schema=obj(
         {
             "bill_id": string("The finalized bill to void."),
             "reason": string("Why it is being voided. Mandatory and recorded."),
+            "confirm_token": string(
+                "Only when re-sending after a CONFIRMATION_REQUIRED refusal, using the "
+                "token that refusal returned, in a later message than the one that got "
+                "it."),
         },
         required=["bill_id", "reason"],
     ),
 )
 def void_bill(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
-              reason: str) -> ToolResult:
+              reason: str, confirm_token: str | None = None) -> ToolResult:
     tool = "void_bill"
     bill = _bill(conn, bill_id)
     if bill is None:
@@ -1015,6 +1030,53 @@ def void_bill(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
         return refuse(tool, RefusalCode.INVALID_ARGUMENT, "A void must record a reason.")
 
     rows = conn.execute("SELECT * FROM bill_items WHERE bill_id=?", (bill["id"],)).fetchall()
+    khata_before = conn.execute(
+        "SELECT SUM(amount_paise) AS a, customer_id FROM payments"
+        " WHERE bill_id=? AND mode='khata' GROUP BY customer_id", (bill["id"],)
+    ).fetchone()
+    khata_amount = (khata_before["a"] or 0) if khata_before else 0
+
+    # Voiding unwinds an issued tax document, puts stock back and rewrites a
+    # customer's credit. Writing off two packets of Maggi needs the owner's
+    # say-so; unwinding a whole invoice must not need less. Same handshake, and
+    # the payload carries the figures so a token cannot survive the bill
+    # changing underneath it.
+    payload = {"bill_id": bill["id"], "invoice_no": bill["invoice_no"],
+               "payable_paise": bill["total_payable_paise"],
+               "khata_paise": khata_amount}
+    valid, why = confirm.verify(confirm_token, confirm.ConfirmKind.VOID_INVOICE,
+                                payload, conn=conn, turn_key=ctx.turn_key)
+    if not valid:
+        return refuse(
+            tool, RefusalCode.CONFIRMATION_REQUIRED,
+            f"Voiding {bill['invoice_no']} unwinds an issued tax invoice for "
+            f"{format_paise(bill['total_payable_paise'])}. It cannot be undone, so it "
+            f"needs the owner's say-so. Nothing has been changed.",
+            details={
+                "bill_id": bill["id"],
+                "invoice_no": bill["invoice_no"],
+                "business_date": bill["business_date"],
+                "customer": bill["customer_name_snapshot"],
+                "payable": money(bill["total_payable_paise"]),
+                "reason": reason.strip(),
+                "stock_that_goes_back": [
+                    {"sku_code": r["sku_code"], "name": r["name_snapshot"],
+                     "quantity_display": r["qty_display"]} for r in rows],
+                "khata_to_reverse": money(khata_amount) if khata_amount else None,
+                "confirm_token": confirm.issue(
+                    confirm.ConfirmKind.VOID_INVOICE, payload,
+                    conn=conn, turn_key=ctx.turn_key, actor=ctx.actor),
+                "token_check": why,
+            },
+            next_steps=[
+                ("Read the invoice number, the total and what goes back on the shelf to "
+                "the owner, and ask whether to void it. End your turn on that question."),
+                ("Only after they answer, call void_bill again with the same bill_id and "
+                "reason plus confirm_token."),
+                ("If the invoice is only partly wrong, ask whether they want it voided "
+                "and re-cut, or left alone."),
+            ],
+        )
 
     # One statement. `trg_bills_void_returns_stock` derives the reversing
     # movements from bill_items, for the same reason finalize does: a caller
@@ -1025,10 +1087,7 @@ def void_bill(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
         " void_reason=? WHERE id=?", (reason.strip(), bill["id"]))
 
     # The khata, however, is ours: the schema reverses stock, not credit.
-    khata = conn.execute(
-        "SELECT SUM(amount_paise) AS a, customer_id FROM payments"
-        " WHERE bill_id=? AND mode='khata' GROUP BY customer_id", (bill["id"],)
-    ).fetchone()
+    khata = khata_before
     if khata and khata["a"]:
         conn.execute(
             "INSERT INTO khata_entries(customer_id, entry_type, delta_paise, bill_id,"
@@ -1045,6 +1104,7 @@ def void_bill(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
         "stock_returned": [{"sku_code": r["sku_code"], "quantity_display": r["qty_display"]}
                            for r in rows],
         "khata_reversed": money(khata["a"]) if khata and khata["a"] else None,
+        "confirmed_by_owner": True,
         "_note": ("The invoice number stays allocated and the row stays in the books — "
                   "GST requires the serial to remain accounted for."),
     })

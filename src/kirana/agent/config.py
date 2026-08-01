@@ -13,7 +13,12 @@ from pathlib import Path
 
 from ..db import DEFAULT_DB_PATH
 
-__all__ = ["AgentConfig", "TelegramConfig", "load_dotenv_if_present"]
+__all__ = [
+    "AgentConfig",
+    "TelegramConfig",
+    "load_dotenv_if_present",
+    "resolve_cli_path",
+]
 
 log = logging.getLogger(__name__)
 
@@ -129,6 +134,54 @@ class AgentConfig:
             cli_path=os.environ.get("KIRANA_CLAUDE_CLI_PATH") or None,
             env=env,
         )
+
+
+def resolve_cli_path(configured: str | None = None) -> tuple[str, str]:
+    """The ``claude`` binary that will *actually* be used, and how it was found.
+
+    ``--check`` used to print ``shutil.which("claude")``, which on this machine
+    is ``~/.local/bin/claude`` — and the runtime then used a different binary,
+    the one bundled inside the ``claude-agent-sdk`` wheel in ``.venv``. Harmless
+    until it is not: the deployment section of ``docs/HARNESS.md`` turns on which
+    binary runs (glibc vs musl, no Node in the image), so a check that reports
+    the wrong one is worse than no check.
+
+    So this mirrors ``SubprocessCLITransport._find_cli`` in the installed SDK,
+    which prefers the bundled binary over ``PATH``. Read off the package rather
+    than assumed; if a future SDK changes the order this will drift, which is why
+    it returns the *reason* alongside the path and a test pins the order.
+    """
+    if configured:
+        return configured, "KIRANA_CLAUDE_CLI_PATH"
+
+    try:
+        import claude_agent_sdk
+
+        bundled = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
+        if bundled.is_file():
+            return str(bundled), "bundled in the claude-agent-sdk wheel"
+    except ImportError:  # pragma: no cover - the SDK is a declared dependency
+        pass
+
+    import shutil
+
+    found = shutil.which("claude")
+    if found:
+        return found, "PATH"
+
+    # The SDK's own fallback list, in its order.
+    for candidate in (
+        Path.home() / ".npm-global/bin/claude",
+        Path("/usr/local/bin/claude"),
+        Path.home() / ".local/bin/claude",
+        Path.home() / "node_modules/.bin/claude",
+        Path.home() / ".yarn/bin/claude",
+        Path.home() / ".claude/local/claude",
+    ):
+        if candidate.is_file():
+            return str(candidate), "SDK fallback location"
+
+    return "NOT FOUND — set KIRANA_CLAUDE_CLI_PATH", "nowhere"
 
 
 @dataclass(frozen=True)

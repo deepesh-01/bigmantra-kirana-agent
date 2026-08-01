@@ -37,13 +37,60 @@ class TestAskingIsNotClosing:
 
 
 class TestCloseDay:
+    def test_the_first_call_asks_rather_than_closing(self, agent, ctx, sku):
+        """M7. Locking the books is irreversible and there is no reopen tool.
+
+        `close_day()` with no arguments used to succeed outright, so the most
+        destructive reading of an ambiguous message ("let's wrap up") had nothing
+        but a skill file in front of it — while writing off two packets of Maggi
+        needed an HMAC. The refusal is also the useful shape: it carries the
+        day's figures, which is exactly what the owner has to see before saying
+        yes.
+        """
+        sell(agent, sku("maggi"), "6", "cash", "tg:7:5")
+        agent.turn("tg:7:6")
+        r = agent.refusal("close_day")
+        assert r["code"] == "CONFIRMATION_REQUIRED"
+        assert r["details"]["total_sales"]["display"] == "₹84.00"
+        assert r["details"]["bill_count"] == 1
+        assert "confirm_token" in r["details"]
+        assert ctx.connection().execute(
+            "SELECT COUNT(*) FROM day_closures").fetchone()[0] == 0, "nothing closed"
+
+    def test_the_token_cannot_be_redeemed_in_the_turn_that_issued_it(self, agent, ctx,
+                                                                     sku):
+        """C3. The refusal hands over a valid token; the loop must not spend it."""
+        sell(agent, sku("maggi"), "6", "cash", "tg:7:7")
+        agent.turn("tg:7:8")
+        token = agent.refusal("close_day")["details"]["confirm_token"]
+        again = agent.refusal("close_day", confirm_token=token)
+        assert again["code"] == "CONFIRMATION_REQUIRED"
+        assert "has not answered it yet" in again["details"]["token_check"]
+        assert ctx.connection().execute(
+            "SELECT COUNT(*) FROM day_closures").fetchone()[0] == 0
+
+    def test_a_bill_finalized_between_question_and_answer_invalidates_the_token(
+            self, agent, sku):
+        """The owner confirmed *these* figures. If they move, they are asked again."""
+        code = sku("maggi")
+        sell(agent, code, "6", "cash", "tg:7:9a")
+        agent.turn("tg:7:9b")
+        token = agent.refusal("close_day")["details"]["confirm_token"]
+        sell(agent, code, "2", "cash", "tg:7:9c")
+        agent.turn("tg:7:9d")
+        r = agent.refusal("close_day", confirm_token=token)
+        assert r["code"] == "CONFIRMATION_REQUIRED"
+        assert "does not match this request" in r["details"]["token_check"]
+        assert r["details"]["total_sales"]["display"] == "₹112.00"
+
     def test_closing_records_the_event_and_blocks_later_sales(self, agent, ctx, sku):
         code = sku("maggi")
         sell(agent, code, "6", "cash", "tg:7:10")
         agent.turn("tg:7:11")
-        data = agent.ok("close_day")
+        data = agent.handshake("close_day")
         assert data["bill_count"] == 1
         assert data["cash_in_till"]["display"] == "₹84.00"
+        assert data["confirmed_by_owner"] is True
 
         # a sale can no longer be dated into the closed day
         agent.turn("tg:7:12")
@@ -58,11 +105,20 @@ class TestCloseDay:
     def test_closing_twice_returns_the_stored_figures(self, agent, sku):
         sell(agent, sku("maggi"), "6", "cash", "tg:7:20")
         agent.turn("tg:7:21")
-        agent.ok("close_day")
+        agent.handshake("close_day")
         agent.turn("tg:7:22")
         r = agent.refusal("close_day")
         assert r["code"] == "ALREADY_CLOSED"
         assert r["details"]["total_sales"]["display"] == "₹84.00"
+
+    def test_already_closed_is_answered_before_the_confirmation_is_asked_for(
+            self, agent, sku):
+        """Asking to close a closed day must not produce a question about closing it."""
+        sell(agent, sku("maggi"), "6", "cash", "tg:7:23")
+        agent.turn("tg:7:24")
+        agent.handshake("close_day")
+        agent.turn("tg:7:25")
+        assert agent.refusal("close_day")["code"] == "ALREADY_CLOSED"
 
     def test_open_drafts_block_the_close_and_are_named(self, agent, sku):
         agent.turn("tg:7:30")
@@ -79,7 +135,7 @@ class TestCloseDay:
         agent.turn("tg:7:32")
         agent.ok("discard_draft", bill_id=str(bill_id))
         agent.turn("tg:7:33")
-        agent.ok("close_day")
+        agent.handshake("close_day")
 
 
 class TestGstSummary:
@@ -149,10 +205,30 @@ class TestPreferences:
         assert {c["sku_code"] for c in r["details"]["did_you_mean"]} == {
             "AASH-ATTA-5KG", "LOOSE-ATTA"}
 
-    def test_a_malformed_gstin_is_refused_by_the_database_not_by_us(self, agent):
+    def test_a_malformed_gstin_is_refused_by_the_database_and_explained_by_us(
+            self, agent):
+        """The guard is the schema's GLOB CHECK; the *sentence* is ours.
+
+        The tool does not re-validate — a rule written twice disagrees with
+        itself. But the model has to be able to say something better than "the
+        store's books refused that change", which is what came back before the
+        `_DB_RULES` patterns existed. SQLite reports the text of the failing
+        CHECK, so the translation keys off the schema's own words.
+        """
         r = agent.refusal("set_preference", key="shop_gstin", value="NOT-A-GSTIN")
-        assert r["code"] == "CONSTRAINT_VIOLATION"
-        assert "CHECK" in r["details"]["db_error"]
+        assert r["code"] == "INVALID_ARGUMENT"
+        assert "CHECK" in r["details"]["db_error"], "still the database's refusal"
+        assert "15 characters" in r["message"]
+        assert r["next_steps"]
+
+    def test_the_other_preference_formats_are_explained_too(self, agent):
+        state = agent.refusal("set_preference", key="shop_state_code", value="Maharashtra")
+        assert state["code"] == "INVALID_ARGUMENT"
+        assert "two digits" in state["message"]
+
+        mode = agent.refusal("set_preference", key="default_payment_mode", value="bitcoin")
+        assert mode["code"] == "INVALID_ARGUMENT"
+        assert "cash, upi, card or khata" in mode["message"]
 
     def test_a_user_preference_shadows_the_shop_default(self, agent, ctx):
         assert ctx.pref("default_payment_mode") == "upi"        # seeded shop-wide

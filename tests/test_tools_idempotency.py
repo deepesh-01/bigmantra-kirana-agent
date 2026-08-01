@@ -147,17 +147,43 @@ class TestReplay:
 
 
 class TestRefusalsDoNotBurnTheKey:
-    def test_the_owner_can_confirm_and_retry_the_same_call(self, agent, sku):
-        """A refusal has no effect, so it must not be remembered as one."""
-        code = sku("maggi")
+    def test_the_identical_call_can_be_retried_after_a_refusal(self, agent, sku):
+        """A refusal has no effect, so it must not be remembered as one.
+
+        The key is ``turn_key # tool # hash(args)``, so this needs the *same*
+        arguments in the *same* turn — otherwise the retry has a different key
+        and the test proves nothing. What changes between the two calls is the
+        world, not the call: the customer did not exist, then did.
+
+        This used to be written with the below-cost handshake (refuse, then the
+        same call plus the token, in one turn). That was demonstrating audit
+        finding C3 as though it were a feature: the model answering its own
+        question with nothing sent to the owner. The token handshake now refuses
+        that, so the key-release property is pinned with a refusal that has
+        nothing to do with confirmation.
+        """
         agent.turn("tg:7:20")
+        assert agent.refusal("record_khata_payment", customer_name="Ramesh",
+                             amount_rupees="100")["code"] == "UNKNOWN_CUSTOMER"
+
+        agent.ok("create_customer", name="Ramesh", opening_balance_rupees="500")
+
+        # byte-identical call, same turn, therefore the same idempotency key
+        data = agent.ok("record_khata_payment", customer_name="Ramesh",
+                        amount_rupees="100")
+        assert data["balance_now"]["display"] == "₹400.00"
+        assert "replayed" not in data
+
+    def test_a_confirmation_retry_is_not_blocked_by_the_key(self, agent, sku):
+        """The handshake still has to be able to complete across two turns."""
+        code = sku("maggi")
+        agent.turn("tg:7:20a")
         bill_id = agent.ok("open_bill")["bill"]["bill_id"]
-        r = agent.refusal("add_bill_lines", bill_id=str(bill_id), lines=[
-            {"sku_code": code, "quantity": "4", "override_unit_price_rupees": "10"}])
-        # same turn, same tool, owner has now said yes
+        line = {"sku_code": code, "quantity": "4", "override_unit_price_rupees": "10"}
+        r = agent.refusal("add_bill_lines", bill_id=str(bill_id), lines=[line])
+        agent.turn("tg:7:20b")
         data = agent.ok("add_bill_lines", bill_id=str(bill_id), lines=[
-            {"sku_code": code, "quantity": "4", "override_unit_price_rupees": "10",
-             "confirm_token": r["details"]["confirm_token"]}])
+            {**line, "confirm_token": r["details"]["confirm_token"]}])
         assert data["bill"]["lines"][0]["below_cost_acknowledged"] is True
 
     def test_a_refused_key_is_released(self, agent, ctx, sku):

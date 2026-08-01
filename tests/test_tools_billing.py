@@ -240,8 +240,65 @@ class TestBelowCostGuard:
         r = agent.refusal("add_bill_lines", bill_id=str(bill_id), lines=[
             {"sku_code": sku("maggi"), "quantity": "4",
              "override_unit_price_rupees": "10",
-             "confirm_token": "cfm1.99999999999.deadbeefdeadbeefdeadbeefdeadbeef"}])
+             "confirm_token": ("cfm2.99999999999.deadbeefdeadbeefdeadbeefdeadbeef."
+                               "0123456789abcdef0123456789abcdef")}])
         assert r["code"] == "BELOW_COST"
+        assert "does not match this request" in r["details"]["token_check"]
+
+    def test_the_handshake_cannot_be_completed_inside_one_turn(self, agent, ctx, sku):
+        """C3, on the guardrail the brief names by name.
+
+        The refusal hands the model a *valid* token, and the SDK agent loop lets
+        it call the same tool again before emitting any text. So:
+
+            add_bill_lines(... price 1)                -> BELOW_COST + token
+            add_bill_lines(... price 1, confirm_token) -> ok, acknowledged
+
+        completed the whole handshake with no word reaching the owner. The token
+        bound the *act*; it did not bind a *round trip*. Now it binds both: the
+        nonce records the turn that issued it and refuses to be spent in that
+        turn.
+        """
+        maggi = sku("maggi")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.turn("tg:7:64")
+        line = {"sku_code": maggi, "quantity": "4",
+                "override_unit_price_rupees": "1"}
+        first = agent.refusal("add_bill_lines", bill_id=str(bill_id), lines=[line])
+        assert first["code"] == "BELOW_COST"
+
+        second = agent.refusal("add_bill_lines", bill_id=str(bill_id), lines=[
+            {**line, "confirm_token": first["details"]["confirm_token"]}])
+        assert second["code"] == "BELOW_COST"
+        assert "has not answered it yet" in second["details"]["token_check"]
+        assert agent.ok("get_draft_bill",
+                        bill_id=str(bill_id))["bill"]["totals"]["line_count"] == 0
+
+        # the owner replies; that is a new update and the token is now spendable
+        agent.turn("tg:7:65")
+        data = agent.ok("add_bill_lines", bill_id=str(bill_id), lines=[
+            {**line, "confirm_token": first["details"]["confirm_token"]}])
+        assert data["bill"]["lines"][0]["below_cost_acknowledged"] is True
+
+    def test_a_below_cost_token_is_spent_once(self, agent, sku):
+        """C2 on the billing side: one 'yes' authorises one line, not a licence."""
+        maggi = sku("maggi")
+        agent.turn("tg:7:66")
+        bill_a = agent.ok("open_bill")["bill"]["bill_id"]
+        line = {"sku_code": maggi, "quantity": "4",
+                "override_unit_price_rupees": "10"}
+        token = agent.refusal("add_bill_lines", bill_id=str(bill_a),
+                              lines=[line])["details"]["confirm_token"]
+        agent.turn("tg:7:67")
+        agent.ok("add_bill_lines", bill_id=str(bill_a), lines=[
+            {**line, "confirm_token": token}])
+
+        # same bill, same line, same token, a later message
+        agent.turn("tg:7:68")
+        r = agent.refusal("add_bill_lines", bill_id=str(bill_a), lines=[
+            {**line, "confirm_token": token}])
+        assert r["code"] == "BELOW_COST"
+        assert "already used" in r["details"]["token_check"]
 
 
 class TestOtherGuards:
@@ -356,13 +413,44 @@ class TestVoid:
         invoice = agent.ok("finalize_bill", bill_id=str(bill_id),
                            payments=[{"mode": "cash"}])["invoice_no"]
         agent.turn("tg:7:101")
-        data = agent.ok("void_bill", bill_id=str(bill_id), reason="wrong customer")
+        data = agent.handshake("void_bill", bill_id=str(bill_id),
+                               reason="wrong customer")
         assert data["invoice_no"] == invoice
+        assert data["confirmed_by_owner"] is True
         assert on_hand(ctx, maggi) == before
         conn = ctx.connection()
         assert conn.execute("SELECT COUNT(*) FROM v_stock_drift").fetchone()[0] == 0
         assert conn.execute("SELECT invoice_no FROM bills WHERE id=?",
                             (bill_id,)).fetchone()[0] == invoice
+
+    def test_the_first_void_call_asks_and_shows_what_would_unwind(self, agent, ctx, sku):
+        """M7. `void_bill` used to rely on 'ask the owner to confirm' in its description.
+
+        Reversing an issued tax invoice — stock back on the shelf, a customer's
+        credit rewritten — is at least as serious as writing off two packets, and
+        that needs an HMAC. It now takes the same one, and the refusal doubles as
+        the thing the owner has to be shown.
+        """
+        maggi = sku("maggi")
+        before = on_hand(ctx, maggi)
+        bill_id = open_with(agent, {"sku_code": maggi, "quantity": "6"})
+        agent.turn("tg:7:110")
+        agent.ok("finalize_bill", bill_id=str(bill_id), payments=[{"mode": "cash"}])
+
+        agent.turn("tg:7:111")
+        r = agent.refusal("void_bill", bill_id=str(bill_id), reason="cut twice")
+        assert r["code"] == "CONFIRMATION_REQUIRED"
+        assert r["details"]["payable"]["display"] == "₹84.00"
+        assert r["details"]["stock_that_goes_back"][0]["quantity_display"] == \
+            "6 packets (70 g each)"
+        assert on_hand(ctx, maggi) == before - 420, "nothing reversed yet"
+        assert ctx.connection().execute(
+            "SELECT status FROM bills WHERE id=?", (bill_id,)).fetchone()[0] == "finalized"
+
+        # and the token it just handed over does not work in this same message
+        same = agent.refusal("void_bill", bill_id=str(bill_id), reason="cut twice",
+                             confirm_token=r["details"]["confirm_token"])
+        assert "has not answered it yet" in same["details"]["token_check"]
 
     def test_a_void_needs_a_reason(self, agent, sku):
         bill_id = open_with(agent, {"sku_code": sku("maggi"), "quantity": "4"})

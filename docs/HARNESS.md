@@ -1,7 +1,10 @@
 # The harness
 
-**Live bot: [@gupta_kirana_bot](https://t.me/gupta_kirana_bot)** (`gupta_kirana`, bot id `8880434806`).
-Message it and talk normally. `/new` starts a fresh conversation and changes nothing the shop knows.
+**Bot handle: `@gupta_kirana_bot`** (bot id `8880434806`), registered with BotFather. **It is not
+polling yet** — the token is provisioned and the transport is wired and tested, but no process has
+been left running against Telegram. §8 says what has and has not been exercised; that list is the
+authority, and this line is kept in step with it deliberately, because an earlier draft advertised a
+live bot on one page and admitted on another that it had never been polled.
 
 This document covers the agent runtime and the Telegram transport: how a turn flows, what is in the
 system prompt and what is deliberately not, how a redelivered update is stopped twice over, how the
@@ -78,10 +81,11 @@ turns, one reply. Nothing returns to the owner in between.
 
 1. **Claim the update.** `TransportStore.claim(turn_key)` — one `INSERT` inside `BEGIN IMMEDIATE`.
    A redelivery loses the insert and the turn ends here, before any model call. (§4)
-2. **Take the per-chat lock.** Two chats run concurrently; two messages in one chat serialise,
-   because the second is usually about the bill the first one opened.
-3. **Ground the turn.** `ctx.begin_turn(turn_key, owner_id)` puts the idempotency scope and the
-   shopkeeper's identity where the tools will find them — never as model-supplied arguments.
+2. **Take the per-chat lock**, and read the chat's `/new` epoch. Two chats run concurrently; two
+   messages in one chat serialise, because the second is usually about the bill the first one opened.
+3. **Ground the turn.** `ctx.begin_turn(turn_key, owner_id)` puts the shopkeeper's identity and the
+   turn key where the tools will find them — never as model-supplied arguments — and
+   `turn_scope(turn_key, replay=…)` opens the scope that numbers this turn's mutating calls. (§4)
 4. **Compose the prompt.** Preferences are read out of `owner_prefs` *now* and prepended as a fenced
    `<store_context>` block; the owner's words follow verbatim and last. (§5)
 5. **Run it.** `conversation.send(prompt, sink)` under an `asyncio.wait_for` ceiling
@@ -89,8 +93,9 @@ turns, one reply. Nothing returns to the owner in between.
    model moves on to its next tool call, so a slow turn shows progress instead of a blank screen.
 6. **Collect.** Text, tool names, artifact records scraped from the tool results, and the
    diagnostics off `ResultMessage`.
-7. **Persist and close the claim.** The SDK `session_id` goes to `agent_sessions`; the claim is
-   marked `done`, or `failed` with the reason.
+7. **Persist and close the claim.** The SDK `session_id` goes to `agent_sessions` — conditional on
+   the epoch from step 2, so a `/new` that landed mid-turn is not undone (§5). The claim is marked
+   `done`, or `failed` with the reason.
 
 Everything in that list is bookkeeping around the model's turn. None of it decides what the model
 should do.
@@ -187,52 +192,145 @@ the prompt, they enforce nothing. Delete all six and the books stay correct.
 Telegram redelivers an update when the long poll that carried it was never acknowledged — a network
 blip, a crash, a restart. The brief names this as a hard part, and it needs answering twice.
 
+> **This section was rewritten after an audit.** The earlier version claimed *"the same update
+> produces the same tool calls with the same arguments, which produce the same keys, which collide."*
+> The second half of that sentence was true; the first half was an assumption about a sampling model,
+> and it does not hold. A re-run that says `"50"` where the first pass said `"50 packets"` hashed
+> differently, so the keys did not collide, and fifty packets of Maggi were received twice for one
+> delivery of one message. What follows is what the code does now, and the guarantee is stated at the
+> end in the narrowest form that is actually true.
+
 ### Defence 1 — the transport, so no second turn starts
 
-`src/kirana/agent/store.py:claim` · migration `0002_transport.sql`
+`src/kirana/agent/store.py:claim` · migrations `0002_transport.sql`, `0004_transport_liveness.sql`
 
 The transport mints `turn_key = "tg:<chat_id>:<update_id>"` and claims it with a single `INSERT`
 inside `BEGIN IMMEDIATE`. The decision *is* the insert — there is no read-then-decide window, so two
-deliveries racing on two tasks cannot both win.
+deliveries racing on two tasks cannot both win. The row also records **which process** took the
+claim (`claimed_by`, a host/pid/random id minted once per process).
+
+| Row found | What happens | Why |
+|---|---|---|
+| none | run the turn | first delivery |
+| `done` | drop it, silently | the owner already has the answer |
+| `in_progress`, **claimed by this process** | drop it, silently | the first delivery is genuinely still running |
+| `in_progress`, **claimed by anyone else** | **do not run it; tell the owner it died** | that process is gone. See below. |
+| `in_progress`, this process, older than `STALE_TURN_SECONDS` (600 s) | same as above | backstop for a claim this process leaked |
+| `failed` | run again, **under the replay lock** (defence 2) | the turn ended and said so; a re-run may report, not re-apply |
+
+The third and fourth rows used to be one row with a ten-minute timer on it, and that was the second
+audit finding. A crashed worker is back in about two seconds and Telegram redelivers immediately, so
+the claim still reads `in_progress` and still looks fresh: the redelivery was dropped as "in flight",
+the owner got no reply, no error and no log line he could see, and the ten-minute path was never
+reached on any realistic crash timeline. **A timer cannot distinguish "running now" from "was running
+when the process died"; an instance id can, in one comparison.** Failing closed was right; failing
+silently was not, so an abandoned claim now produces:
+
+> *"I was part way through that message when I stopped running, and it came back to me after I
+> restarted. I have not run it again, because some of it may already have gone through. Ask me to
+> check the current state, then send it again if you need to."*
+
+Not re-running is deliberate. Re-sampling the model against a shop whose state has already partly
+moved cannot reproduce the original turn; it can only produce a mixture of replays and refusals with
+a confident sentence on the end. A flat, accurate report is worth more to a shopkeeper.
+
+This all lives in a table, not a set in memory, because **a process restart is precisely when
+Telegram redelivers**. `test_dedupe_survives_a_process_restart` closes one runtime, opens another
+against the same file and asserts the replay is dropped — an in-memory set passes every other test in
+the file and fails that one.
+
+### Defence 2 — the tool layer, for when a re-run legitimately happens
+
+`src/kirana/tools/idempotency.py`
+
+One path still re-enters the model under an update that has already run: a `failed` claim
+redelivered. There the tool layer is the only thing between the shop and a second effect.
+
+**Keys are positional, not argument-hashed.** `AgentRuntime` opens a `turn_scope(turn_key)` around
+every turn, so `derive_key` can number the mutating calls inside it:
 
 ```
-new                → run the turn
-status = done      → drop it. The owner already has the answer.
-status = in_progress, fresh   → drop it. The first delivery is still running.
-status = in_progress, > 10 min → run again. That is debris from a crash.
-status = failed    → run again. The owner is allowed to retry.
+key = "<turn_key>#<tool_name>#n<ordinal>"      # the Nth call of that tool in that turn
 ```
 
-It is a table, not a set in memory, because **a process restart is precisely when Telegram
-redelivers**. `test_dedupe_survives_a_process_restart` closes one runtime, opens another against the
-same file and asserts the replay is dropped — an in-memory set passes every other test in the file
-and fails that one.
+The first `receive_stock` of `tg:99:7001` is the same key on the original and on the re-run **whatever
+the model called the quantity the second time**. That is the property the audit found missing.
 
-Dropping a redelivery matters for more than correctness: it is a second reply to the owner and a
-second model call on the bill.
+`D18` had rejected a call counter, on the grounds that it must be reset exactly once per turn and
+that a transport which forgets makes replay protection disappear silently. Two things answer that
+now. The reset is not a separate thing to remember — the scope is a `with` block entered in the same
+method that claims the update, and leaving it destroys the counters. And forgetting is not silent:
+outside a scope `derive_key` does not use a stale counter, it falls back to the old argument
+fingerprint and marks the key `#h<hash>` instead of `#n<ordinal>`, so the weaker discipline is
+visible in the table and in the logs. A test asserts every key a turn writes carries `n`.
 
-### Defence 2 — the tool layer, for when a retry legitimately runs
+**Scopes are looked up by `turn_key`, not by thread and not by `ContextVar`.** Both were tried and
+both are wrong here. A `ContextVar` never reaches the tools at all: the Agent SDK dispatches an
+in-process MCP call from a task it spawned when the client *connected*, which copied its context long
+before the turn existed. A thread-local does reach them — one event loop, one thread — but two chats
+run concurrently by design, so "the scope on this thread" is whichever turn most recently suspended.
+`turn_key` is already the unique identity of an update and the tool call already carries it, so the
+lookup needs no ambient state at all. Two tests pin this: one runs two chats interleaved and asserts
+each gets its own ordinals, one dispatches through a task created *before* the turn began.
 
-The transport cannot cover the case that matters most: the process died *after* the stock moved but
-*before* the claim was marked done. The claim is stale, so the turn runs again — and it must be
-harmless.
+**Three things can happen to a mutating call in a re-run**, and none of them is "apply it again":
 
-It is, because the turn key is unchanged. `ToolContext.turn_key` carries it into every mutating tool
-call, and `idempotency.derive_key` turns it into
-`"<turn_key>#<tool_name>#<sha256(canonical args)[:16]>"`. The same update produces the same tool
-calls with the same arguments, which produce the same keys, which collide on the primary key of
-`idempotency_keys` — inside the same transaction as the effect. The stored result comes back marked
-`replayed: true`, which is the model's cue to report the original outcome rather than claim it did
-the work again.
+| Situation | Result |
+|---|---|
+| same slot, same arguments | the stored result, `replayed: true` |
+| same slot, **different arguments** (the model reworded itself) | `IDEMPOTENCY_KEY_REUSED` — refused, nothing applied, and the stored result is *not* handed back, because it answers a different question |
+| a slot the original never used (the re-run does *more* than the original did) | `CONSTRAINT_VIOLATION` with `reason: "replay_lock"` — an update that has already run cannot create a new effect |
 
-`test_a_crashed_turn_reruns_without_double_applying` defeats defence 1 on purpose (it rewrites the
-claim to look ten minutes stale), reruns the turn, and asserts: the model really did run again, the
-stock moved exactly once, there is exactly one bill, and `open_bill`, `add_bill_lines` and
-`finalize_bill` all came back flagged as replays.
+The third row is the replay lock, and it exists because positional keying alone does not cover a
+re-run that splits one `receive_stock` into two: the second call's key would be genuinely new.
+Reads are untouched, so the model can still find out what happened and tell the owner.
 
-`test_turn_key_is_the_prefix_of_every_idempotency_key` asserts that one identifier spans both seams,
-which is what stops the transport and the tool layer from disagreeing about what "the same update"
-means.
+**One more hole, closed in the same place.** `registry.dispatch` accepts an explicit
+`idempotency_key` for callers that are not the harness, and prefers it over the derived one. No tool
+schema advertises the property — there is a test asserting that — but *not advertised* is not *not
+accepted*, and the in-process MCP path does no JSON-Schema validation, so a model that guessed the
+name could supply three keys and receive the same stock three times. Inside a turn, the only keys
+honoured are the ones that turn's scope issued; anything else is refused before the transaction
+opens. (The tidier fix is for `registry.dispatch` to stop honouring the argument at all when a turn
+is in progress; that file belongs to the tools layer and the change is proposed there.)
+
+### What can honestly be guaranteed
+
+> For one Telegram `update_id`, **no mutating tool call is ever applied more than once**, however
+> differently the model phrases itself on a second pass. A re-run either returns the stored result or
+> is refused; it cannot create a new effect.
+
+And what is *not* guaranteed, stated because the last version of this page overclaimed:
+
+- **A re-run is not a faithful replay.** If the model's second pass differs, some calls come back as
+  refusals rather than stored results. The books stay right; the reply is "that was already
+  processed, here is where things stand", not a re-enactment.
+- **The strong keying needs a turn scope.** Something driving `kirana.tools.dispatch` directly — a
+  test, a CLI, a future scheduled job — gets fingerprint keying, which is only stable if the
+  arguments are byte-identical. The key carries `#h` rather than `#n` so this is legible rather than
+  assumed.
+- **This is a single-process guarantee for the ordinals** (the scope is in memory) and a durable one
+  for the effects (`idempotency_keys` plus a `UNIQUE idempotency_key` on six domain tables). A
+  process that dies mid-turn does not get to re-run at all — see defence 1 — which is what keeps
+  those two halves consistent.
+
+### Tests
+
+| Test | Asserts |
+|---|---|
+| `test_a_reworded_rerun_does_not_receive_the_stock_twice` | the audit's reproduction. The script deliberately says `"50 packets"` then `"50"`; the shelf moves once and the second call is refused |
+| `test_an_identical_rerun_replays_the_stored_result` | the happy half: same words, original answer, `replayed: true` |
+| `test_a_rerun_that_does_more_than_the_original_is_refused` | the replay lock, via a re-run that splits one receipt into two |
+| `test_a_model_supplied_idempotency_key_is_refused` | three guessed keys, three refusals, zero packets received |
+| `test_a_crashed_process_redelivery_answers_the_owner` | a claim left `in_progress` by a dead process: no model call, and a sentence the owner can read |
+| `test_a_live_turn_in_this_process_is_still_recognised_as_live` | and the converse — a genuine in-flight duplicate stays silent |
+| `test_two_chats_at_once_each_get_their_own_ordinals` | the scope is found by `turn_key`, not by thread |
+| `test_a_tool_dispatched_from_an_older_task_still_finds_its_scope` | the SDK's actual dispatch shape, which rules out `ContextVar` |
+| `test_turn_key_is_the_prefix_of_every_idempotency_key` | one identifier spans both seams, and every key a turn writes is positional |
+
+The old `test_a_crashed_turn_reruns_without_double_applying` is gone. It used a fixed script, so the
+re-run made byte-identical calls and the keys collided for a reason that belonged to the fixture
+rather than to the system — **it could not fail**, which is worse than not having it.
 
 ### Concurrency
 
@@ -261,10 +359,42 @@ by anybody remembering to be careful.
 | Enters context | as history | re-read from SQLite and injected every turn |
 | `/new` | deleted | **untouched** |
 
-`AgentRuntime.reset_chat` does exactly two things: disconnects the live SDK client, and runs
-`DELETE FROM agent_sessions WHERE chat_id = ?`. Every other table is unreachable from that method.
-`test_new_touches_no_durable_table` counts rows in eleven durable tables before and after and asserts
-they are identical.
+`AgentRuntime.reset_chat` disconnects the live SDK client and runs `DELETE FROM agent_sessions WHERE
+chat_id = ?`. Every other table is unreachable from that method. `test_new_touches_no_durable_table`
+counts rows in eleven durable tables before and after and asserts they are identical.
+
+### `/new` while a turn is still running
+
+Durable state was never the exposed half of this. The conversation was, and an audit found it.
+
+`reset_chat` takes no per-chat lock and `concurrent_updates(True)` is on, so `/new` can land in the
+middle of a turn. The turn then finished a moment later and wrote its session id back — re-inserting
+the row `/new` had just deleted. The owner is told *"New chat, I have forgotten what we were talking
+about"* and his next message resumes the old conversation. With a 240 s turn timeout the window is
+the width of a whole turn, and it is exactly the §6 recording scenario, where the reviewer types
+`/new` and then checks that a preference survived.
+
+Taking the lock is the obvious fix and the wrong one: `/new` would then wait up to four minutes for
+its own reply. Instead the chat is **superseded**, which is three things in descending order of how
+much they are trusted:
+
+1. **The epoch guard — structural.** Migration `0004` gives every chat a monotonic `epoch` in
+   `chat_resets`. `/new` bumps it and deletes the session row in **one** transaction; a turn
+   remembers the epoch it started under, and `save_session` re-reads the epoch and writes the row
+   inside the **same** `BEGIN IMMEDIATE`. A late write is refused there. This is the same shape as
+   every other guard in the codebase — the check is inside the transaction that performs the effect,
+   not before it — and it holds whether or not anything upstream remembered to check a flag.
+2. **The muted sink — a courtesy.** The in-flight turn's remaining text is dropped rather than
+   narrated into a conversation the owner has ended, and one honest line is sent in its place:
+   *"Your previous message was still running when you started a new chat. Whatever it had already
+   done is saved — ask me to check the current state."*
+3. **Deferred teardown — housekeeping.** If a turn is running, `/new` does not pull the SDK client
+   and the SQLite connections out from under it; the turn closes them on its way out.
+
+Nothing durable is rolled back. A bill the superseded turn had already finalised stays finalised —
+`test_new_during_a_turn_keeps_the_work_that_turn_had_already_done`. The other two tests are
+`test_new_is_not_undone_by_a_turn_that_was_already_running` (the reproduction, end to end) and
+`test_the_epoch_guard_is_what_holds_not_the_ordering` (the guard on its own, at the store seam).
 
 Preferences reach the model as a fenced block prepended to each message, rebuilt from the database on
 every turn:
@@ -333,14 +463,23 @@ What is handled as an actual failure:
 |---|---|---|
 | SDK error, crashed turn | *"Something broke on my side part way through that. I am still here. Ask me to check the current state before you send it again — some of it may already have gone through."* | claim marked `failed`, chat's client dropped so the next message reconnects, polling continues |
 | Turn exceeds the timeout | *"That took too long and I stopped it…"* | same |
+| The whole process died mid-turn, and Telegram redelivered | *"I was part way through that message when I stopped running… I have not run it again"* | claim closed out as `failed`; **no** model call. §4 |
+| `/new` landed mid-turn | *"Your previous message was still running when you started a new chat…"* | the turn's work stands, its session write is refused. §5 |
 | `ResultMessage.is_error` (budget, max turns, API error) | whatever text the turn produced, else the message above | logged with `subtype`, `stop_reason`, `errors` |
 | Rate limit | logged as a warning, but only when `status != "allowed"` — the CLI emits an "allowed" event on most turns and warning on those buries everything else | polling continues |
 | Anything that escapes a handler | a short apology | `Application.add_error_handler`; polling continues |
 
+Every one of those sentences goes out through the turn's **sink**, which is the thing that actually
+puts bytes on Telegram. It used to be appended to `TurnResult.texts` and nowhere else, and
+`bot.message` streams from the sink and never reads `texts` back — so the timeout note and the crash
+note were written down and never delivered. `test_the_harness_error_actually_reaches_the_owner`
+asserts against a recording sink rather than against the result object, which is the difference
+between testing that we composed a sentence and testing that we sent one.
+
 The harness error message deliberately does **not** say "nothing was changed". A turn can die after a
 commit, and an over-confident reassurance is worse than an honest one. A `failed` claim is retryable,
-so the owner resending the same message is allowed through and the tool layer keeps it safe —
-`test_a_failed_turn_may_be_retried`.
+so the owner resending the same message is allowed through — under the replay lock, so the re-run can
+report but not re-apply. `test_a_failed_turn_may_be_retried`.
 
 Per turn, at INFO, one line: model turns, tool names, wall clock, cost. `permission_denials` are
 logged at WARNING because an allow-list miss is a harness bug and is otherwise invisible.
@@ -354,6 +493,21 @@ python -m kirana            # migrate if needed, seed if empty, poll Telegram
 python -m kirana --console  # the same agent, in a terminal, no bot token needed
 python -m kirana --check    # bootstrap and print what is configured, then exit
 ```
+
+`--check` prints the `claude` binary **that will actually be spawned**, with a note saying how it was
+found:
+
+```
+cli_path    /…/.venv/lib/python3.12/site-packages/claude_agent_sdk/_bundled/claude  [bundled in the claude-agent-sdk wheel]
+```
+
+It used to print `shutil.which("claude")`, which on a developer machine is `~/.local/bin/claude`
+while the runtime used the wheel-bundled binary in `.venv`. Locally that is cosmetic; §8 is not,
+because the whole deployment argument turns on the bundled binary existing (no Node in the image, and
+a glibc base rather than Alpine). `resolve_cli_path` mirrors the SDK's own discovery order —
+explicit `KIRANA_CLAUDE_CLI_PATH`, then bundled, then `PATH`, then the SDK's fallback list — and a
+test pins the bundled-over-`PATH` preference so a future SDK reordering shows up as a failure rather
+than as a misleading line of output.
 
 Console mode is not a debug shortcut. `ConsoleSession.say` calls the same `run_turn` with the same
 claim, the same turn-key shape (`console:<chat>:<n>`), the same preference injection and the same
@@ -417,7 +571,8 @@ Three things change for a deploy:
    So `pip install .` on a linux/amd64 image gets the CLI for free — no Node, no
    `npm install -g @anthropic-ai/claude-code`, no version skew between SDK and CLI. Locally the SDK
    logs `Using bundled Claude Code CLI: .venv/.../claude_agent_sdk/_bundled/claude`, so this is the
-   path that has actually been exercised.
+   path that has actually been exercised — and `python -m kirana --check` now reports that same path
+   rather than whatever `PATH` happens to resolve first (§7).
 
    **The trap: this must be a glibc base, not Alpine.** There is no musl wheel, so on Alpine pip
    falls back to that 0.3 MB sdist, which contains no CLI, and the failure only appears at the first
@@ -434,6 +589,13 @@ matplotlib's font cache (`MPLCONFIGDIR`) — one mount, one backup, one restore.
 **Exactly one poller.** Two machines calling `getUpdates` for the same bot fight over the offset and
 both receive every message. The persisted claim would stop the double *effects*, but the owner would
 still see two replies, so `fly.toml` runs a single machine with auto-stop off.
+
+Single-poller is now load-bearing rather than merely tidy, and it is worth being explicit about why.
+The claim's liveness check (§4) reads "held by an instance id that is not mine" as "that process is
+gone". With two pollers, one machine's genuinely-running turn would look abandoned to the other. The
+consequence is bounded — the second machine refuses to run it and tells the owner it died, so nothing
+is applied twice — but the message would be wrong. If BigMantra ever wants two machines, the fix is a
+heartbeat column on the claim rather than a longer timer.
 
 `python -m kirana` is idempotent by design: it migrates if the schema is behind, and seeds **only if
 the catalogue is empty**. A restart against a shop with real data cannot overwrite it —
@@ -458,7 +620,9 @@ Stated plainly, because a deployment claim that has not been run is not a claim.
 
 ## 9. Tests
 
-`tests/test_agent_*.py` — 78 deterministic, plus 6 live ones behind `KIRANA_LIVE_TESTS=1`.
+`tests/test_agent_*.py` — 92 deterministic, plus 6 live ones behind `KIRANA_LIVE_TESTS=1`. The whole
+suite was 738 passing when this page was last checked against it; the total moves as the other layers
+land, the 92 is the number this document is responsible for.
 
 The deterministic tests substitute the *model* and keep everything else real. `ScriptedConversation`
 sits exactly where `SdkConversation` sits, passed through the same `conversation_factory` seam, and
@@ -470,16 +634,31 @@ flaky.
 
 | File | n | Covers |
 |---|---|---|
-| `test_agent_idempotency.py` | 7 | replay drops the turn; restart-survival; a crashed turn reruns without double-applying; in-flight duplicate; turn key spans both seams |
-| `test_agent_memory.py` | 7 | prefs injected every turn; `/new` clears one row and nothing else; prefs survive `/new` and a restart; session persisted and resumed; owner id vs chat id |
+| `test_agent_idempotency.py` | 15 | a **reworded** re-run applying nothing; the replay lock; a model-minted key refused; a dead process's redelivery answered; scope lookup by `turn_key` under two concurrent chats and from an older task; restart-survival; in-flight duplicate |
+| `test_agent_memory.py` | 10 | prefs injected every turn; `/new` clears one row and nothing else; prefs survive `/new` and a restart; **`/new` mid-turn is not undone**, and the epoch guard on its own; session persisted and resumed; owner id vs chat id |
 | `test_agent_billing.py` | 5 | a bill across five messages with an edit; a draft surviving a restart; oversell refusal as a usable sentence; two runtimes racing one shelf |
 | `test_agent_transport.py` | 43 | allow-list; stranger never reaches the model; 4096-character splitting; markdown stripping; **prompt hygiene**; no-intent-router source checks; artifact discovery; crash / timeout / retry |
-| `test_agent_runtime.py` | 16 | every `ClaudeAgentOptions` field that matters; console mode; bootstrap and reseed safety |
+| `test_agent_runtime.py` | 19 | every `ClaudeAgentOptions` field that matters; console mode; bootstrap and reseed safety; `--check` reporting the binary that will actually be spawned |
 | `test_agent_live.py` | 6 | the real SDK: grounded answer, a whole bill in one message, a default applied out loud, oversell, `/new` + preference |
 
 The live file asserts on tool calls, not wording, and exists to prove the one thing the others
 cannot: that the options this harness builds actually connect, that the 27 tools are visible under
 `mcp__kirana__*`, and that the loop chains without our help.
+
+### The tests that were wrong, and how it was checked
+
+Two of the fixes above replaced a test that **could not fail**. To make sure the replacements are not
+in the same category, each was run against the old implementation, restored by monkeypatching, before
+being run against the new one:
+
+- with the old argument-hash keying, `test_a_reworded_rerun_does_not_receive_the_stock_twice` fails
+  with `assert 10500 == 3500 + 3500` — the stock moved twice, which is the audit's reproduction;
+- with the old `claim`, `test_a_crashed_process_redelivery_answers_the_owner` fails with
+  `- abandoned / + in_flight` and an empty sink;
+- with the old `reset_chat` and an unconditional `save_session`, all three `/new` tests fail.
+
+A test written after a fix that has never been seen red is a test that agrees with the code, not one
+that checks it.
 
 ---
 
@@ -488,17 +667,23 @@ cannot: that the options this harness builds actually connect, that the 27 tools
 ```
 src/kirana/agent/
   prompt.py        the system prompt, and the per-turn store-context block
-  config.py        every environment variable, in two frozen dataclasses
+  config.py        every environment variable, in two frozen dataclasses;
+                   resolve_cli_path — the binary the SDK will actually spawn
   conversation.py  the thin seam over ClaudeSDKClient — the loop lives inside it
-  store.py         durable transport state: update claims, session ids
+  store.py         durable transport state: update claims (with liveness),
+                   session ids, and the /new epoch
   artifacts.py     finding a turn's generated files from the tool envelopes
   runtime.py       one turn, from claim to reply
   console.py       the same runtime from a terminal; the tests drive this
 src/kirana/telegram/
   bot.py           handlers, allow-list, typing indicator, documents
   format.py        message splitting and markdown stripping
+src/kirana/tools/
+  idempotency.py   the turn scope, positional keys, the replay lock — shared
+                   with the tools layer, and the only file there this harness owns
 src/kirana/
   __main__.py      migrate, seed if empty, poll — or --console / --check
-  migrations/0002_transport.sql
+  migrations/0002_transport.sql          transport_updates, agent_sessions
+  migrations/0004_transport_liveness.sql claimed_by, chat_resets
 Dockerfile · docker-compose.yml · fly.toml · .dockerignore
 ```

@@ -11,10 +11,13 @@ until the ``ResultMessage``. Everything between those two points is the model's.
 What this module *does* own is the four-part frame around each turn:
 
 1. **Claim the update.** Persisted, atomic, before any model call. A redelivery
-   never becomes a second turn.
+   never becomes a second turn, and a redelivery of a turn whose process died is
+   answered rather than swallowed.
 2. **Ground it.** ``ToolContext.begin_turn`` puts the turn key and the owner id
-   where the tools will find them, and the owner's standing preferences are read
-   out of ``owner_prefs`` and prepended as fenced context.
+   where the tools will find them; :func:`kirana.tools.idempotency.turn_scope`
+   opens the replay scope that numbers this turn's mutating calls; and the
+   owner's standing preferences are read out of ``owner_prefs`` and prepended as
+   fenced context.
 3. **Run it**, with a wall-clock ceiling and a sink that emits text as it lands.
 4. **Collect what came out.** Assistant text, and any artifact records the
    document tools put in their results (see :mod:`kirana.agent.artifacts`).
@@ -24,6 +27,14 @@ MCP server bound to it, one :class:`~kirana.agent.conversation.Conversation`, on
 lock. Two chats therefore run concurrently and two turns in one chat serialise —
 which is the behaviour a shop wants, since the second message in a chat is
 usually about the bill the first one opened.
+
+``/new`` is the one thing that deliberately does **not** take that lock — making
+the owner wait up to the turn timeout for "New chat" would be worse than the
+race. Instead it supersedes the chat: the in-flight turn's output is muted, and
+its session write is refused by the epoch guard in
+:meth:`~kirana.agent.store.TransportStore.save_session`. Nothing durable is
+rolled back — a bill that was being cut is still cut, and the owner is told so in
+one line.
 """
 
 from __future__ import annotations
@@ -35,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from ..tools import ToolContext
+from ..tools.idempotency import turn_scope
 from ..tools.registry import allowed_tools, build_kirana_server
 from ..tools.skills import skill_index
 from .artifacts import existing_paths
@@ -62,6 +74,25 @@ TIMEOUT_ERROR = (
     "Ask me what the current state is before retrying."
 )
 
+#: Telegram redelivered an update whose turn died with the process that was
+#: running it. We do **not** re-run the model: it would be re-sampled against a
+#: shop whose state has already partly moved. Failing closed is right; failing
+#: silently — which is what a staleness timer did, because a crashed worker is
+#: back in seconds and the timer is minutes — is not.
+ABANDONED_TURN = (
+    "I was part way through that message when I stopped running, and it came back to me "
+    "after I restarted. I have not run it again, because some of it may already have gone "
+    "through. Ask me to check the current state, then send it again if you need to."
+)
+
+#: Said once, after a turn that `/new` superseded while it was still running.
+#: The work it had already committed is real and stays; the rest of its reply is
+#: dropped, because it belongs to a conversation the owner just ended.
+SUPERSEDED_TURN = (
+    "Your previous message was still running when you started a new chat. "
+    "Whatever it had already done is saved — ask me to check the current state."
+)
+
 BUSY_NOTE = "Still working on your last message — one moment."
 
 
@@ -82,6 +113,12 @@ class TurnResult:
     #: True when the transport recognised a redelivery and never called the model.
     deduped: bool = False
     dedupe_reason: str | None = None
+    #: True when this delivery ran the model against an update that had already
+    #: been run once, so every mutating call was under the replay lock.
+    replay: bool = False
+    #: True when ``/new`` landed while this turn was in flight. The turn's work
+    #: stands; its conversation does not.
+    superseded: bool = False
     error: str | None = None
     permission_denials: list[Any] = field(default_factory=list)
     errors: list[Any] = field(default_factory=list)
@@ -103,10 +140,42 @@ class ChatRuntime:
         self.ctx = ctx
         self.conversation = conversation
         self.lock = asyncio.Lock()
+        #: Set by ``/new``. From that moment this chat's in-flight turn must not
+        #: say anything else to the owner and must not write its session back.
+        self.superseded = False
+        #: Whether a turn is running right now, so ``/new`` knows whether it is
+        #: safe to tear the SDK client and the SQLite connections down at once or
+        #: has to leave that to the turn on its way out.
+        self.busy = False
+        self._closed = False
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         await self.conversation.close()
         self.ctx.close()
+
+
+class _MutableSink:
+    """The turn's sink, with a mute switch ``/new`` can throw mid-turn.
+
+    Wrapping rather than checking at each call site is deliberate: text leaves
+    this process from exactly one place, so there is one thing to get right.
+    """
+
+    def __init__(self, inner: TurnSink, chat: ChatRuntime) -> None:
+        self._inner = inner
+        self._chat = chat
+
+    async def on_text(self, text: str) -> None:
+        if self._chat.superseded:
+            log.info("chat %s: dropping a reply from a superseded turn", self._chat.chat_id)
+            return
+        await self._inner.on_text(text)
+
+    async def on_tool(self, tool_name: str) -> None:
+        await self._inner.on_tool(tool_name)
 
 
 class AgentRuntime:
@@ -209,81 +278,160 @@ class AgentRuntime:
         claim = self.store.claim(turn_key, source=source, chat_id=chat_id,
                                  owner_id=owner_id, update_id=update_id)
         if not claim:
-            # Redelivered. Not an error, not a reply, and above all not a model
-            # call: the owner already has the answer to this message.
-            log.info("chat %s: dropping redelivered update %s (%s)",
-                     chat_id, turn_key, claim.reason)
             result.deduped = True
             result.dedupe_reason = claim.reason
+            if claim.reason == "abandoned":
+                # The process that was running this update is gone. Not a model
+                # call — re-sampling it against a shop whose state has already
+                # partly moved is the one thing worse than not answering — but
+                # emphatically not silence either. The owner watched it die.
+                log.warning("chat %s: update %s was abandoned by %s after %.0fs; "
+                            "telling the owner rather than re-running it",
+                            chat_id, turn_key, claim.held_by, claim.age_seconds or 0.0)
+                result.error = "abandoned"
+                await self._say(sink, result, ABANDONED_TURN)
+                return result
+            # Redelivered while in flight, or already answered. Not an error, not
+            # a reply, and above all not a model call.
+            log.info("chat %s: dropping redelivered update %s (%s)",
+                     chat_id, turn_key, claim.reason)
             return result
 
+        result.replay = claim.replay
         runtime = await self.chat(chat_id, owner_id)
 
         async with runtime.lock:
-            # Ambient state the model is never allowed to supply: which shopkeeper
-            # is talking, and the idempotency scope every mutating tool call in
-            # this turn will be keyed under.
-            runtime.ctx.begin_turn(turn_key, owner_id)
-
-            prompt = self._compose(runtime.ctx, owner_id, text)
+            runtime.busy = True
+            # Read once, here: everything after this point is guarded against a
+            # `/new` that lands while the model is thinking.
+            epoch = self.store.chat_epoch(chat_id)
+            chat_sink = _MutableSink(sink, runtime)
             try:
+                await self._run_claimed(
+                    runtime, result, chat_sink,
+                    owner_id=owner_id, text=text, turn_key=turn_key,
+                    epoch=epoch, replay=claim.replay,
+                )
+            finally:
+                runtime.busy = False
+                if runtime.superseded:
+                    # `/new` arrived mid-turn and left the teardown to us rather
+                    # than pulling the SDK client and the SQLite connections out
+                    # from under a running turn.
+                    await runtime.close()
+
+            if runtime.superseded:
+                result.superseded = True
+                # One line, through the *unmuted* sink. The muting exists so a
+                # dead conversation stops narrating; it must not also hide the
+                # fact that something ran and committed.
+                result.texts.append(SUPERSEDED_TURN)
+                await sink.on_text(SUPERSEDED_TURN)
+            return result
+
+    async def _run_claimed(
+        self,
+        runtime: ChatRuntime,
+        result: TurnResult,
+        sink: TurnSink,
+        *,
+        owner_id: str,
+        text: str,
+        turn_key: str,
+        epoch: int,
+        replay: bool,
+    ) -> TurnResult:
+        """The turn proper, with the claim held and the chat lock taken."""
+        chat_id = runtime.chat_id
+        # Ambient state the model is never allowed to supply: which shopkeeper is
+        # talking, and the idempotency scope every mutating tool call in this
+        # turn will be keyed under. `turn_scope` is what makes those keys
+        # positional — stable across a re-run even if the model rewords itself —
+        # and, when `replay` is set, what stops a re-run creating new effects.
+        runtime.ctx.begin_turn(turn_key, owner_id)
+
+        prompt = self._compose(runtime.ctx, owner_id, text)
+        try:
+            with turn_scope(turn_key, replay=replay):
                 outcome = await asyncio.wait_for(
                     runtime.conversation.send(prompt, sink),
                     timeout=self.config.turn_timeout_s,
                 )
-            except TimeoutError:
-                log.error("chat %s: turn %s timed out after %ss",
-                          chat_id, turn_key, self.config.turn_timeout_s)
-                await self._drop_chat(chat_id)
-                result.error = "timeout"
-                result.texts.append(TIMEOUT_ERROR)
-                self.store.finish(turn_key, status="failed", note="timeout")
-                return result
-            except asyncio.CancelledError:
-                self.store.finish(turn_key, status="failed", note="cancelled")
-                raise
-            except Exception as exc:
-                log.exception("chat %s: turn %s failed", chat_id, turn_key)
-                await self._drop_chat(chat_id)
-                result.error = f"{type(exc).__name__}: {exc}"
-                result.texts.append(HARNESS_ERROR)
-                self.store.finish(turn_key, status="failed", note=result.error)
-                return result
-
-            self._absorb(result, outcome)
-            self.store.save_session(chat_id, outcome.session_id, owner_id)
-
-            if outcome.is_error:
-                log.error("chat %s: turn %s ended in error (%s, stop=%s) errors=%r",
-                          chat_id, turn_key, outcome.subtype, outcome.stop_reason,
-                          outcome.errors)
-                if not result.texts:
-                    result.texts.append(HARNESS_ERROR)
-                result.error = outcome.subtype or "sdk_error"
-                self.store.finish(turn_key, status="failed", note=result.error)
-                return result
-
-            if outcome.permission_denials:
-                # An allow-list miss is a harness bug, not a tool refusal, and it
-                # is silent from the owner's side unless it is logged loudly.
-                log.warning("chat %s: %d permission denial(s): %r", chat_id,
-                            len(outcome.permission_denials), outcome.permission_denials)
-
-            if not result.texts:
-                result.texts.append(
-                    "Done — but I have nothing to report back, which is odd. "
-                    "Ask me to read the current state."
-                )
-
-            log.info(
-                "chat %s: turn %s ok — %d model turns, %d tool calls %s, %.1fs, $%s",
-                chat_id, turn_key, outcome.num_turns, len(outcome.tool_calls),
-                sorted(set(outcome.tool_calls)),
-                (outcome.duration_ms or 0) / 1000.0, outcome.cost_usd,
-            )
-            self.store.finish(turn_key, status="done",
-                              note=",".join(outcome.tool_calls)[:500] or None)
+        except TimeoutError:
+            log.error("chat %s: turn %s timed out after %ss",
+                      chat_id, turn_key, self.config.turn_timeout_s)
+            await self._drop_chat(chat_id)
+            result.error = "timeout"
+            await self._say(sink, result, TIMEOUT_ERROR)
+            self.store.finish(turn_key, status="failed", note="timeout")
             return result
+        except asyncio.CancelledError:
+            self.store.finish(turn_key, status="failed", note="cancelled")
+            raise
+        except Exception as exc:
+            log.exception("chat %s: turn %s failed", chat_id, turn_key)
+            await self._drop_chat(chat_id)
+            result.error = f"{type(exc).__name__}: {exc}"
+            await self._say(sink, result, HARNESS_ERROR)
+            self.store.finish(turn_key, status="failed", note=result.error)
+            return result
+
+        self._absorb(result, outcome)
+        # Conditional on the epoch this turn started under. If `/new` ran while
+        # the model was thinking, this write is refused inside the transaction
+        # that would have performed it, so the row `/new` deleted stays deleted.
+        wrote = self.store.save_session(chat_id, outcome.session_id, owner_id, epoch=epoch)
+        if outcome.session_id and not wrote:
+            result.superseded = True
+            log.info("chat %s: turn %s finished after /new; its session was not "
+                     "written back", chat_id, turn_key)
+
+        if outcome.is_error:
+            log.error("chat %s: turn %s ended in error (%s, stop=%s) errors=%r",
+                      chat_id, turn_key, outcome.subtype, outcome.stop_reason,
+                      outcome.errors)
+            result.error = outcome.subtype or "sdk_error"
+            if not result.texts:
+                await self._say(sink, result, HARNESS_ERROR)
+            self.store.finish(turn_key, status="failed", note=result.error)
+            return result
+
+        if outcome.permission_denials:
+            # An allow-list miss is a harness bug, not a tool refusal, and it
+            # is silent from the owner's side unless it is logged loudly.
+            log.warning("chat %s: %d permission denial(s): %r", chat_id,
+                        len(outcome.permission_denials), outcome.permission_denials)
+
+        if not result.texts:
+            await self._say(sink, result,
+                            "Done — but I have nothing to report back, which is odd. "
+                            "Ask me to read the current state.")
+
+        log.info(
+            "chat %s: turn %s ok — %d model turns, %d tool calls %s, %.1fs, $%s%s",
+            chat_id, turn_key, outcome.num_turns, len(outcome.tool_calls),
+            sorted(set(outcome.tool_calls)),
+            (outcome.duration_ms or 0) / 1000.0, outcome.cost_usd,
+            " [replay]" if replay else "",
+        )
+        self.store.finish(turn_key, status="done",
+                          note=",".join(outcome.tool_calls)[:500] or None)
+        return result
+
+    @staticmethod
+    async def _say(sink: TurnSink, result: TurnResult, text: str) -> None:
+        """Record a line *and* send it.
+
+        Appending to ``result.texts`` alone was the bug: the transport streams
+        through the sink and never reads ``texts`` back, so every sentence the
+        harness itself produced — the timeout note, the crash note — was written
+        down and never delivered.
+        """
+        result.texts.append(text)
+        try:
+            await sink.on_text(text)
+        except Exception:  # pragma: no cover - a broken sink must not mask the turn
+            log.exception("chat %s: could not deliver %r", result.chat_id, text[:40])
 
     def _compose(self, ctx: ToolContext, owner_id: str, text: str) -> str:
         """Grounded facts first, the owner's words last and verbatim.
@@ -316,12 +464,29 @@ class AgentRuntime:
     async def reset_chat(self, chat_id: str | int) -> bool:
         """Drop the conversation for a chat. Durable store knowledge is untouched.
 
-        Two things happen and nothing else: the live SDK client is disconnected,
-        and one row is deleted from ``agent_sessions``. The ``ToolContext`` — and
-        therefore the owner id and the database — is rebuilt on the next message.
+        Deliberately does **not** take the chat's turn lock. A turn may run for
+        the better part of the 240 s timeout, and making the owner wait that long
+        for "New chat" would be a worse bug than the race it closes. Instead the
+        chat is *superseded*, which is three things:
+
+        1. the in-flight turn is muted, so it stops talking into a conversation
+           the owner has ended;
+        2. its session write is refused by the epoch guard inside
+           ``save_session``, so the row this method deletes stays deleted — that
+           is the structural half, and it holds even if 1 and 3 are both wrong;
+        3. teardown of the SDK client and the SQLite connections is left to the
+           turn itself if one is running, rather than pulled out from under it.
+
+        Nothing durable is rolled back. A bill the superseded turn had already
+        finalised is finalised; `/new` clears conversation, never store state.
         """
         chat_id = str(chat_id)
-        await self._drop_chat(chat_id)
+        async with self._chats_lock:
+            runtime = self._chats.pop(chat_id, None)
+        if runtime is not None:
+            runtime.superseded = True
+            if not runtime.busy:
+                await runtime.close()
         return self.store.clear_session(chat_id)
 
     async def _drop_chat(self, chat_id: str) -> None:

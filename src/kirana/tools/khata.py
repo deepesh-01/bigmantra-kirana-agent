@@ -357,7 +357,7 @@ def record_khata_payment(ctx: ToolContext, conn: sqlite3.Connection, *,
         payload = {"customer_id": customer["id"], "amount_paise": amount,
                    "balance_paise": balance}
         valid, why = confirm.verify(confirm_token, confirm.ConfirmKind.KHATA_OVERPAY,
-                                    payload)
+                                    payload, conn=conn, turn_key=ctx.turn_key)
         if not valid:
             return refuse(
                 tool, RefusalCode.KHATA_OVERPAY,
@@ -368,15 +368,18 @@ def record_khata_payment(ctx: ToolContext, conn: sqlite3.Connection, *,
                          "offered": money(amount),
                          "excess": money(amount - balance),
                          "confirm_token": confirm.issue(
-                             confirm.ConfirmKind.KHATA_OVERPAY, payload),
+                             confirm.ConfirmKind.KHATA_OVERPAY, payload,
+                             conn=conn, turn_key=ctx.turn_key, actor=ctx.actor),
                          "token_check": why},
                 next_steps=[
                     (f"Tell the owner the balance is {format_paise(balance)} and ask "
                     f"whether to take the full amount and hold "
                     f"{format_paise(amount - balance)} as an advance, or take only "
                     f"the balance."),
+                    "End your turn on that question; do not answer it yourself.",
                     "If they want the balance only, call again with that amount.",
-                    "If they want the advance, call again with confirm_token.",
+                    ("If they want the advance, call again with confirm_token after "
+                    "they have answered."),
                 ],
             )
         overpay_ack = 1

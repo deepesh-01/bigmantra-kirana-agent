@@ -41,7 +41,14 @@ from pathlib import Path
 
 from .. import db as dbmod
 
-__all__ = ["ToolContext"]
+__all__ = ["NOTE_PREFIX", "ToolContext"]
+
+#: Preference keys under this prefix are free text the agent wrote down in
+#: conversation. They are memory, but they are not *shop facts*, and
+#: :meth:`ToolContext.prefs` keeps them out of the settings so nothing can
+#: render them as though the owner had configured them. See
+#: :mod:`kirana.tools.preferences`.
+NOTE_PREFIX = "note_"
 
 
 class ToolContext:
@@ -128,13 +135,7 @@ class ToolContext:
 
     # -- preferences -------------------------------------------------------
 
-    def prefs(self) -> dict[str, str]:
-        """Effective preferences for this owner: user rows shadow the ``'*'`` defaults.
-
-        Read fresh on every call rather than cached, because a preference set in
-        this turn ("always assume UPI") must apply to the next tool call in the
-        same turn. It is one indexed lookup over a table with a dozen rows.
-        """
+    def _effective(self) -> dict[str, str]:
         conn = self.connection()
         rows = conn.execute(
             """
@@ -146,6 +147,38 @@ class ToolContext:
         ).fetchall()
         # the per-owner rows come second, so they win
         return {r["pref_key"]: r["pref_value"] for r in rows}
+
+    def prefs(self) -> dict[str, str]:
+        """Effective **settings** for this owner: user rows shadow the ``'*'`` defaults.
+
+        Read fresh on every call rather than cached, because a preference set in
+        this turn ("always assume UPI") must apply to the next tool call in the
+        same turn. It is one indexed lookup over a table with a dozen rows.
+
+        ``note_*`` keys are deliberately **excluded** — see :meth:`notes`. This
+        is the whole of the fix for audit finding M2, and it is here rather than
+        in the renderer because this method is what the harness feeds into the
+        per-turn ``<store_context source="database">`` block. That block asserts
+        *"the owner set these"* about everything in it, sitting alongside
+        ``shop_gstin``. A free-text note is not a shop fact: it is whatever the
+        model wrote down in an earlier conversation, and a price the model
+        invented in turn 1 must not come back in turn 9 wearing the database's
+        authority. Excluding them at the source means no consumer can make that
+        mistake by forgetting to filter.
+        """
+        return {k: v for k, v in self._effective().items()
+                if not k.startswith(NOTE_PREFIX)}
+
+    def notes(self) -> dict[str, str]:
+        """Free-text ``note_*`` recall, kept apart from the settings.
+
+        Same table, same durability, different epistemic status. Whatever
+        renders these must label them as *conversation* — something that was
+        said, not something the shop knows — and must never present them beside
+        a GSTIN or a default tender as though they were the same kind of thing.
+        """
+        return {k: v for k, v in self._effective().items()
+                if k.startswith(NOTE_PREFIX)}
 
     def pref(self, key: str, default: str | None = None) -> str | None:
         return self.prefs().get(key, default)

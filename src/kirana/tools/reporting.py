@@ -8,6 +8,15 @@ Closing writes a ``day_closures`` row, after which a trigger refuses to date any
 further sale into that day — that is a real, irreversible event and it needs its
 own verb.
 
+Having its own verb is not, on its own, enough. ``close_day()`` with no arguments
+used to succeed on the first call, which meant the single most destructive read
+of an ambiguous message ("let's wrap up today") locked the books with nothing but
+a skill file standing in the way. Since there is no reopen tool, it now takes the
+same single-use confirmation token as a stock write-off: the first call refuses
+with the day's figures, and only a token issued in an *earlier* turn closes
+anything. The asymmetry a reviewer would otherwise notice — writing off two
+packets of Maggi needs an HMAC, locking the day's books does not — is gone.
+
 ``get_gst_summary`` is separate from ``get_sales_summary`` for a different
 reason: it is grouped by HSN and slab rather than by day and tender, because
 that is the shape GSTR-1 wants. Same rows, different question, different
@@ -23,6 +32,7 @@ from typing import Any
 
 from ..gst import bp_to_percent_str
 from ..money import format_paise
+from . import confirm
 from .common import say_qty
 from .context import ToolContext
 from .envelope import RefusalCode, ToolResult, money, ok, refuse
@@ -213,23 +223,34 @@ def get_gst_summary(ctx: ToolContext, conn: sqlite3.Connection, *,
     rules=(("closing is an event: after it, a trigger refuses to finalize any bill into "
            "that business date"),
            "refuses while drafts are still open, naming them",
+           ("irreversible and there is no reopen tool, so it is refused with "
+           "CONFIRMATION_REQUIRED and a single-use token until the owner has seen the "
+           "day's figures"),
            "idempotent: closing twice returns the original closure"),
     description=(
         "Close the books for a business day. This is a real, one-way event — after it, "
-        "no bill can be dated into that day. Only call it when the owner says to close "
-        "the day; for 'how did today go?' use get_sales_summary, which changes nothing. "
-        "Refused if drafts are still open, so nothing half-built is lost."
+        "no bill can be dated into that day and there is no tool that reopens it. Only "
+        "call it when the owner says to close; for 'how did today go?' use "
+        "get_sales_summary, which changes nothing. Refused if drafts are still open, so "
+        "nothing half-built is lost. The first call is also REFUSED, with the day's "
+        "figures and a confirm_token: read the figures to the owner, and call again with "
+        "the token only once they have confirmed."
     ),
     schema=obj(
         {
             "date": string("Business date to close, YYYY-MM-DD. Defaults to today (IST)."),
             "note": string("Anything the owner wants recorded against the close."),
+            "confirm_token": string(
+                "Only when re-sending after a CONFIRMATION_REQUIRED refusal, using the "
+                "token that refusal returned, in a later message than the one that got "
+                "it."),
         },
         required=[],
     ),
 )
 def close_day(ctx: ToolContext, conn: sqlite3.Connection, *, date: str | None = None,
-              note: str | None = None) -> ToolResult:
+              note: str | None = None,
+              confirm_token: str | None = None) -> ToolResult:
     tool = "close_day"
     business_date = date or _today(conn)
 
@@ -262,6 +283,54 @@ def close_day(ctx: ToolContext, conn: sqlite3.Connection, *, date: str | None = 
         )
 
     block = _sales_block(conn, business_date, business_date)
+
+    # Closing is irreversible and there is no reopen tool. Writing off two
+    # packets of Maggi asks the owner first; locking a day's books must not ask
+    # for less. Same handshake as every other irreversible act — see
+    # kirana.tools.confirm.
+    #
+    # The payload carries the day's own figures, so the token self-invalidates
+    # if anything is finalized between the question and the answer: the owner
+    # confirmed *these* numbers, and if they moved they are asked again. That
+    # matters here more than anywhere else, because "close the day" is the one
+    # command whose whole content is the figures that go with it.
+    payload = {"business_date": business_date,
+               "bill_count": block["bill_count"],
+               "total_sales_paise": block["total_sales"]["paise"],
+               "total_tax_paise": block["gst_collected"]["paise"]}
+    valid, why = confirm.verify(confirm_token, confirm.ConfirmKind.DAY_CLOSE, payload,
+                                conn=conn, turn_key=ctx.turn_key)
+    if not valid:
+        collected = (block["tender"]["cash"]["paise"] + block["tender"]["upi"]["paise"]
+                     + block["tender"]["card"]["paise"])
+        return refuse(
+            tool, RefusalCode.CONFIRMATION_REQUIRED,
+            f"Closing {business_date} locks the books for that day — no bill can be "
+            f"dated into it afterwards, and there is no way to reopen it. "
+            f"{block['bill_count']} bill(s), "
+            f"{format_paise(block['total_sales']['paise'])} in sales, "
+            f"{format_paise(block['gst_collected']['paise'])} GST. Nothing has been "
+            f"closed yet.",
+            details={
+                "business_date": business_date,
+                **block,
+                "money_collected": money(collected),
+                "top_items": _top_items(conn, business_date, business_date, 5),
+                "confirm_token": confirm.issue(
+                    confirm.ConfirmKind.DAY_CLOSE, payload,
+                    conn=conn, turn_key=ctx.turn_key, actor=ctx.actor),
+                "token_check": why,
+            },
+            next_steps=[
+                ("Read the day back to the owner — takings, tender split, GST — and ask "
+                "whether to close. End your turn on that question."),
+                ("Only after they answer, call close_day again with the same date plus "
+                "confirm_token."),
+                ("If another bill is finalized in the meantime the token stops matching "
+                "and the owner is asked again with the new figures. That is intended."),
+            ],
+        )
+
     conn.execute(
         "INSERT INTO day_closures(business_date, closed_by, bill_count, total_sales_paise,"
         " total_tax_paise, cash_paise, upi_paise, card_paise, khata_paise, note,"
@@ -281,6 +350,7 @@ def close_day(ctx: ToolContext, conn: sqlite3.Connection, *, date: str | None = 
         "top_items": _top_items(conn, business_date, business_date, 5),
         "khata_outstanding_after_close": money(outstanding),
         "cash_in_till": money(block["tender"]["cash"]["paise"]),
+        "confirmed_by_owner": True,
         "_note": (
             f"{business_date} is now closed. No further bill can be dated into it. "
             f"Money actually collected is cash + UPI + card = "

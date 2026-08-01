@@ -18,7 +18,12 @@ import logging
 import os
 import sys
 
-from .agent.config import AgentConfig, TelegramConfig, load_dotenv_if_present
+from .agent.config import (
+    AgentConfig,
+    TelegramConfig,
+    load_dotenv_if_present,
+    resolve_cli_path,
+)
 
 log = logging.getLogger("kirana")
 
@@ -107,12 +112,16 @@ def main(argv: list[str] | None = None) -> int:
         log.info("owner allow-list: %s", ", ".join(sorted(telegram_config.owner_ids)))
 
     if args.check:
+        # The binary the SDK will actually spawn, not the first `claude` on PATH.
+        # Those differ on a machine with both, and the deployment story turns on
+        # which one runs — see docs/HARNESS.md §8.
+        cli, how = resolve_cli_path(agent_config.cli_path)
         print(f"db          {agent_config.db_path}")
         print(f"artifacts   {agent_config.artifacts_dir}")
         print(f"agent cwd   {agent_config.cwd}")
         print(f"model       {agent_config.model or '(CLI default)'}")
         print(f"max_turns   {agent_config.max_turns}")
-        print(f"cli_path    {agent_config.cli_path or _which_claude()}")
+        print(f"cli_path    {cli}  [{how}]")
         print(f"telegram    {'token set' if telegram_config.token else 'NO TOKEN'}")
         print(f"owner ids   {sorted(telegram_config.owner_ids) or 'OPEN TO EVERYONE'}")
         return 0
@@ -140,13 +149,6 @@ def main(argv: list[str] | None = None) -> int:
     # whether that works.
     app.run_polling(drop_pending_updates=False, allowed_updates=["message", "edited_message"])
     return 0
-
-
-def _which_claude() -> str:
-    import shutil
-
-    found = shutil.which("claude")
-    return found or "NOT FOUND ON PATH — set KIRANA_CLAUDE_CLI_PATH"
 
 
 def console_main(argv: list[str] | None = None) -> int:  # pragma: no cover

@@ -10,17 +10,31 @@ description: Answering "today's sales?", closing the day, and GST collected — 
 `today's sales?` → `get_sales_summary`. It changes nothing.
 
 `close the day` → `close_day`. This is a **one-way event**: afterwards no bill
-can be dated into that day. Only call it when the owner actually says to close.
-If the wording is ambiguous ("let's wrap up today"), report the figures and ask
-whether to close.
+can be dated into that day, and there is no tool that reopens it. Only call it
+when the owner actually says to close. If the wording is ambiguous ("let's wrap
+up today"), report the figures and ask whether to close.
+
+The tool does not take your word for it either. The first `close_day` call is
+**refused** with `CONFIRMATION_REQUIRED` and the day's figures — bills, takings,
+tender split, GST, top items. That refusal is the message you should be sending:
+read it back and ask. Only after the owner answers, call again with the
+`confirm_token`. It will not work in the same message that issued it, and if a
+bill is finalized in between, the token stops matching and you are asked again
+with the new figures — which is correct, because the owner agreed to the old
+ones.
 
 ## What a day summary should say
 
-Lead with the money, then the split, then anything that needs action:
+Lead with the money, then the split, then anything that needs action. Shape,
+with every figure taken from the tool result you are holding:
 
-> ₹8,420 across 23 bills. ₹4,100 cash, ₹3,320 UPI, ₹1,000 on khata.
-> GST collected ₹612. Best seller was Aashirvaad atta — 6 bags, ₹1,710.
-> Three items are at reorder level; Maggi is down to 8 packets.
+> `<total_sales>` across `<bill_count>` bills. `<tender.cash>` cash,
+> `<tender.upi>` UPI, `<tender.khata_credit>` on khata. GST collected
+> `<gst_collected>`. Best seller was `<top_items[0].name>` —
+> `<top_items[0].quantity_display>`, `<top_items[0].revenue>`.
+
+If the owner wants what is running low with it, that is a separate
+`get_low_stock` call — do not estimate it from the sales figures.
 
 Two things to be careful about, because owners conflate them:
 
@@ -45,12 +59,15 @@ the owner counts against the drawer.
 `get_gst_summary` groups by HSN and slab, which is the shape a GSTR-1 return
 wants. Use it for "how much GST did I collect this month?".
 
-Include the 0% rows. Loose rice, loose dal, salt and milk are real supplies that
-happen to carry no tax, and dropping them makes the taxable total look wrong.
+**Include the 0% rows.** A nil-rated supply is a real supply that happens to
+carry no tax, and dropping those rows makes the taxable total look wrong. Which
+items those are is a property of each SKU in the catalogue, not something to
+work out from the category — read `gst_rate` off the row.
 
-Never compute a tax figure yourself. Every number here was carved out of a price
-at bill time and stored on the invoice line; if a slab changed last week, old
-invoices still show what was charged then, and that is correct.
+Never compute a tax figure yourself, and never state a slab you have not just
+read back from a tool. Every number here was carved out of a price at bill time
+and stored on the invoice line; if a slab changed last week, old invoices still
+show what was charged then, and that is correct.
 
 ## Time
 

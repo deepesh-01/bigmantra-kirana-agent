@@ -84,8 +84,14 @@ class ConsoleSession:
 
     def _report(self, result: TurnResult) -> None:
         if result.deduped:
-            print(f"[dedupe] {result.turn_key} already handled ({result.dedupe_reason}); "
+            print(f"[dedupe] {result.turn_key} not run ({result.dedupe_reason}); "
                   "no model call made", flush=True)
+        if result.replay:
+            print(f"[replay] {result.turn_key} had already been run; mutating tools "
+                  "were locked to their stored results", flush=True)
+        if result.superseded:
+            print("[superseded] /new landed mid-turn; the session was not written back",
+                  flush=True)
         for path in AgentRuntime.artifact_paths(result):
             print(f"[file] {path}", flush=True)
         if result.error:

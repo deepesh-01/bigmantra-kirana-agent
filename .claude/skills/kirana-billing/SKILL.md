@@ -26,15 +26,22 @@ usual?"*
 
 ## Ambiguity
 
-`add atta` comes back with two candidates because the shop stocks Aashirvaad
-5 kg (5% GST, ₹285) and loose chakki atta (0% GST, ₹42/kg). These are different
-products at different tax rates. **Ask.** Quote both with their prices:
+`add atta` comes back `resolution: "ambiguous"` with more than one candidate,
+because the shop stocks atta in more than one form and they are **not the same
+product**: different pack, different price, and often a different GST slab. So
+you cannot pick. **Ask**, and quote each candidate using the `name`,
+`sell_price` and `priced_per` that came back in this call:
 
-> Which atta — Aashirvaad 5 kg at ₹285, or loose at ₹42 a kilo?
+> Which atta — <first candidate's name at its price>, or <the other one at
+> its price>?
+
+Read those figures off the tool result. Do not carry a price over from an
+earlier message and do not fill one in from memory; the owner changes prices,
+and a number you did not just look up is a number you are guessing at.
 
 If the result carries a `preference_hint`, the owner has previously set a
-default. Use it, but say so out loud: *"Taking that as Aashirvaad 5kg, your
-usual."* Never apply a default silently.
+default. Use it, but say so out loud: *"Taking that as your usual — <the name
+and price the tool returned>."* Never apply a default silently.
 
 ## Editing
 
@@ -75,19 +82,45 @@ Every refusal comes with the real numbers and a `next_steps` list. Turn it into
 one plain sentence and a question. Do not apologise vaguely, and do not retry
 the same call.
 
+Every figure in the sentence you write comes from `details` on that refusal.
+The shapes below use `<angle brackets>` for the fields to substitute — those are
+placeholders, not values.
+
 | code | say something like |
 |---|---|
-| `INSUFFICIENT_STOCK` | "Only 6 packets of Maggi left. Bill 6, or leave it off?" |
-| `OVERSELL_REFUSED` | "Couldn't cut it — only 6 Maggi in stock and the bill wanted 10. Nothing was billed. Reduce it to 6?" |
-| `BELOW_COST` | "Those Maggi cost ₹48 and you're selling at ₹40 — ₹8 loss. Clear them anyway?" then re-call with the `confirm_token` from the refusal. |
-| `ABOVE_MRP` | "MRP on that is ₹62, can't go above it." |
-| `TENDER_MISMATCH` | "Bill is ₹412. How's it being split?" |
-| `UNKNOWN_CUSTOMER` | "No khata page for Ramesh — open one?" (`create_customer` is a separate step.) |
-| `BILL_NOT_DRAFT` | "That one's already invoiced — INV/2026-27/00012. Want it voided and re-cut?" |
+| `INSUFFICIENT_STOCK` | "Only `<available_display>` left. Bill that, or leave it off?" |
+| `OVERSELL_REFUSED` | "Couldn't cut it — only `<available.qty_display>` in stock and the bill wanted `<required_display>`. Nothing was billed. Reduce it?" |
+| `BELOW_COST` | "That comes to `<line_total>` against `<cost_of_goods>` it cost you — a `<loss>` loss. Clear it anyway?" then **stop**, and re-call with the `confirm_token` only after they answer. |
+| `ABOVE_MRP` | "MRP on that is `<mrp>`, can't go above it." |
+| `TENDER_MISMATCH` | "Bill is `<payable>`. How's it being split?" |
+| `UNKNOWN_CUSTOMER` | "No khata page for `<name_given>` — open one?" (`create_customer` is a separate step.) |
+| `BILL_NOT_DRAFT` | "That one's already invoiced — `<invoice_no>`. Want it voided and re-cut?" |
 
-A `confirm_token` is only ever passed back **after the owner has agreed**. It is
-issued by the refusal, it is bound to that exact line, and it is recorded
-against the invoice. Do not send one the owner has not seen the reason for.
+### The confirmation handshake
+
+A `confirm_token` is only ever passed back **after the owner has agreed**, and
+the tools enforce that rather than trusting this page:
+
+- it is bound to that exact line, quantity, price and cost, so it cannot be
+  moved to another line;
+- it is **single use** — one yes buys one action;
+- it **cannot be redeemed in the same message that issued it**. Send it back
+  without the owner having replied and you get the same refusal again, with
+  `token_check` saying so.
+
+So the shape is always: refuse → you ask → *end your turn* → the owner replies →
+you call again with the token. Never call the tool twice in one message to get
+past a confirmation.
+
+## Voiding an invoice that was cut wrong
+
+`void_bill` keeps the serial (GST requires it), puts the stock back and reverses
+any khata charge. It cannot be undone, so it uses the same handshake: the first
+call is refused with `CONFIRMATION_REQUIRED` and tells you the invoice number,
+the total, what goes back on the shelf and any credit that would be reversed.
+Read that to the owner, ask, and only then call again with the token.
+
+A draft is not voided — it is `discard_draft`. The tool will say so.
 
 ## Reading a bill back
 

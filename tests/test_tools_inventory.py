@@ -95,6 +95,7 @@ class TestReceiveStock:
 
     def test_a_permanent_loss_needs_the_owner_to_confirm(self, agent, sku):
         code = sku("maggi")
+        agent.turn("tg:7:pl1")
         first = agent.refusal("receive_stock", lines=[{
             "sku_code": code, "quantity": "10 packets",
             "cost_rupees": "20", "mrp_rupees": "14"}])
@@ -102,7 +103,8 @@ class TestReceiveStock:
         assert first["details"]["loss_per_unit"]["display"] == "₹6.00"
         token = first["details"]["confirm_token"]
 
-        # the owner says yes: the same call plus the token goes through
+        # the owner answers, which is a new Telegram update
+        agent.turn("tg:7:pl2")
         data = agent.ok("receive_stock", lines=[{
             "sku_code": code, "quantity": "10 packets", "cost_rupees": "20",
             "mrp_rupees": "14", "confirm_token": token}])
@@ -110,9 +112,11 @@ class TestReceiveStock:
 
     def test_a_token_cannot_be_moved_to_a_different_price(self, agent, sku):
         code = sku("maggi")
+        agent.turn("tg:7:mv1")
         token = agent.refusal("receive_stock", lines=[{
             "sku_code": code, "quantity": "10 packets", "cost_rupees": "20",
             "mrp_rupees": "14"}])["details"]["confirm_token"]
+        agent.turn("tg:7:mv2")
         r = agent.refusal("receive_stock", lines=[{
             "sku_code": code, "quantity": "10 packets", "cost_rupees": "30",
             "mrp_rupees": "14", "confirm_token": token}])
@@ -208,6 +212,7 @@ class TestAdjustStock:
 
     def test_destroying_stock_is_refused_until_the_owner_confirms(self, agent, sku, ctx):
         code = sku("maggi")
+        agent.turn("tg:7:wo1")
         first = agent.refusal("adjust_stock", sku_code=code, quantity="3 packets",
                               movement="damage", reason="crushed in transit")
         assert first["code"] == "STOCK_WRITE_OFF"
@@ -217,6 +222,7 @@ class TestAdjustStock:
             "SELECT qty_on_hand_base FROM products WHERE sku_code=?", (code,)
         ).fetchone()[0] == 3500
 
+        agent.turn("tg:7:wo2")
         data = agent.ok("adjust_stock", sku_code=code, quantity="3 packets",
                         movement="damage", reason="crushed in transit",
                         confirm_token=first["details"]["confirm_token"])
@@ -231,13 +237,89 @@ class TestAdjustStock:
 
     def test_a_write_off_token_cannot_be_reused_for_a_bigger_quantity(self, agent, sku):
         code = sku("maggi")
+        agent.turn("tg:7:wo3")
         token = agent.refusal("adjust_stock", sku_code=code, quantity="3 packets",
                               movement="damage", reason="crushed"
                               )["details"]["confirm_token"]
+        agent.turn("tg:7:wo4")
         r = agent.refusal("adjust_stock", sku_code=code, quantity="30 packets",
                           movement="damage", reason="crushed", confirm_token=token)
         assert r["code"] == "STOCK_WRITE_OFF"
         assert "does not match this request" in r["details"]["token_check"]
+
+    def test_a_write_off_token_cannot_be_reused_for_the_SAME_quantity(self, agent, sku,
+                                                                      ctx):
+        """C2. The audit's finding, and the one the old design got wrong.
+
+        A write-off token used to be a bare MAC over {sku, delta, movement,
+        loss}: no nonce, no balance, never recorded as spent. Binding the
+        quantity stopped it authorising a *bigger* write-off, and the suite
+        tested that — but nothing stopped it authorising the same two packets
+        again, and again, every turn for fifteen minutes. `adjust_stock` is the
+        one destructive, non-idempotent act in the system, so that was an
+        unbounded destruction of stock from a single "yes".
+
+        Note what makes this the dangerous one: the overpayment and credit-limit
+        payloads carry `balance_paise`, so they self-invalidate the instant the
+        balance moves. Write-off had no such state. Safety by coincidence.
+        """
+        code = sku("maggi")
+        args = {"sku_code": code, "quantity": "2 packets", "movement": "damage",
+                "reason": "crushed in transit"}
+        agent.turn("tg:7:100")
+        token = agent.refusal("adjust_stock", **args)["details"]["confirm_token"]
+
+        agent.turn("tg:7:101")
+        first = agent.ok("adjust_stock", confirm_token=token, **args)
+        assert first["stock"]["qty_base"] == 3500 - 140
+
+        # Telegram delivers the next message; the model still holds the token.
+        agent.turn("tg:7:102")
+        second = agent.refusal("adjust_stock", confirm_token=token, **args)
+        assert second["code"] == "STOCK_WRITE_OFF"
+        assert "already used" in second["details"]["token_check"]
+
+        agent.turn("tg:7:103")
+        third = agent.refusal("adjust_stock", confirm_token=token, **args)
+        assert third["code"] == "STOCK_WRITE_OFF"
+
+        assert ctx.connection().execute(
+            "SELECT qty_on_hand_base FROM products WHERE sku_code=?", (code,)
+        ).fetchone()[0] == 3500 - 140, "one yes, one write-off"
+        assert ctx.connection().execute(
+            "SELECT COUNT(*) FROM stock_movements WHERE movement_type='damage'"
+        ).fetchone()[0] == 1
+
+    def test_a_write_off_token_cannot_be_spent_in_the_turn_that_issued_it(
+            self, agent, sku, ctx):
+        """C3. The refusal hands over a valid token and the SDK loop can re-call.
+
+        Nothing the model can *say* is visible from inside a tool, so the tool
+        insists on the next best observable thing: a round trip. The token
+        records the turn that issued it and refuses redemption in that same
+        turn, which is the only way an owner's answer can have arrived. Before
+        this, the whole of "the model puts the numbers to the owner" was a
+        sentence in `kirana-billing/SKILL.md` — a business rule in the prompt,
+        guarding a guardrail.
+        """
+        code = sku("maggi")
+        args = {"sku_code": code, "quantity": "2 packets", "movement": "damage",
+                "reason": "water damage"}
+        agent.turn("tg:7:200")
+        token = agent.refusal("adjust_stock", **args)["details"]["confirm_token"]
+
+        # same turn, no word to the owner in between
+        same_turn = agent.refusal("adjust_stock", confirm_token=token, **args)
+        assert same_turn["code"] == "STOCK_WRITE_OFF"
+        assert "has not answered it yet" in same_turn["details"]["token_check"]
+        assert ctx.connection().execute(
+            "SELECT qty_on_hand_base FROM products WHERE sku_code=?", (code,)
+        ).fetchone()[0] == 3500, "nothing destroyed"
+
+        # the owner answers: a new update, a new turn, and now it goes through
+        agent.turn("tg:7:201")
+        assert agent.ok("adjust_stock", confirm_token=token,
+                        **args)["stock"]["qty_base"] == 3500 - 140
 
     def test_an_adjustment_cannot_take_stock_negative(self, agent, sku):
         r = agent.refusal("adjust_stock", sku_code=sku("maggi"),
@@ -249,12 +331,8 @@ class TestAdjustStock:
 
     def test_a_stocktake_posts_the_difference(self, agent, sku):
         code = sku("sugar")
-        first = agent.refusal("adjust_stock", sku_code=code, counted_quantity="45kg",
-                              reason="stocktake 1 Aug")
-        assert first["code"] == "STOCK_WRITE_OFF"
-        data = agent.ok("adjust_stock", sku_code=code, counted_quantity="45kg",
-                        reason="stocktake 1 Aug",
-                        confirm_token=first["details"]["confirm_token"])
+        data = agent.handshake("adjust_stock", sku_code=code, counted_quantity="45kg",
+                               reason="stocktake 1 Aug")
         assert data["stock"]["qty_base"] == 45_000
         assert data["delta_display"] == "-5 kg"
 
@@ -391,11 +469,8 @@ class TestPackagedGoodsAreNeverDescribedInKilograms:
 class TestLowStock:
     def test_the_reorder_list_suggests_whole_packs(self, agent, sku):
         code = sku("maggi")
-        token = agent.refusal("adjust_stock", sku_code=code,
-                              counted_quantity="5 packets", reason="stocktake"
-                              )["details"]["confirm_token"]
-        agent.ok("adjust_stock", sku_code=code, counted_quantity="5 packets",
-                 reason="stocktake", confirm_token=token)
+        agent.handshake("adjust_stock", sku_code=code, counted_quantity="5 packets",
+                        reason="stocktake")
         data = agent.ok("get_low_stock")
         item = next(i for i in data["items"] if i["sku_code"] == "MAGGI-70G")
         assert item["state"] == "low"
@@ -406,10 +481,8 @@ class TestLowStock:
 
     def test_a_loose_item_is_still_reported_in_kilograms(self, agent, sku):
         code = sku("sugar")
-        token = agent.refusal("adjust_stock", sku_code=code, counted_quantity="5kg",
-                              reason="stocktake")["details"]["confirm_token"]
-        agent.ok("adjust_stock", sku_code=code, counted_quantity="5kg",
-                 reason="stocktake", confirm_token=token)
+        agent.handshake("adjust_stock", sku_code=code, counted_quantity="5kg",
+                        reason="stocktake")
         item = next(i for i in agent.ok("get_low_stock")["items"]
                     if i["sku_code"] == "LOOSE-SUGAR")
         assert item["on_hand_display"] == "5 kg"

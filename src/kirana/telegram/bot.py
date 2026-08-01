@@ -208,10 +208,13 @@ class KiranaBot:
             )
 
         if result.deduped:
-            # Telegram redelivered a message we already answered. Say nothing:
-            # the owner has the original reply, and a second one would be a lie
-            # about work that did not happen twice.
-            log.info("chat %s: suppressed duplicate reply for %s (%s)",
+            # Telegram redelivered a message. Two shapes, and they are not the
+            # same: one we already answered (say nothing — the owner has the
+            # original reply, and a second would be a lie about work that did not
+            # happen twice), and one whose turn died with the process that was
+            # running it. The runtime has already put a sentence about the second
+            # through the sink; either way there is nothing more to attach.
+            log.info("chat %s: no reply generated for %s (%s)",
                      chat.id, turn_key, result.dedupe_reason)
             return
 
