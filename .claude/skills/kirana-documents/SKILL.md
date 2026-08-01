@@ -20,6 +20,20 @@ Calling it twice returns the file that already exists rather than making a
 second copy. `list_artifacts` shows what has been generated — check it before
 regenerating anything.
 
+### `regenerate`
+
+Only for a file that has gone missing or arrived damaged — never to "refresh"
+an invoice. It rebuilds the same document under the same serial and never draws
+a new invoice number.
+
+If it comes back `CONSTRAINT_VIOLATION` saying the rebuild *would differ*, the
+shop's own details (name, address, GSTIN) were edited after that invoice was
+issued. Nothing was changed and the issued file is still on disk — send that
+one. Do not retry, and do not offer to "reissue with the new address": the
+customer already holds a document under that number, and the instruments for
+correcting one are a credit note or a void, not a reprint. Ask the owner which
+they mean.
+
 ## "make this week's sales analysis deck"
 
 `create_analysis_deck`. Defaults to the last seven days; pass `date_from` /

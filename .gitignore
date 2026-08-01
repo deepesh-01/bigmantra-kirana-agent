@@ -15,7 +15,12 @@ __pycache__/
 data/*.db
 data/*.db-wal
 data/*.db-shm
-artifacts/
+# The generated PDFs and decks. Anchored to the runtime directory
+# (KIRANA_ARTIFACTS_DIR, default data/artifacts) on purpose: a bare
+# `artifacts/` matches at any depth, and it was silently swallowing
+# src/kirana/artifacts/ — the whole renderer package — so a fresh clone could
+# not import kirana.artifacts at all. docs/samples/ is committed and stays so.
+data/artifacts/
 
 # OS / editor
 .DS_Store

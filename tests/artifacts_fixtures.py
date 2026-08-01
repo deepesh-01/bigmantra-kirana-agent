@@ -25,6 +25,12 @@ from typing import Any
 from kirana.gst import TaxLineInput, TaxTreatment, bp_to_percent_str, compute_bill
 from kirana.money import amount_in_words, format_paise
 
+# The half-rate labels and the conditional declarations are the *tool's*
+# decisions, not the fixture's. Importing them keeps a synthetic payload
+# shaped exactly like one `build_invoice_payload` would hand a renderer, so a
+# renderer test cannot pass against a payload the tool never produces.
+from kirana.tools.documents import _declarations, half_rate_str
+
 __all__ = [
     "SHOP",
     "analysis_payload",
@@ -85,6 +91,8 @@ def make_invoice_payload(
             "name": spec["name"],
             "hsn_code": line.hsn_code,
             "gst_rate": bp_to_percent_str(line.gst_rate_bp),
+            "cgst_rate": half_rate_str(line.gst_rate_bp),
+            "sgst_rate": half_rate_str(line.gst_rate_bp),
             "quantity_display": spec["qty_display"],
             "unit_price_paise": line.unit_price_paise,
             "unit_price_display": format_paise(line.unit_price_paise),
@@ -101,6 +109,8 @@ def make_invoice_payload(
     hsn_summary = [{
         "hsn_code": s.hsn_code,
         "gst_rate": bp_to_percent_str(s.gst_rate_bp),
+        "cgst_rate": half_rate_str(s.gst_rate_bp),
+        "sgst_rate": half_rate_str(s.gst_rate_bp),
         "taxable_paise": s.taxable_paise,
         "cgst_paise": s.cgst_paise,
         "sgst_paise": s.sgst_paise,
@@ -146,12 +156,7 @@ def make_invoice_payload(
             "amount_in_words": amount_in_words(bill.total_payable_paise),
         },
         "payments": pays,
-        "declarations": [
-            ("Prices are inclusive of GST. The tax shown is carved out of the price, "
-             "not added to it."),
-            "Goods once sold will not be taken back unless damaged.",
-            "E. & O.E.",
-        ],
+        "declarations": _declarations(bill.total_tax_paise),
     }
 
 

@@ -11,10 +11,9 @@ next month would pick up today's product rows and print a *different tax
 document* under the same serial. Snapshotting is a legal requirement, and the
 cheapest way to make it structural is to give the renderer no database at all.
 
-The renderers are stubs right now. The tools are not: they build and validate
-the payload, then refuse with ``NOT_IMPLEMENTED`` carrying the payload's own
-summary, so the seam is visible and testable before a single line of ReportLab
-exists.
+If a renderer is ever unavailable the tools still build and validate the payload
+and refuse with ``NOT_IMPLEMENTED`` carrying the payload's own summary, so the
+agent can read the real figures out instead of claiming a file was sent.
 """
 
 from __future__ import annotations
@@ -33,7 +32,28 @@ from .envelope import RefusalCode, ToolResult, money, ok, refuse
 from .registry import register
 from .schema import integer, obj, string
 
-__all__ = ["build_analysis_payload", "build_invoice_payload"]
+__all__ = ["build_analysis_payload", "build_invoice_payload", "half_rate_str"]
+
+
+def half_rate_str(bp: int) -> str:
+    """Half a slab, as a percentage label. ``1200 -> '6%'``, ``25 -> '0.125%'``.
+
+    An intra-state tax invoice must show CGST and SGST as **separate**
+    rate-and-amount pairs — 6% + 6% against a 12% slab, not one "GST 12%"
+    column — so the half rate is part of what the invoice says, not a styling
+    choice. It is derived here, in the tool that owns the payload, rather than
+    in the renderer: the renderer prints ``cgst_rate`` and ``sgst_rate``
+    verbatim and has nothing left to derive.
+
+    Exact, and integer throughout. Basis points times ten are millipercent,
+    which is always even, so halving never loses a digit — including the
+    0.25% slab, whose half (0.125%) is not representable in basis points at
+    all. ``bp_to_percent_str(25 // 2)`` would silently print "0.12%".
+    """
+    whole, frac = divmod(bp * 10 // 2, 1000)
+    if frac == 0:
+        return f"{whole}%"
+    return f"{whole}.{frac:03d}".rstrip("0") + "%"
 
 
 def _shop(ctx: ToolContext) -> dict[str, Any]:
@@ -88,6 +108,8 @@ def build_invoice_payload(ctx: ToolContext, conn: sqlite3.Connection,
             "name": r["name_snapshot"],
             "hsn_code": r["hsn_code"],
             "gst_rate": bp_to_percent_str(r["gst_rate_bp"]),
+            "cgst_rate": half_rate_str(r["gst_rate_bp"]),
+            "sgst_rate": half_rate_str(r["gst_rate_bp"]),
             "quantity_display": r["qty_display"],
             "unit_price_paise": r["unit_price_paise"],
             "unit_price_display": format_paise(r["unit_price_paise"]),
@@ -103,6 +125,8 @@ def build_invoice_payload(ctx: ToolContext, conn: sqlite3.Connection,
         "hsn_summary": [{
             "hsn_code": h["hsn_code"],
             "gst_rate": bp_to_percent_str(h["gst_rate_bp"]),
+            "cgst_rate": half_rate_str(h["gst_rate_bp"]),
+            "sgst_rate": half_rate_str(h["gst_rate_bp"]),
             "taxable_paise": h["taxable_paise"],
             "cgst_paise": h["cgst_paise"],
             "sgst_paise": h["sgst_paise"],
@@ -124,13 +148,32 @@ def build_invoice_payload(ctx: ToolContext, conn: sqlite3.Connection,
         "payments": [{"mode": p["mode"], "amount_paise": p["amount_paise"],
                       "amount_display": format_paise(p["amount_paise"]),
                       "reference": p["reference"]} for p in pays],
-        "declarations": [
-            ("Prices are inclusive of GST. The tax shown is carved out of the price, "
-            "not added to it."),
-            "Goods once sold will not be taken back unless damaged.",
-            "E. & O.E.",
-        ],
+        "declarations": _declarations(tax_total),
     }
+
+
+def _declarations(tax_total_paise: int) -> list[str]:
+    """The footer notes, conditional on what the bill actually did.
+
+    The tax-inclusive note explains why ``rate x qty != taxable value`` on the
+    face of the invoice. On a wholly exempt bill there is no tax and nothing
+    was carved out of anything, so printing it asserts a carve-out that did not
+    happen — two lines below a statement in bold that no tax has been charged.
+    Redundant would be tolerable; contradicting the document is not.
+
+    The condition is the tax total rather than "every line is 0%", because the
+    sentence is about the tax shown on the page: if that is zero, there is no
+    carve-out to explain, whatever the slabs say.
+    """
+    lines: list[str] = []
+    if tax_total_paise:
+        lines.append("Prices are inclusive of GST. The tax shown is carved out of "
+                     "the price, not added to it.")
+    lines += [
+        "Goods once sold will not be taken back unless damaged.",
+        "E. & O.E.",
+    ]
+    return lines
 
 
 def build_analysis_payload(ctx: ToolContext, conn: sqlite3.Connection,
@@ -188,14 +231,28 @@ def build_analysis_payload(ctx: ToolContext, conn: sqlite3.Connection,
     debtors = conn.execute(
         "SELECT name, balance_paise FROM v_khata_balance WHERE balance_paise > 0"
         " ORDER BY balance_paise DESC LIMIT 5").fetchall()
-    outstanding = conn.execute(
-        "SELECT COALESCE(SUM(balance_paise),0) AS b FROM v_khata_balance"
-        " WHERE balance_paise > 0").fetchone()["b"]
+    # `debtors` is the top five for the named list. The count and the total are
+    # asked of the whole book in one query, because `len(debtors)` would report
+    # five for a shop with twelve people on credit — a field that quietly caps
+    # itself is worse than no field.
+    book = conn.execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(balance_paise),0) AS b"
+        " FROM v_khata_balance WHERE balance_paise > 0").fetchone()
+    outstanding = book["b"]
 
     bills = head["bill_count"]
     sales = head["total_sales"]["paise"]
     margin = head["gross_margin"]["paise"]
-    insights = _insights(head, daily, reorder, outstanding)
+    margin_pct_bp = (margin * 10_000 // sales) if sales else 0
+    # `low + out` is the same population `v_reorder_suggestions` selects
+    # (active AND qty <= reorder level), counted without the LIMIT that caps
+    # the display list at ten. The stock slide charts these counts, so the
+    # insight sentence has to be the same number or the deck argues with itself.
+    below_reorder = (states["low"] or 0) + (states["out_"] or 0)
+    insights = _insights(head, daily, outstanding,
+                         margin_pct_bp=margin_pct_bp,
+                         below_reorder=below_reorder,
+                         first_to_order=reorder[0]["name"] if reorder else None)
 
     return {
         "payload_version": "analysis/1",
@@ -209,7 +266,7 @@ def build_analysis_payload(ctx: ToolContext, conn: sqlite3.Connection,
             "average_bill_paise": (sales // bills) if bills else 0,
             "gst_collected_paise": head["gst_collected"]["paise"],
             "gross_margin_paise": margin,
-            "margin_pct_bp": (margin * 10_000 // sales) if sales else 0,
+            "margin_pct_bp": margin_pct_bp,
         },
         "daily": daily,
         "top_items": [{
@@ -229,7 +286,7 @@ def build_analysis_payload(ctx: ToolContext, conn: sqlite3.Connection,
                          "out": states["out_"] or 0, "reorder_list": reorder},
         "khata": {
             "outstanding_paise": outstanding,
-            "customer_count": len(debtors),
+            "customer_count": book["n"],
             "top_debtors": [{"name": d["name"], "balance_paise": d["balance_paise"]}
                             for d in debtors],
         },
@@ -237,9 +294,24 @@ def build_analysis_payload(ctx: ToolContext, conn: sqlite3.Connection,
     }
 
 
-def _insights(head: dict[str, Any], daily: list[dict[str, Any]],
-              reorder: list[dict[str, Any]], outstanding: int) -> list[str]:
-    """Short sentences, each one derived from a figure already in the payload."""
+def _insights(head: dict[str, Any], daily: list[dict[str, Any]], outstanding: int,
+              *, margin_pct_bp: int, below_reorder: int,
+              first_to_order: str | None) -> list[str]:
+    """Short sentences, each one derived from a figure already in the payload.
+
+    These land on the deck's provenance slide alongside sentences the renderer
+    derives from the same payload, so two rules apply on top of "every number
+    is real":
+
+    * **A percentage names the denominator it is a share of.** UPI is 70% of
+      all takings and 79% of cash-and-UPI takings; both are true and a reader
+      who sees them two slides apart with neither base named sees a
+      contradiction. Naming the base is what makes them reconcile.
+    * **A quantity stated twice is computed once.** ``margin_pct_bp`` and
+      ``below_reorder`` are passed in rather than recomputed here, because the
+      title slide and the stock slide print the same two quantities from the
+      payload, and a second computation is a second chance to disagree.
+    """
     out: list[str] = []
     sales = head["total_sales"]["paise"]
     if daily:
@@ -249,21 +321,20 @@ def _insights(head: dict[str, Any], daily: list[dict[str, Any]],
                        f"{format_paise(best['sales_paise'])} across "
                        f"{best['bill_count']} bills.")
     if sales:
-        margin_pct = head["gross_margin"]["paise"] * 100 / sales
         out.append(f"Gross margin was {format_paise(head['gross_margin']['paise'])}, "
-                   f"{margin_pct:.1f}% of sales.")
+                   f"{margin_pct_bp / 100:.1f}% of sales.")
         cash = head["tender"]["cash"]["paise"]
         upi = head["tender"]["upi"]["paise"]
         if cash + upi:
-            out.append(f"UPI accounted for {upi * 100 // max(1, cash + upi)}% of "
-                       f"counter takings against cash.")
+            out.append(f"UPI accounted for {upi * 100 // (cash + upi)}% of "
+                       f"cash-and-UPI takings (card and credit excluded).")
     if head["tender"]["khata_credit"]["paise"]:
         out.append(f"{format_paise(head['tender']['khata_credit']['paise'])} of goods "
                    f"left on credit in the period; "
                    f"{format_paise(outstanding)} is outstanding in total.")
-    if reorder:
-        out.append(f"{len(reorder)} item(s) are at or below reorder level, starting with "
-                   f"{reorder[0]['name']}.")
+    if below_reorder and first_to_order:
+        out.append(f"{below_reorder} item(s) are at or below reorder level, starting "
+                   f"with {first_to_order}.")
     return out
 
 
@@ -274,17 +345,45 @@ def _insights(head: dict[str, Any], daily: list[dict[str, Any]],
 
 def _record(conn: sqlite3.Connection, kind: str, path: Path, *, bill_id: int | None,
             period: tuple[str, str] | None, key: str) -> dict[str, Any]:
+    """Record the file at ``path`` against ``key``, replacing any earlier row.
+
+    ``artifacts.idempotency_key`` is UNIQUE, and deliberately so: one invoice
+    serial owns one artifact row, forever. A rebuild therefore has to *update*
+    that row rather than insert beside it. Inserting blindly — which is what
+    this did — meant a second generation raised
+    ``UNIQUE constraint failed: artifacts.idempotency_key``, the transaction
+    rolled back and the model was handed a bare ``CONSTRAINT_VIOLATION`` with
+    nothing to do about it.
+
+    ``created_at`` is refreshed on a rebuild because the row describes the file
+    that is on disk now. The invoice path never reaches this branch — see
+    :func:`create_invoice_pdf`, which only accepts a rebuild that is
+    byte-identical and so has nothing to re-record.
+    """
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
-    conn.execute(
-        "INSERT INTO artifacts(kind, path, bill_id, period_start, period_end, sha256,"
-        " bytes, idempotency_key) VALUES (?,?,?,?,?,?,?,?)",
-        (kind, str(path), bill_id, period[0] if period else None,
-         period[1] if period else None, digest, len(data), key),
-    )
-    artifact_id = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
+    existing = conn.execute(
+        "SELECT id FROM artifacts WHERE idempotency_key=?", (key,)).fetchone()
+    if existing is not None:
+        conn.execute(
+            "UPDATE artifacts SET kind=?, path=?, bill_id=?, period_start=?,"
+            " period_end=?, sha256=?, bytes=?,"
+            " created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+            (kind, str(path), bill_id, period[0] if period else None,
+             period[1] if period else None, digest, len(data), existing["id"]),
+        )
+        artifact_id = existing["id"]
+    else:
+        conn.execute(
+            "INSERT INTO artifacts(kind, path, bill_id, period_start, period_end,"
+            " sha256, bytes, idempotency_key) VALUES (?,?,?,?,?,?,?,?)",
+            (kind, str(path), bill_id, period[0] if period else None,
+             period[1] if period else None, digest, len(data), key),
+        )
+        artifact_id = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
     return {"artifact_id": artifact_id, "kind": kind, "path": str(path),
-            "sha256": digest, "bytes": len(data)}
+            "sha256": digest, "bytes": len(data),
+            "replaced_previous": existing is not None}
 
 
 @register(
@@ -294,18 +393,26 @@ def _record(conn: sqlite3.Connection, kind: str, path: Path, *, bill_id: int | N
     rules=("a draft has no invoice, so it cannot be rendered",
            ("the payload is snapshotted from the invoice as issued; the renderer has "
            "no database access and cannot reprint at today's prices"),
-           "regenerating returns the existing file rather than a second copy"),
+           "regenerating returns the existing file rather than a second copy",
+           ("a rebuild is accepted only if it is byte-identical to the document "
+           "issued under that serial; otherwise it is refused and the issued file "
+           "is left alone")),
     description=(
         "Produce the GST tax invoice PDF for a finalized bill and return the file for "
         "sending. Refused for a draft — a draft has no invoice number and no legal "
-        "total. Calling it twice returns the file that already exists."
+        "total. Calling it twice returns the file that already exists, under the same "
+        "invoice number."
     ),
     schema=obj(
         {
             "bill_id": string("The finalized bill. Use the bill_id from finalize_bill, "
                               "or find it by invoice_no."),
             "invoice_no": string("Alternative to bill_id, e.g. 'INV/2026-27/00007'."),
-            "regenerate": string("'true' to rebuild even if a file already exists."),
+            "regenerate": string(
+                "'true' to rebuild the file even though one already exists — use it "
+                "when the file has gone missing or arrived damaged. It never draws a "
+                "new invoice number, and it is refused if the rebuild would differ "
+                "from the document already issued under that serial."),
         },
         required=[],
     ),
@@ -348,7 +455,8 @@ def create_invoice_pdf(ctx: ToolContext, conn: sqlite3.Connection, *,
     existing = conn.execute(
         "SELECT * FROM artifacts WHERE bill_id=? AND kind='invoice_pdf'"
         " ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
-    if existing is not None and str(regenerate).lower() not in ("true", "1", "yes"):
+    forced = str(regenerate).lower() in ("true", "1", "yes")
+    if existing is not None and not forced and Path(existing["path"]).exists():
         return ok(tool, {
             "artifact_id": existing["id"], "kind": "invoice_pdf",
             "path": existing["path"], "sha256": existing["sha256"],
@@ -361,10 +469,17 @@ def create_invoice_pdf(ctx: ToolContext, conn: sqlite3.Connection, *,
     out_dir.mkdir(parents=True, exist_ok=True)
     safe = (row["invoice_no"] or f"bill-{row['id']}").replace("/", "-")
     out_path = out_dir / f"{safe}.pdf"
+    # A rebuild is written beside the issued document, never over it, and is
+    # only moved into place once it has been proved identical. That ordering is
+    # what makes the invariant structural rather than a consequence of the
+    # renderer happening to be deterministic today.
+    target = out_path if existing is None else out_path.with_name(
+        f"{out_path.name}.rebuild")
 
     try:
-        render_invoice_pdf(payload, out_path)
+        render_invoice_pdf(payload, target)
     except RendererNotAvailable as exc:
+        target.unlink(missing_ok=True)
         return refuse(
             tool, RefusalCode.NOT_IMPLEMENTED, str(exc),
             details={"invoice_no": row["invoice_no"],
@@ -377,10 +492,74 @@ def create_invoice_pdf(ctx: ToolContext, conn: sqlite3.Connection, *,
                         "invoice figures out instead.")],
         )
 
+    if existing is not None:
+        return _accept_rebuild(tool, conn, row, existing, target, out_path)
+
     record = _record(conn, "invoice_pdf", out_path, bill_id=row["id"], period=None,
                      key=f"invoice_pdf:{row['invoice_no']}")
     return ok(tool, {**record, "invoice_no": row["invoice_no"],
                      "payable": money(row["total_payable_paise"])})
+
+
+def _accept_rebuild(tool: str, conn: sqlite3.Connection, row: sqlite3.Row,
+                    existing: sqlite3.Row, rebuilt: Path,
+                    out_path: Path) -> ToolResult:
+    """Take the rebuild only if it is the document that was issued.
+
+    A tax invoice is immutable once its serial is drawn. The renderer is
+    deterministic and has no database, so rebuilding the same bill normally
+    reproduces the issued file to the byte and ``regenerate`` is a safe repair
+    — it will put the file back if someone deleted it off disk, or heal a
+    truncated upload, without touching the serial.
+
+    It is not *guaranteed* to reproduce it, because the payload also carries
+    the shop's own details out of ``owner_prefs``: change ``shop_address`` and
+    a rebuild would print a different tax document under a serial that has
+    already been issued to a customer. So the rebuild is hashed against what
+    was recorded, and a mismatch refuses and leaves the issued bytes alone. The
+    refusal names both hashes and says which lever to pull, because "rebuild
+    refused" with no reason is what sends a model round the same loop again.
+    """
+    digest = hashlib.sha256(rebuilt.read_bytes()).hexdigest()
+    if digest != existing["sha256"]:
+        rebuilt.unlink(missing_ok=True)
+        return refuse(
+            tool, RefusalCode.CONSTRAINT_VIOLATION,
+            (f"Rebuilding {row['invoice_no']} would produce a different document "
+            f"from the one issued under that serial, so nothing was changed. The "
+            f"invoice on file is unchanged and is still the one to send. This "
+            f"happens when the shop's own details — name, address, GSTIN — were "
+            f"edited after the invoice was issued; the bill's figures cannot "
+            f"change."),
+            details={"invoice_no": row["invoice_no"],
+                     "artifact_id": existing["id"],
+                     "path": existing["path"],
+                     "issued_sha256": existing["sha256"],
+                     "rebuilt_sha256": digest},
+            next_steps=[
+                ("Send the invoice already on file — its path is in `details.path`, "
+                "or call list_artifacts."),
+                ("Tell the owner the issued invoice cannot be reprinted with the new "
+                "shop details, because that would be a second version of a document "
+                "the customer already has."),
+                ("If the invoice itself is wrong, the instrument is a credit note or "
+                "a void, not a reprint. Ask the owner which they mean."),
+            ],
+        )
+
+    # Identical bytes: move the rebuild into place and leave the row's own
+    # history alone. There is nothing to re-record — the sha256 already on the
+    # row is this file's.
+    rebuilt.replace(out_path)
+    conn.execute("UPDATE artifacts SET path=?, bytes=? WHERE id=?",
+                 (str(out_path), out_path.stat().st_size, existing["id"]))
+    return ok(tool, {
+        "artifact_id": existing["id"], "kind": "invoice_pdf",
+        "path": str(out_path), "sha256": digest,
+        "bytes": out_path.stat().st_size, "invoice_no": row["invoice_no"],
+        "payable": money(row["total_payable_paise"]),
+        "regenerated": True, "unchanged": True,
+    })
 
 
 @register(

@@ -29,10 +29,10 @@ from artifacts_fixtures import (
 from pypdf import PdfReader
 
 from kirana.artifacts import render_invoice_pdf
-from kirana.artifacts.format import half_rate_label
 from kirana.artifacts.invoice_pdf import InvoicePayloadError, render_invoice
 from kirana.gst import TaxTreatment
 from kirana.money import format_paise, format_paise_plain
+from kirana.tools.documents import half_rate_str
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -137,6 +137,46 @@ class TestTheStatutoryFaceOfTheDocument:
         assert "Authorised Signatory" in body
 
 
+class TestTheDeclarationsMatchWhatTheBillDid:
+    """A footer note that contradicts the document is worse than no note.
+
+    "The tax shown is carved out of the price" explains why ``rate x qty`` does
+    not equal the taxable value. It belongs on a bill that charged tax. On a
+    wholly exempt bill it asserts a carve-out that did not happen, two lines
+    below a statement in bold that no tax has been charged.
+    """
+
+    CARVE_OUT = "carved out of the price"
+
+    def test_a_taxed_bill_explains_that_the_price_is_tax_inclusive(
+            self, mixed, tmp_path):
+        assert mixed["totals"]["tax_total_paise"] > 0
+        body = flat(render_invoice(mixed, tmp_path / "inv.pdf"))
+        assert self.CARVE_OUT in body
+
+    def test_a_wholly_exempt_bill_does_not_claim_a_carve_out(self, tmp_path):
+        payload = exempt_invoice()
+        assert payload["totals"]["tax_total_paise"] == 0
+        assert not any(self.CARVE_OUT in d for d in payload["declarations"])
+        body = flat(render_invoice(payload, tmp_path / "exempt.pdf"))
+        assert self.CARVE_OUT not in body
+        # the note that *is* correct is still there, and so are the rest
+        assert "no tax has been charged" in body
+        assert "Goods once sold will not be taken back" in body
+        assert "E. & O.E." in body
+        assert "Rule 46" in body
+
+    def test_a_partly_exempt_bill_keeps_the_note(self, mixed):
+        """Mixed slabs still carry tax, so the explanation still applies."""
+        assert any(line["gst_rate"] == "0%" for line in mixed["lines"])
+        assert any(self.CARVE_OUT in d for d in mixed["declarations"])
+
+    def test_the_condition_is_the_tax_actually_shown(self):
+        from kirana.tools.documents import _declarations
+        assert not any(self.CARVE_OUT in d for d in _declarations(0))
+        assert any(self.CARVE_OUT in d for d in _declarations(1))
+
+
 class TestTheCgstSgstSplit:
     def test_each_component_gets_its_own_rate_and_amount_column(self, mixed, tmp_path):
         out = render_invoice(mixed, tmp_path / "inv.pdf")
@@ -145,16 +185,36 @@ class TestTheCgstSgstSplit:
         assert "IGST" not in body, "an intra-state invoice must not show an IGST column"
         # half rates, per slab present on the bill
         for line in mixed["lines"]:
-            assert half_rate_label(line["gst_rate"]) in body
+            assert line["cgst_rate"] in body
+            assert line["sgst_rate"] == line["cgst_rate"]
 
-    def test_the_half_rate_labels_are_exact(self):
-        assert half_rate_label("0%") == "0%"
-        assert half_rate_label("5%") == "2.5%"
-        assert half_rate_label("12%") == "6%"
-        assert half_rate_label("18%") == "9%"
-        assert half_rate_label("28%") == "14%"
-        assert half_rate_label("3%") == "1.5%"
-        assert half_rate_label("0.25%") == "0.125%"
+    def test_the_half_rates_are_the_payloads_and_not_the_renderers(
+            self, mixed, tmp_path):
+        """The last derived value on the invoice, now carried rather than computed.
+
+        The renderer used to halve ``gst_rate`` itself. It no longer can: the
+        template names ``cgst_rate`` / ``sgst_rate`` and a missing key is a
+        refusal, so a payload that forgot them produces no document at all
+        rather than a document with a rate the ledger never stated.
+        """
+        del mixed["lines"][0]["cgst_rate"]
+        with pytest.raises(InvoicePayloadError, match="cgst_rate"):
+            render_invoice(mixed, tmp_path / "x.pdf")
+
+    def test_the_half_rate_labels_are_exact_for_every_storable_slab(self):
+        from kirana.gst import GST_SLABS_BP
+        expected = {0: "0%", 25: "0.125%", 300: "1.5%", 500: "2.5%",
+                    1200: "6%", 1800: "9%", 2800: "14%"}
+        assert set(expected) == set(GST_SLABS_BP), (
+            "every slab the schema accepts must have an exact half")
+        for bp, label in expected.items():
+            assert half_rate_str(bp) == label
+
+    def test_the_quarter_percent_slab_is_why_this_is_not_integer_basis_points(self):
+        """``bp_to_percent_str(25 // 2)`` would print 0.12%, which is not the rate."""
+        from kirana.gst import bp_to_percent_str
+        assert half_rate_str(25) == "0.125%"
+        assert bp_to_percent_str(25 // 2) == "0.12%"
 
     def test_an_inter_state_bill_shows_igst_and_no_cgst_columns(self, tmp_path):
         payload = synthetic_invoice(4, treatment=TaxTreatment.INTER_STATE)
@@ -558,17 +618,18 @@ class TestThePublicSeam:
     def test_a_forced_regenerate_cannot_corrupt_the_issued_document(self, tmp_path):
         """Determinism is what makes ``regenerate`` safe rather than frightening.
 
-        ``create_invoice_pdf(regenerate='true')` currently refuses: it rewrites
-        the file and then collides on ``artifacts.idempotency_key``, which is
-        UNIQUE per invoice, so the transaction rolls back and the model gets a
-        ``CONSTRAINT_VIOLATION``. That is an upstream defect in
-        ``kirana.tools.documents`` — the refusal should be a named one, or the
-        row should be replaced — and it is not fixed here because this change
-        does not own the tool layer. **What this test pins is the part that
-        matters:** the bytes on disk after the failed regenerate are identical
-        to the bytes that were issued, because the renderer is deterministic. A
-        clock-reading renderer would have left a different document behind under
-        the same serial and the same recorded sha256.
+        The invariant this pins is the one that matters: **the bytes on disk
+        under a given serial are the same after a rebuild as they were when the
+        invoice was issued.** A clock-reading renderer would leave a different
+        document behind under the same serial and the same recorded sha256.
+
+        ``regenerate='true'`` used to *refuse* here — it rewrote the file and
+        then collided on ``artifacts.idempotency_key`` (UNIQUE per invoice), so
+        the transaction rolled back and the model got a bare
+        ``CONSTRAINT_VIOLATION``. It now succeeds by updating that row instead
+        of inserting beside it; the UNIQUE constraint is untouched, and no new
+        invoice number is drawn. The refusal that remains is the one that
+        should exist — see the next test.
         """
         import json
 
@@ -599,8 +660,129 @@ class TestThePublicSeam:
         issued = Path(first["path"]).read_bytes()
 
         forced = call("create_invoice_pdf", bill_id=str(bill_id), regenerate="true")
-        assert not forced["ok"]
-        assert forced["refusal"]["code"] == "CONSTRAINT_VIOLATION"
+        assert forced["ok"], forced.get("refusal")
         assert Path(first["path"]).read_bytes() == issued, (
             "the document under this serial must not change on a rebuild")
+        assert forced["data"]["sha256"] == first["sha256"]
+        assert forced["data"]["invoice_no"] == first["invoice_no"], (
+            "a rebuild must not burn a new invoice number")
+        assert forced["data"]["regenerated"] is True
+        assert forced["data"]["unchanged"] is True
+
+        # one invoice, one artifact row, whatever anyone does to it
+        conn = ctx.connection()
+        rows = conn.execute(
+            "SELECT id, idempotency_key FROM artifacts WHERE kind='invoice_pdf'"
+        ).fetchall()
+        assert len(rows) == 1
+        assert rows[0]["id"] == first["artifact_id"] == forced["data"]["artifact_id"]
+        assert rows[0]["idempotency_key"] == f"invoice_pdf:{first['invoice_no']}"
+        assert not list(Path(first["path"]).parent.glob("*.rebuild")), (
+            "the scratch rebuild must not be left lying beside the invoice")
+        ctx.close()
+
+    def test_a_regenerate_that_would_differ_refuses_and_says_why(self, tmp_path):
+        """The rebuild is hashed before it is allowed to replace anything.
+
+        The bill's own figures are snapshotted and cannot move, but the payload
+        also carries the shop's details out of ``owner_prefs``. Edit the address
+        after the invoice is issued and a rebuild would be a *second version* of
+        a tax document the customer already holds. So it is refused, by name,
+        with both hashes and something to do next — and the issued file is
+        untouched, because the rebuild is written beside it and only moved into
+        place once it has been proved identical.
+        """
+        import json
+
+        from kirana.db import connect
+        from kirana.migrate import migrate
+        from kirana.seed import seed
+        from kirana.tools import ToolContext, dispatch
+
+        db_path = tmp_path / "drift.db"
+        conn = connect(db_path)
+        migrate(conn)
+        seed(conn)
+        conn.close()
+        ctx = ToolContext(owner_id="7", db_path=db_path, actor="test",
+                          artifacts_dir=tmp_path / "artifacts")
+        step = [0]
+
+        def call(tool, **args):
+            step[0] += 1
+            ctx.begin_turn(f"tg:7:{step[0]}")
+            return json.loads(dispatch(ctx, tool, args).to_json())
+
+        bill_id = call("open_bill")["data"]["bill"]["bill_id"]
+        call("add_bill_lines", bill_id=str(bill_id),
+             lines=[{"sku_code": "MAGGI-70G", "quantity": "6"}])
+        call("finalize_bill", bill_id=str(bill_id), payments=[{"mode": "cash"}])
+        first = call("create_invoice_pdf", bill_id=str(bill_id))["data"]
+        issued = Path(first["path"]).read_bytes()
+
+        moved = call("set_preference", key="shop_address",
+                     value="Shop No. 9, New Market, Kothrud, Pune 411038")
+        assert moved["ok"], moved.get("refusal")
+
+        forced = call("create_invoice_pdf", bill_id=str(bill_id), regenerate="true")
+        assert not forced["ok"]
+        refusal = forced["refusal"]
+        assert refusal["code"] == "CONSTRAINT_VIOLATION"
+        assert first["invoice_no"] in refusal["message"]
+        assert "different document" in refusal["message"]
+        assert refusal["details"]["issued_sha256"] == first["sha256"]
+        assert refusal["details"]["rebuilt_sha256"] != first["sha256"]
+        assert refusal["next_steps"], "a refusal that says nothing to do is a dead end"
+
+        assert Path(first["path"]).read_bytes() == issued, (
+            "the issued document must survive a refused rebuild byte for byte")
+        assert not list(Path(first["path"]).parent.glob("*.rebuild"))
+        # and the plain call still hands back the invoice that was issued
+        again = call("create_invoice_pdf", bill_id=str(bill_id))
+        assert again["ok"]
+        assert again["data"]["sha256"] == first["sha256"]
+        assert again["data"]["reused_existing"] is True
+        ctx.close()
+
+    def test_a_regenerate_restores_a_file_that_has_gone_missing(self, tmp_path):
+        """The honest use for ``regenerate``: the file, not the invoice, is gone.
+
+        Without it the tool hands back an artifact row pointing at nothing and
+        the transport fails to upload a path. The rebuild is byte-identical, so
+        the recovered file is the document that was issued, not a new one.
+        """
+        import json
+
+        from kirana.db import connect
+        from kirana.migrate import migrate
+        from kirana.seed import seed
+        from kirana.tools import ToolContext, dispatch
+
+        db_path = tmp_path / "gone.db"
+        conn = connect(db_path)
+        migrate(conn)
+        seed(conn)
+        conn.close()
+        ctx = ToolContext(owner_id="7", db_path=db_path, actor="test",
+                          artifacts_dir=tmp_path / "artifacts")
+        step = [0]
+
+        def call(tool, **args):
+            step[0] += 1
+            ctx.begin_turn(f"tg:7:{step[0]}")
+            return json.loads(dispatch(ctx, tool, args).to_json())
+
+        bill_id = call("open_bill")["data"]["bill"]["bill_id"]
+        call("add_bill_lines", bill_id=str(bill_id),
+             lines=[{"sku_code": "MAGGI-70G", "quantity": "6"}])
+        call("finalize_bill", bill_id=str(bill_id), payments=[{"mode": "cash"}])
+        first = call("create_invoice_pdf", bill_id=str(bill_id))["data"]
+        issued = Path(first["path"]).read_bytes()
+
+        Path(first["path"]).unlink()
+        recovered = call("create_invoice_pdf", bill_id=str(bill_id))
+        assert recovered["ok"], recovered.get("refusal")
+        assert Path(recovered["data"]["path"]).read_bytes() == issued
+        assert recovered["data"]["sha256"] == first["sha256"]
+        assert recovered["data"]["invoice_no"] == first["invoice_no"]
         ctx.close()

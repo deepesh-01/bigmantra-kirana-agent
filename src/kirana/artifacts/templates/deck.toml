@@ -1,0 +1,76 @@
+# Analysis deck template.
+#
+# Same principle as the invoice: geometry, palette, slide titles and chart
+# number formats live here so a re-skin is a file, not a diff against the
+# rendering code.
+#
+# The palette follows three rules and they are worth stating because they are
+# the difference between a chart and a decoration:
+#
+#  1. **Ordered data gets an ordered ramp.** GST slabs run 0 -> 28%; they are a
+#     scale, so they get one hue getting darker, not five arbitrary colours.
+#  2. **Unordered data gets distinguishable hues, and never more than five.**
+#     Tender modes are categories. Four of them, four hues, chosen to stay
+#     separable in deuteranopia (blue / teal / amber / plum — no red-green pair).
+#  3. **Colour is never the only channel.** Every chart carries data labels, so
+#     the deck survives a black-and-white printout and a colour-blind reader.
+
+name = "kirana-default"
+
+[slide]
+width_in = 13.333        # 16:9
+height_in = 7.5
+margin_in = 0.62
+
+[font]
+family = "Calibri"
+size_title = 30
+size_slide_title = 26
+size_kicker = 12
+size_body = 14
+size_small = 11
+size_kpi = 34
+size_kpi_label = 11
+size_chart = 11
+size_footnote = 9
+
+[colour]
+ink = "#12262E"
+muted = "#5A6B72"
+accent = "#1F4E5F"
+accent_text = "#FFFFFF"
+canvas = "#FFFFFF"
+panel = "#F1F5F6"
+rule = "#C9D8DC"
+warn = "#C98A00"
+bad = "#B23A2E"
+good = "#2E7D5B"
+
+# ordered single-hue ramp, light -> dark, for the GST slabs
+ramp = ["#BBD4DC", "#8FB9C5", "#5E9AAB", "#357C91", "#1F4E5F", "#123642"]
+
+# categorical, for tender modes
+categorical = ["#1F4E5F", "#3F8F86", "#C98A00", "#7B5C8D"]
+
+[chart]
+# OOXML number-format codes. The three-part form is the standard Indian
+# lakh/crore grouping: PowerPoint renders 248000 as ₹2,48,000 rather than
+# ₹248,000, which is the whole reason this is not the default "#,##0".
+rupee = '[>=10000000]"₹"##\,##\,##\,##0;[>=100000]"₹"##\,##\,##0;"₹"##\,##0'
+rupee_paise = '[>=100000]"₹"##\,##\,##0.00;"₹"##\,##0.00'
+count = '#,##0'
+percent = '0"%"'
+
+[labels]
+deck_title = "Business analysis"
+sales_title = "Sales over the period"
+items_title = "What sold, and what actually earned"
+gst_title = "GST collected, by slab"
+tender_title = "How the money came in"
+stock_title = "Stock health and reorder position"
+method_title = "Where these numbers come from"
+no_data = "No sales were recorded in this period."
+thin_one_day = "Only one trading day in this period. There is no trend to read — these figures are a single day's trade, not a direction."
+thin_two_days = "Two trading days in this period. Any change shown is the difference between two points, not a trend."
+thin_general = "{n} of {days} days in this period saw trade. Read the shape with that in mind."
+provenance = "Every figure was read from the shop's own ledger by the reporting tools and passed to this deck as data. Nothing on these slides was typed by hand or estimated by the model."

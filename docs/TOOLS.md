@@ -480,21 +480,32 @@ be a different tax document. Payload schemas are pinned as
 `INVOICE_PAYLOAD_V1` / `ANALYSIS_PAYLOAD_V1`, and a test asserts the renderer
 module imports no `sqlite3`.
 
-The renderers are stubs. The tools are not: they resolve the bill, refuse a
-draft, build and validate the payload, and refuse with `NOT_IMPLEMENTED`
-carrying the **real figures** — payable, line count, headline numbers, insights
-— so the agent reads them out instead of claiming a file was sent.
+Both renderers are implemented (`docs/ARTIFACTS.md`). If one is ever
+unavailable the tool still resolves the bill, refuses a draft, builds and
+validates the payload, and refuses with `NOT_IMPLEMENTED` carrying the **real
+figures** — payable, line count, headline numbers, insights — so the agent
+reads them out instead of claiming a file was sent.
 
 #### `create_invoice_pdf`
 `bill_id?` | `invoice_no?`, `regenerate?`. With neither, the refusal lists the
 last five invoices with totals so "that bill" is resolved by asking, not
 guessing. Refuses a draft: no invoice number, no legal total. Calling twice
-returns the existing file.
+returns the existing file, under the same serial.
+
+`regenerate` is for a file that has gone missing or arrived damaged, not for
+refreshing an invoice. The rebuild is written beside the issued document and
+moved into place only once it hashes identical to what was issued; if it would
+differ — because the shop's name, address or GSTIN was edited afterwards — it
+refuses with `CONSTRAINT_VIOLATION` carrying both hashes and leaves the issued
+file untouched. A reprint is not the instrument for correcting an invoice; a
+credit note or a void is, and the refusal says so.
 
 #### `create_analysis_deck`
 `date_from?`, `date_to?`, `title?`. Defaults to the last seven days. The payload
 carries a **gap-filled** daily series so a chart cannot invent days, plus slab
 mix, tender mix, stock health, khata exposure and grounded one-line insights.
+Asking twice for one period rebuilds it — the newer deck sees the newer bills —
+and replaces the artifact row rather than adding a second one.
 
 #### `list_artifacts`
 `kind?`, `bill_id?`, `limit?`. "Send me that bill again" is a lookup.

@@ -1128,6 +1128,8 @@ D28 the brief for this piece of work assumed.
   `artifacts.idempotency_key` (UNIQUE per invoice) and refuses with a generic
   `CONSTRAINT_VIOLATION`. Not fixed here — this change does not own `tools/` — but pinned by a test
   named after it so it fails loudly when it is.
+- **Superseded in part by D52**, which fixes that defect. The determinism argument above stands
+  unchanged; it is what makes the fix safe.
 
 ### D46. The renderer does no monetary arithmetic, and the one exception is a rate *label*
 
@@ -1147,6 +1149,8 @@ D28 the brief for this piece of work assumed.
   the CGST and SGST amounts still come from `bill_items`. **It should move into the payload as
   `cgst_rate` / `sgst_rate`**, and is written up as a payload gap in `docs/ARTIFACTS.md` §5 rather
   than left as a quiet local convention.
+- **Superseded by D50**: it did move, and the exception no longer exists. The rule in this decision
+  now holds without one.
 - **The deck's boundary is wider, deliberately.** A pie chart *is* a division, so proportions are
   computed in `insights.py`. The narrower rule there: **a rupee figure printed on a slide is always
   a single payload field.** The deck never adds two money values and prints the result.
@@ -1184,3 +1188,108 @@ D28 the brief for this piece of work assumed.
 - **Consequences.** Q4 stays open with BigMantra. The tax columns print `0.00` rather than being
   blanked, so "nil" cannot be confused with "forgotten". If BigMantra want a real bill of supply, the
   work is a second serial series and a second template — the template is the easy half.
+- **Amended by D51.** The exempt invoice also carried the tax-inclusive carve-out declaration, which
+  contradicted its own exemption note. It no longer does. The document-type question is unchanged.
+
+---
+
+## Artifacts, second pass (2026-08-01)
+
+*Four fixes to the artifact layer, three of them corrections to D45, D46 and D48. Each one is
+recorded here as a decision rather than a patch note, because in every case there was a defensible
+alternative that was rejected.*
+
+### D49. Every percentage on a slide names the denominator it divided by
+
+- **Context.** The deck said *"UPI was the biggest tender at 70% of takings"* on slide 5 and
+  *"UPI accounted for 79% of counter takings against cash"* on slide 7. Both true — 70% over every
+  tender including credit, 79% over cash and UPI only — and neither said which. A reader sees two
+  numbers for one thing, two slides before the slide that argues the figures are trustworthy.
+- **Alternatives.** (a) Delete one of them. (b) Use one denominator everywhere. (c) Name the base in
+  the visible text of every share sentence.
+- **Why (c).** (a) loses a real reading: "UPI beats cash at the counter" and "credit is a fifth of
+  the shop" are different facts and both are worth having. (b) is the same loss dressed up — the
+  cash-and-UPI comparison exists precisely *because* it excludes credit. (c) costs eight words and
+  makes both sentences stand alone.
+- **The rule, stated so it can be tested.** Two percentages describing the same underlying quantity
+  either agree, or name the different bases they were divided by, in the visible text. One phrase per
+  denominator, no denominator with two phrases — the table is in `docs/ARTIFACTS.md` §3.
+- **What the sweep found.** Patching those two lines would have missed three more. The item shares
+  used *"of everything the shop took"*, *"of turnover"* and *"of revenue"* for one denominator, and
+  "turnover" is actively misleading next to a GST slide that means something else by taxable value.
+  Gross margin as a share of sales was **computed twice** — floored basis points on the title card,
+  re-divided floats on the provenance slide, which disagree in the first decimal for inputs like
+  12.5501%. The reorder count was `len(reorder_list)`, and that list is `LIMIT 10`, so twelve items
+  to order would print as ten beside a stock slide saying twelve.
+- **Consequences.** `TestPercentagesOfTheSameQuantityReconcile`, against a deck built through the
+  real tools with all four tender modes live. One test sweeps every percentage on every slide and
+  names any sentence that states no denominator. The margin and reorder cases also have unit tests,
+  because the end-to-end figures happen to agree and a test that can only fail on unlucky data is not
+  a test.
+
+### D50. `cgst_rate` / `sgst_rate` move into the payload — D46's exception is closed
+
+- **Context.** D46 claimed the renderer does no arithmetic, with one exception: `half_rate_label`
+  parsed "12%" and halved it, because `INVOICE_PAYLOAD_V1` carried only the combined slab.
+- **Why it moved.** An intra-state invoice must print 6% + 6% against a 12% slab. That is not a
+  styling choice about how to show one number; it is *what the document is required to state*. Which
+  makes it invoice data, and invoice data comes from the tool. A seam with one exception invites a
+  second.
+- **Why not `bp // 2`.** The 0.25% slab is 25 bp and its half is 12.5 bp, which is not an integer —
+  `bp_to_percent_str(25 // 2)` prints `0.12%`, quietly wrong. `documents.half_rate_str` works in
+  millipercent (`bp * 10`), always even, exact for every slab and for any slab anyone adds.
+- **Consequences.** The templates name `cgst_rate` / `sgst_rate` directly, so a payload missing them
+  raises `InvoicePayloadError` instead of printing a rate nobody computed. `format.half_rate_label`
+  is deleted. `test_the_half_rate_labels_are_exact_for_every_storable_slab` iterates `GST_SLABS_BP`
+  itself, so adding a slab and forgetting its half fails.
+
+### D51. The declarations depend on what the bill did — D48's exempt invoice contradicted itself
+
+- **Context.** `docs/samples/invoice-wholly-exempt.pdf` printed *"Prices are inclusive of GST. The
+  tax shown is carved out of the price, not added to it"* on a bill where every line is nil-rated,
+  two lines below a note in bold saying no tax had been charged. The previous pass logged this as
+  "redundant, not wrong".
+- **The correction.** It is closer to wrong. It asserts a carve-out that did not happen, on the one
+  page where the document is already having to explain that it is a tax invoice for an exempt supply.
+  Everything else on that page is careful, which is what makes the line stand out.
+- **Alternatives.** (a) Leave it. (b) Have the renderer drop it when every line is 0%. (c) Have the
+  *tool* build `declarations[]` conditionally.
+- **Why (c).** (b) would make the renderer decide what an invoice says, which is the whole thing the
+  seam exists to prevent — and it is the argument the previous pass used for leaving it alone, which
+  was right about the renderer and wrong about the conclusion. The decision belongs one layer up.
+- **The condition is the tax actually shown**, not "every line is 0%": the sentence explains a figure
+  on the page, and if that figure is zero there is nothing to explain. A mixed bill with some nil
+  lines still carries tax and still carries the note.
+
+### D52. `regenerate` rebuilds beside the issued file and moves it only on proof
+
+- **Context.** D45 recorded `create_invoice_pdf(regenerate="true")` as an upstream defect: it
+  rendered the file, collided on the UNIQUE `artifacts.idempotency_key`, rolled back, and returned a
+  bare `CONSTRAINT_VIOLATION`.
+- **Alternatives.** (a) Drop or loosen the UNIQUE constraint. (b) Insert a second row per invoice.
+  (c) A named refusal, always. (d) Update the row, and gate the rebuild on it being the same
+  document.
+- **Why (d).** The constraint is right — one serial owns one artifact row — so (a) and (b) fix the
+  symptom by removing the invariant. (c) leaves a documented parameter that can never succeed, and
+  the legitimate case is real: the file has gone missing or arrived damaged, and the invoice has not
+  changed at all.
+- **The gate, and why a hash rather than trust.** The bill's figures are snapshotted and cannot move.
+  The shop's own details are not — they come from `owner_prefs` on every build. Edit `shop_address`
+  and a rebuild is a *second version* of a tax document the customer already holds. So the rebuild is
+  written to `<invoice>.pdf.rebuild`, hashed against the recorded sha256, and moved into place only
+  if it matches; a mismatch deletes the scratch file and refuses. Writing beside and moving on proof
+  makes "the issued bytes never change" structural rather than a consequence of the renderer
+  happening to be deterministic today.
+- **No new refusal code.** The `RefusalCode` set is closed and enumerated on purpose, and the skill
+  files describe recovery per code, so extending it is a tool-surface decision rather than a
+  documents-layer one. `CONSTRAINT_VIOLATION` carrying both hashes, the reason, and next steps that
+  name the credit note and the void is honest — an issued invoice really is a constraint. If the name
+  is wanted, it is `ARTIFACT_DRIFT`.
+- **The deck gets the opposite answer to the same collision.** `create_analysis_deck` had no reuse
+  branch at all, so asking twice for one period raised the same error and lost the file. A deck for a
+  period *should* pick up bills cut since the last one, so it replaces the row and refreshes
+  `created_at` — the row describes the file on disk now. An invoice must not, and does not.
+- **Consequences.** `test_a_forced_regenerate_cannot_corrupt_the_issued_document` keeps its name and
+  its invariant and now asserts success; three tests join it — the drift refusal, the
+  missing-file repair, and the deck rebuild. The plain path also checks the recorded file still
+  exists before reusing the row, so the tool cannot hand the Telegram transport a path to nothing.

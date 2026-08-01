@@ -1,0 +1,288 @@
+# Branded invoice template — the stretch goal, demonstrated as a template swap.
+#
+# This file is `invoice.toml` with the colour block, the title band and the
+# copy marks changed. Not one line of `invoice_pdf.py` differs between the two,
+# which is the point: `render_invoice_pdf(payload, path, template="branded")`.
+#
+# The statutory content is identical, deliberately. Branding may change what an
+# invoice looks like; it may not change which fields Rule 46 requires.
+
+name = "branded"
+description = "Accented header band and coloured rules. Same statutory content as `plain`."
+
+[page]
+size = "A4"            # A4 | LETTER
+margin_mm = 10.0
+bottom_margin_mm = 12.0
+
+[font]
+# DejaVu is used because the standard PDF Type 1 fonts have no U+20B9 (₹) glyph
+# and the payload's display strings contain it. The file ships with matplotlib,
+# which is already a hard dependency, so there is nothing extra to install.
+family = "DejaVuSans"
+size_body = 7.0
+size_small = 6.2
+size_label = 7.5
+size_heading = 9.0
+size_title = 15.0
+
+[colour]
+ink = "#12262E"
+muted = "#4E6570"
+rule = "#1F4E5F"
+hairline = "#BFD4DA"
+accent = "#1F4E5F"
+accent_text = "#FFFFFF"
+band = "#E3EDF0"        # table header fill
+zebra = "#F4F9FA"       # alternate line fill
+void = "#B23A2E"
+
+[labels]
+title = "TAX INVOICE"
+title_void = "TAX INVOICE (VOID)"
+copy_marks = ["ORIGINAL FOR RECIPIENT", "DUPLICATE FOR TRANSPORTER", "TRIPLICATE FOR SUPPLIER"]
+supplier_heading = "Supplier"
+customer_heading = "Billed To"
+cash_customer = "Cash Sale (walk-in customer)"
+hsn_summary_heading = "HSN / SAC-wise tax summary"
+payment_heading = "Payment"
+words_label = "Amount chargeable (in words)"
+signature = "For {shop}"
+signature_line = "Authorised Signatory"
+continued = "Continued on the next page"
+exempt_note = "All supplies on this invoice are exempt or nil-rated and no tax has been charged. A wholly exempt supply is ordinarily documented by a bill of supply under s.31(3)(c) of the CGST Act, 2017."
+void_note = "This invoice has been VOIDED. It is retained because the serial must stay accounted for."
+
+[declarations]
+# Extra footer text. The payload's own `declarations` list is printed first;
+# these are template-level and shop-agnostic.
+lines = [
+  "This is a computer-generated invoice issued under Rule 46 of the CGST Rules, 2017.",
+]
+
+# --- line table -----------------------------------------------------------
+# `group` builds the spanned second-level header (CGST / SGST / IGST).
+# `treatment` restricts a column to one tax treatment.
+# widths are millimetres and must sum to the usable page width.
+
+[[line_columns]]
+key = "position"
+header = "#"
+width_mm = 6.0
+align = "right"
+
+[[line_columns]]
+key = "name"
+header = "Description of goods"
+width_mm = 42.0
+align = "left"
+wrap = true
+
+[[line_columns]]
+key = "hsn_code"
+header = "HSN"
+width_mm = 12.0
+align = "center"
+
+[[line_columns]]
+key = "quantity_display"
+header = "Qty"
+width_mm = 25.0
+align = "left"
+wrap = true
+
+[[line_columns]]
+key = "unit_price_paise"
+header = "Rate"
+width_mm = 15.0
+align = "right"
+money = true
+
+[[line_columns]]
+key = "taxable_paise"
+header = "Taxable value"
+width_mm = 18.0
+align = "right"
+money = true
+
+[[line_columns]]
+key = "cgst_rate"
+header = "%"
+group = "CGST"
+width_mm = 11.0
+align = "right"
+treatment = "intra_state"
+
+[[line_columns]]
+key = "cgst_paise"
+header = "Amount"
+group = "CGST"
+width_mm = 16.0
+align = "right"
+money = true
+treatment = "intra_state"
+
+[[line_columns]]
+key = "sgst_rate"
+header = "%"
+group = "SGST"
+width_mm = 11.0
+align = "right"
+treatment = "intra_state"
+
+[[line_columns]]
+key = "sgst_paise"
+header = "Amount"
+group = "SGST"
+width_mm = 16.0
+align = "right"
+money = true
+treatment = "intra_state"
+
+[[line_columns]]
+key = "gst_rate"
+header = "%"
+group = "IGST"
+width_mm = 22.0
+align = "right"
+treatment = "inter_state"
+
+[[line_columns]]
+key = "igst_paise"
+header = "Amount"
+group = "IGST"
+width_mm = 32.0
+align = "right"
+money = true
+treatment = "inter_state"
+
+[[line_columns]]
+key = "line_total_paise"
+header = "Total"
+width_mm = 18.0
+align = "right"
+money = true
+
+# --- HSN summary table ----------------------------------------------------
+
+[[hsn_columns]]
+key = "hsn_code"
+header = "HSN"
+width_mm = 22.0
+align = "left"
+
+[[hsn_columns]]
+key = "gst_rate"
+header = "Slab"
+width_mm = 16.0
+align = "right"
+
+[[hsn_columns]]
+key = "taxable_paise"
+header = "Taxable value"
+width_mm = 26.0
+align = "right"
+money = true
+
+[[hsn_columns]]
+key = "cgst_rate"
+header = "%"
+group = "CGST"
+width_mm = 13.0
+align = "right"
+treatment = "intra_state"
+
+[[hsn_columns]]
+key = "cgst_paise"
+header = "Amount"
+group = "CGST"
+width_mm = 23.0
+align = "right"
+money = true
+treatment = "intra_state"
+
+[[hsn_columns]]
+key = "sgst_rate"
+header = "%"
+group = "SGST"
+width_mm = 13.0
+align = "right"
+treatment = "intra_state"
+
+[[hsn_columns]]
+key = "sgst_paise"
+header = "Amount"
+group = "SGST"
+width_mm = 23.0
+align = "right"
+money = true
+treatment = "intra_state"
+
+[[hsn_columns]]
+key = "gst_rate"
+header = "%"
+group = "IGST"
+width_mm = 26.0
+align = "right"
+treatment = "inter_state"
+
+[[hsn_columns]]
+key = "igst_paise"
+header = "Amount"
+group = "IGST"
+width_mm = 46.0
+align = "right"
+money = true
+treatment = "inter_state"
+
+[[hsn_columns]]
+key = "tax_paise"
+header = "Total tax"
+width_mm = 24.0
+align = "right"
+money = true
+
+# --- totals block ---------------------------------------------------------
+# Every row names a key under payload["totals"]. `treatment` selects the
+# CGST/SGST pair or the IGST row. Every row that survives that filter prints
+# even when it is zero: "no round-off was applied" and "no tax was charged" are
+# both things an auditor wants stated, and a silently dropped row cannot be told
+# apart from a forgotten one.
+
+[[totals_rows]]
+key = "taxable_paise"
+label = "Taxable value"
+
+[[totals_rows]]
+key = "cgst_paise"
+label = "CGST"
+treatment = "intra_state"
+
+[[totals_rows]]
+key = "sgst_paise"
+label = "SGST"
+treatment = "intra_state"
+
+[[totals_rows]]
+key = "igst_paise"
+label = "IGST"
+treatment = "inter_state"
+
+[[totals_rows]]
+key = "tax_total_paise"
+label = "Total tax"
+
+[[totals_rows]]
+key = "grand_total_paise"
+label = "Grand total"
+rule_above = true
+
+[[totals_rows]]
+key = "round_off_paise"
+label = "Round off"
+signed = true
+
+[[totals_rows]]
+key = "payable_paise"
+label = "Amount payable"
+emphasis = true

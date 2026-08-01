@@ -287,6 +287,235 @@ class TestTheInsightsAreDerived:
             assert sentence in body
 
 
+class TestPercentagesOfTheSameQuantityReconcile:
+    """Two numbers for one quantity, two slides apart, with nothing to explain
+    the gap, is what makes a reader stop trusting the rest of the deck.
+
+    The deck used to say *"UPI was the biggest tender at 70% of takings"* on
+    slide 5 and *"UPI accounted for 79% of counter takings against cash"* on
+    slide 7. Both were true — 70% of every tender including credit, 79% of cash
+    and UPI only — and neither said so. The deck's last slide is an argument
+    that these figures come straight from the ledger; an unexplained 70-vs-79
+    is exactly what undermines it.
+
+    The rule these tests pin: **two percentages describing the same underlying
+    quantity either agree, or name the different bases they were divided by, in
+    the visible text.**
+    """
+
+    # every phrase the deck is allowed to use for "the base I divided by",
+    # mapped to the denominator it means. A percentage that names none of these
+    # is a percentage of something the reader has to guess.
+    BASES = (
+        "of all takings",           # every tender mode, credit included
+        "of cash-and-UPI takings",  # cash + UPI only
+        "of sales",                 # headline.total_sales_paise
+        "of gross margin",          # headline.gross_margin_paise
+        "of taxable value",         # sum of slabs[].taxable_paise
+        "of the tax",               # sum of slabs[].tax_paise
+        "of the catalogue",         # count of active SKUs
+        "of the busiest",           # the busiest trading day's sales
+    )
+
+    @pytest.fixture()
+    def real(self, tmp_path):
+        """A seeded shop, sold through the real tools on cash, UPI, card and
+        khata, so every tender denominator is non-zero and the two UPI shares
+        genuinely differ."""
+        import json
+
+        from kirana.db import connect
+        from kirana.migrate import migrate
+        from kirana.seed import seed
+        from kirana.tools import ToolContext, dispatch
+
+        db_path = tmp_path / "recon.db"
+        conn = connect(db_path)
+        migrate(conn)
+        seed(conn)
+        conn.close()
+        ctx = ToolContext(owner_id="7", db_path=db_path, actor="test",
+                          artifacts_dir=tmp_path / "artifacts")
+        step = [0]
+
+        def call(tool, **args):
+            step[0] += 1
+            ctx.begin_turn(f"tg:7:{step[0]}")
+            out = json.loads(dispatch(ctx, tool, args).to_json())
+            assert out["ok"], out.get("refusal")
+            return out["data"]
+
+        def write_off(sku, quantity):
+            """Two-step, because destroying stock needs an acknowledgement."""
+            step[0] += 1
+            ctx.begin_turn(f"tg:7:st{step[0]}")
+            args = {"sku_code": sku, "reason": "stocktake",
+                    "movement": "damage", "quantity": quantity}
+            out = json.loads(dispatch(ctx, "adjust_stock", args).to_json())
+            assert out["refusal"]["code"] == "STOCK_WRITE_OFF", out
+            call("adjust_stock", confirm_token=out["refusal"]["details"][
+                "confirm_token"], **args)
+
+        call("create_customer", name="Ramesh Tailor")
+        for sku, qty, mode, extra in (
+                ("MAGGI-70G", "6", "upi", {}),
+                ("PARLEG-250G", "4", "upi", {}),
+                ("AASH-ATTA-5KG", "1", "cash", {}),
+                ("LOOSE-SUGAR", "2kg", "card", {}),
+                ("TATA-SALT-1KG", "2", "khata",
+                 {"customer_name": "Ramesh Tailor"})):
+            bill = call("open_bill", **extra)["bill"]["bill_id"]
+            call("add_bill_lines", bill_id=str(bill),
+                 lines=[{"sku_code": sku, "quantity": qty}])
+            call("finalize_bill", bill_id=str(bill),
+                 payments=[{"mode": mode}], **extra)
+
+        # the seed shop is fully stocked, and the reorder sentences only exist
+        # when something is actually below its level. After the day's trade,
+        # not before — the oversell guard is doing its job otherwise.
+        write_off("MAGGI-70G", "42 packets")   # 44 left, reorder at 15
+        write_off("DAIRYMILK-50G", "1500g")    # to zero: an out-of-stock line
+
+        data = call("create_analysis_deck")
+        try:
+            yield data, all_text(Path(data["path"]))
+        finally:
+            ctx.close()
+
+    @staticmethod
+    def sentences(body: str) -> list[str]:
+        return [line.lstrip("• ").strip()
+                for line in body.split("\n") if "%" in line]
+
+    def test_the_two_upi_shares_name_the_different_bases_they_divide_by(self, real):
+        _, body = real
+        upi = [s for s in self.sentences(body)
+               if "UPI" in s and re.search(r"\d+%", s)]
+        assert len(upi) >= 2, upi
+        shares = {}
+        for sentence in upi:
+            named = [b for b in self.BASES if b in sentence]
+            assert named, f"this percentage names no denominator: {sentence!r}"
+            assert len(named) == 1, f"two bases in one sentence: {sentence!r}"
+            for value in re.findall(r"(\d+)%", sentence):
+                shares.setdefault(named[0], set()).add(int(value))
+
+        # the two figures the old deck contradicted itself with
+        assert "of all takings" in shares
+        assert "of cash-and-UPI takings" in shares
+        all_takings = min(shares["of all takings"])
+        cash_and_upi = min(shares["of cash-and-UPI takings"])
+        assert all_takings != cash_and_upi, (
+            "the fixture must exercise the case where the two bases disagree")
+
+    def test_every_percentage_on_every_slide_names_what_it_is_a_share_of(self, real):
+        _, body = real
+        unexplained = []
+        for sentence in self.sentences(body):
+            # a change over time, a rate label and a slab name are not shares
+            if re.search(r"(up|down) \d", sentence) or "% slab" in sentence:
+                continue
+            if not re.search(r"\d+(\.\d+)?%", sentence):
+                continue
+            if not any(base in sentence for base in self.BASES):
+                unexplained.append(sentence)
+        assert not unexplained, (
+            "a percentage with no stated denominator: " + " | ".join(unexplained))
+
+    def test_the_margin_percentage_is_one_number_wherever_it_appears(self, real):
+        """The title card and the provenance slide both print margin as a share
+        of sales. They are computed from the same ``margin_pct_bp``, so they
+        cannot round to two different figures."""
+        data, body = real
+        stated = set(re.findall(r"(\d+\.\d+)% of sales", body))
+        assert len(stated) == 1, stated
+        assert stated == {f"{data['headline']['margin_pct_bp'] / 100:.1f}"}
+
+    def test_the_reorder_count_is_the_same_on_both_slides_that_state_it(self, real):
+        """The stock slide counts every SKU at or below reorder level; the
+        provenance slide used to count the *display list*, which is capped at
+        ten. Twelve items below reorder would have been reported as ten."""
+        _, body = real
+        on_slide = re.findall(r"(\d+) of \d+ active SKUs are at or below reorder", body)
+        in_insight = re.findall(r"(\d+) item\(s\) are at or below reorder level", body)
+        assert on_slide and in_insight, (on_slide, in_insight)
+        assert set(on_slide) == set(in_insight)
+
+    def test_the_margin_sentence_reads_the_headline_field_it_does_not_re_divide(
+            self):
+        """Two roundings of one ratio can differ in the first decimal — 12.5501%
+        floors to 1255 bp and prints 12.5 as a card, 12.6 as a re-divided float.
+        The sentence is fed ``margin_pct_bp``, so there is only one rounding."""
+        from kirana.tools.documents import _insights
+        head = {"total_sales": {"paise": 100_000},
+                "gross_margin": {"paise": 12_550},
+                "tender": {"cash": {"paise": 100_000}, "upi": {"paise": 0},
+                           "card": {"paise": 0}, "khata_credit": {"paise": 0}}}
+        # a deliberately different value: if the sentence re-divided, it would
+        # print 12.6 (12.55% rounded) instead of the payload's own 9.9
+        lines = _insights(head, [], 0, margin_pct_bp=990, below_reorder=0,
+                          first_to_order=None)
+        assert any("9.9% of sales" in line for line in lines), lines
+
+    def test_the_reorder_count_is_not_the_length_of_the_capped_list(self):
+        """Directly: eleven items below reorder must be reported as eleven."""
+        from kirana.tools.documents import _insights
+        head = {"total_sales": {"paise": 100_00},
+                "gross_margin": {"paise": 10_00},
+                "tender": {"cash": {"paise": 100_00}, "upi": {"paise": 0},
+                           "card": {"paise": 0}, "khata_credit": {"paise": 0}}}
+        lines = _insights(head, [], 0, margin_pct_bp=1000, below_reorder=11,
+                          first_to_order="Maggi 2-Minute Masala Noodles 70g")
+        assert any("11 item(s) are at or below reorder level" in line
+                   for line in lines), lines
+
+    def test_the_khata_customer_count_counts_the_book_not_the_top_five(
+            self, tmp_path):
+        """``customer_count`` was ``len(top_debtors)``, and ``top_debtors`` is
+        ``LIMIT 5``. A shop with seven people on credit reported five. The deck
+        does not print the field, but a payload field that lies is a trap for
+        whatever prints it next."""
+        import json
+
+        from kirana.db import connect
+        from kirana.migrate import migrate
+        from kirana.seed import seed
+        from kirana.tools import ToolContext, dispatch
+        from kirana.tools.documents import build_analysis_payload
+
+        db_path = tmp_path / "khata.db"
+        conn = connect(db_path)
+        migrate(conn)
+        seed(conn)
+        conn.close()
+        ctx = ToolContext(owner_id="7", db_path=db_path, actor="test",
+                          artifacts_dir=tmp_path / "artifacts")
+        step = [0]
+
+        def call(tool, **args):
+            step[0] += 1
+            ctx.begin_turn(f"tg:7:{step[0]}")
+            out = json.loads(dispatch(ctx, tool, args).to_json())
+            assert out["ok"], out.get("refusal")
+            return out["data"]
+
+        names = [f"Debtor {n}" for n in range(1, 8)]
+        for name in names:
+            call("create_customer", name=name)
+            bill = call("open_bill", customer_name=name)["bill"]["bill_id"]
+            call("add_bill_lines", bill_id=str(bill),
+                 lines=[{"sku_code": "MAGGI-70G", "quantity": "1"}])
+            call("finalize_bill", bill_id=str(bill), customer_name=name,
+                 payments=[{"mode": "khata"}])
+
+        conn = ctx.connection()
+        today = conn.execute("SELECT date('now','+330 minutes') AS d").fetchone()["d"]
+        payload = build_analysis_payload(ctx, conn, today, today)
+        assert len(payload["khata"]["top_debtors"]) == 5, "the list is still a top five"
+        assert payload["khata"]["customer_count"] == len(names)
+        ctx.close()
+
+
 class TestThinData:
     def test_a_single_trading_day_refuses_to_draw_a_trend(self, tmp_path):
         payload = analysis_payload(trading_days=1)
@@ -452,4 +681,59 @@ class TestTheRealPathEndToEnd:
         assert data["headline"]["total_sales_display"] in body
         for sentence in data["insights"]:
             assert sentence in body
+        ctx.close()
+
+    def test_asking_for_the_same_period_twice_rebuilds_rather_than_collides(
+            self, tmp_path):
+        """A deck is not an invoice: the same week asked for twice should give
+        the newer picture. ``artifacts.idempotency_key`` is UNIQUE per period,
+        so the second build has to *replace* that row — inserting beside it
+        raised a bare ``CONSTRAINT_VIOLATION`` and lost the deck.
+        """
+        import json
+
+        from kirana.db import connect
+        from kirana.migrate import migrate
+        from kirana.seed import seed
+        from kirana.tools import ToolContext, dispatch
+
+        db_path = tmp_path / "twice.db"
+        conn = connect(db_path)
+        migrate(conn)
+        seed(conn)
+        conn.close()
+        ctx = ToolContext(owner_id="7", db_path=db_path, actor="test",
+                          artifacts_dir=tmp_path / "artifacts")
+        step = [0]
+
+        def call(tool, **args):
+            step[0] += 1
+            ctx.begin_turn(f"tg:7:{step[0]}")
+            return json.loads(dispatch(ctx, tool, args).to_json())
+
+        def sell(sku, qty, mode="cash"):
+            bill = call("open_bill")["data"]["bill"]["bill_id"]
+            call("add_bill_lines", bill_id=str(bill),
+                 lines=[{"sku_code": sku, "quantity": qty}])
+            call("finalize_bill", bill_id=str(bill), payments=[{"mode": mode}])
+
+        sell("MAGGI-70G", "6")
+        first = call("create_analysis_deck")
+        assert first["ok"], first.get("refusal")
+
+        sell("PARLEG-250G", "3", "upi")
+        second = call("create_analysis_deck")
+        assert second["ok"], second.get("refusal")
+
+        assert second["data"]["artifact_id"] == first["data"]["artifact_id"], (
+            "one period, one artifact row")
+        assert second["data"]["replaced_previous"] is True
+        assert second["data"]["sha256"] != first["data"]["sha256"], (
+            "the second deck saw a second bill and must say so")
+        assert Path(second["data"]["path"]).exists()
+
+        rows = ctx.connection().execute(
+            "SELECT COUNT(*) AS n FROM artifacts WHERE kind='analysis_pptx'"
+        ).fetchone()
+        assert rows["n"] == 1
         ctx.close()
