@@ -510,22 +510,103 @@ class TestTheLanguageSettingIsAnInstruction:
 
 
 class TestADocumentAnnouncesItselfOnce:
-    def test_the_invoice_result_says_the_figures_already_travel_with_the_file(
+    """D318. The instruction shows the caption rather than describing it.
+
+    The version these tests used to assert — a `_note` naming *what the caption
+    carries* — scored 0/3 in the round-4 eval with the model reading it and
+    writing the serial anyway. What is asserted now is the mechanism that
+    replaced it: the literal outbound string is in the envelope, the rule sits
+    in front of it rather than after the payload, and the turn is given
+    something else to say.
+    """
+
+    def test_the_invoice_result_shows_the_caption_that_is_going_out(
             self, agent, sku):
-        """M2/P20. The caption carries the serial and the total, so a sentence
-        that repeats them is the same fact twice, 1.9 s apart."""
         data = sell(agent, sku("maggi"), "6", "cash", "tg:7:320")
         agent.turn("tg:7:321")
         out = agent.ok("create_invoice_pdf", bill_id=str(data["bill_id"]))
-        note = out["_note"].lower()
-        assert "caption" in note
-        assert "repeat" in note
+        assert out["caption_going_out"] == "INV/2026-27/00001 · ₹84.00"
+        rule = out["_reply_rule"].lower()
+        assert "caption_going_out" in rule
+        assert "not_in_the_caption" in rule
 
-    def test_the_deck_result_says_it_too(self, agent, sku):
+    def test_the_rule_is_read_before_the_serial_and_the_total(self, agent, sku):
+        """Key order is the fix, not decoration.
+
+        An instruction placed after the payload competes with something the
+        model has already read. ``_reply_rule`` and the caption it is about come
+        first; the caption's own ingredients come last.
+        """
+        data = sell(agent, sku("maggi"), "6", "cash", "tg:7:322")
+        agent.turn("tg:7:323")
+        out = agent.ok("create_invoice_pdf", bill_id=str(data["bill_id"]))
+        keys = list(out)
+        assert keys[:3] == ["caption_going_out", "_reply_rule", "not_in_the_caption"]
+        assert keys.index("_reply_rule") < keys.index("invoice_no")
+        assert keys.index("_reply_rule") < keys.index("payable")
+
+    def test_the_turn_is_given_something_that_is_not_on_the_caption(
+            self, agent, sku):
+        """"Do not repeat the figures" with nothing in their place is an empty
+        turn, and three rounds of transcripts record what a model does with one.
+        """
+        data = sell(agent, sku("maggi"), "6", "cash", "tg:7:324")
+        agent.turn("tg:7:325")
+        out = agent.ok("create_invoice_pdf", bill_id=str(data["bill_id"]))
+        contents = out["not_in_the_caption"]
+        assert contents["line_count"] == 1
+        assert contents["paid_by"] == ["cash"]
+        assert contents["gst_slabs_on_it"] == ["12%"]
+        caption = out["caption_going_out"]
+        for value in (*contents["paid_by"], *contents["gst_slabs_on_it"],
+                      contents["business_date"]):
+            assert value not in caption, "this block exists to not be the caption"
+
+    def test_the_caption_shown_to_the_model_is_the_caption_that_is_sent(
+            self, agent, sku):
+        """The one thing that could make this fix a lie.
+
+        ``caption_text`` here and ``agent.artifacts.caption`` there are two
+        implementations of one string, because the tool layer must not import
+        the agent layer. If they drift, the model is shown a caption the owner
+        never sees and told not to repeat it. That is a red test, not a comment.
+        """
+        from kirana.agent.artifacts import artifact_records, caption
+
+        data = sell(agent, sku("maggi"), "6", "cash", "tg:7:326")
+        agent.turn("tg:7:327")
+        out = agent.ok("create_invoice_pdf", bill_id=str(data["bill_id"]))
+        record = artifact_records({"ok": True, "data": out})[0]
+        assert caption(record) == out["caption_going_out"]
+
+    def test_the_deck_shows_its_caption_too_and_keeps_its_exception(
+            self, agent, sku):
         sell(agent, sku("maggi"), "6", "upi", "tg:7:330")
         agent.turn("tg:7:331")
         out = agent.ok("create_analysis_deck")
-        assert "repeat" in out["_note"].lower()
+        assert out["caption_going_out"].endswith(
+            out["headline"]["total_sales_display"])
+        # The deck's insights are sentences on no caption — quoting one gives
+        # the owner the answer without opening the file (D271).
+        assert "insights" in out["_reply_rule"]
+        assert out["insights"]
+
+    def test_a_reissued_invoice_describes_itself_exactly_like_a_fresh_one(
+            self, agent, sku):
+        """The branch "send me that bill again" takes.
+
+        It once returned a different set of keys, so the caption depended on
+        which branch ran. One builder for all three is what makes that
+        unrepeatable.
+        """
+        data = sell(agent, sku("maggi"), "6", "cash", "tg:7:350")
+        agent.turn("tg:7:351")
+        fresh = agent.ok("create_invoice_pdf", bill_id=str(data["bill_id"]))
+        agent.turn("tg:7:352")
+        again = agent.ok("create_invoice_pdf", bill_id=str(data["bill_id"]))
+        assert again["reused_existing"] is True
+        assert again["caption_going_out"] == fresh["caption_going_out"]
+        assert list(again)[:3] == list(fresh)[:3]
 
     def test_the_note_never_reaches_the_caption(self, agent, sku):
         """The transport lifts sibling keys off this envelope into the caption.

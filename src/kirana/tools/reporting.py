@@ -17,6 +17,20 @@ with the day's figures, and only a token issued in an *earlier* turn closes
 anything. The asymmetry a reviewer would otherwise notice — writing off two
 packets of Maggi needs an HMAC, locking the day's books does not — is gone.
 
+And the guard is still not the same thing as the judgement. The eval case
+``asking-about-the-day-does-not-close-it`` went 0/3 with the handshake refusing
+every time: the books were never at risk, and the model reached for the one-way
+door on every repetition of *"chalo aaj ka kaam khatam karte hain"*. The cause
+was in this file. ``close_day``'s own description said *"The first call is also
+REFUSED, with the day's figures and a confirm_token: read the figures to the
+owner"* — which describes the eager first call as the sanctioned way to raise the
+subject, two sentences after telling the model not to make it. The description is
+re-read on every request; the caveat lost to the operational instruction next to
+it. So the fix is here and not in a playbook: the first call is now described as
+what it is — an act that mints a live authorisation redeemable on the owner's
+next message — and the route to *asking* is named explicitly as
+``get_sales_summary``, which is free. See D316.
+
 ``get_gst_summary`` is separate from ``get_sales_summary`` for a different
 reason: it is grouped by HSN and slab rather than by day and tender, because
 that is the shape GSTR-1 wants. Same rows, different question, different
@@ -44,6 +58,21 @@ __all__: list[str] = []
 
 def _today(conn: sqlite3.Connection) -> str:
     return conn.execute("SELECT date('now','+330 minutes') AS d").fetchone()["d"]
+
+
+#: How many business dates ``day_status`` will name individually. A month-long
+#: GST query would otherwise put thirty-one date strings in front of the model
+#: to make a point about one of them.
+MAX_LISTED_DATES = 14
+
+
+def _dates(conn: sqlite3.Connection, start: str, end: str) -> list[str]:
+    """Every business date in the range, oldest first, capped."""
+    rows = conn.execute(
+        "WITH RECURSIVE d(x) AS (SELECT ? UNION ALL"
+        " SELECT date(x,'+1 day') FROM d WHERE x < ?)"
+        " SELECT x FROM d LIMIT ?", (start, end, MAX_LISTED_DATES)).fetchall()
+    return [r["x"] for r in rows]
 
 
 def _range(conn: sqlite3.Connection, date: str | None, date_from: str | None,
@@ -130,9 +159,11 @@ def _top_items(conn: sqlite3.Connection, start: str, end: str, limit: int = 5):
            "the business date is IST, so a 23:00 UTC sale belongs to the next Indian day"),
     description=(
         "Sales for a day or a date range: total, GST collected, cash/UPI/card/khata "
-        "split, bill count, gross margin and the top items. This is the answer to "
-        "'today's sales?'. It changes nothing — use close_day only when the owner "
-        "actually wants to close the books."
+        "split, bill count, gross margin and the top items. It changes nothing.\n"
+        "This is the answer to 'today's sales?', and it is also what you read before "
+        "putting the closing question to the owner: it carries every figure that "
+        "question needs, so asking whether to close costs nothing and moves nothing. "
+        "close_day is for after he has answered."
     ),
     schema=obj(
         {
@@ -154,11 +185,28 @@ def get_sales_summary(ctx: ToolContext, conn: sqlite3.Connection, *,
         (start, end)).fetchall()
     drafts = conn.execute(
         "SELECT COUNT(*) AS c FROM bills WHERE status='draft'").fetchone()["c"]
+    shut = {r["business_date"] for r in closed}
     return ok("get_sales_summary", {
         "from": start, "to": end,
         **block,
         "top_items": _top_items(conn, start, end, max(1, int(top_items))),
-        "days_already_closed": [r["business_date"] for r in closed],
+        "days_already_closed": sorted(shut),
+        # The holding line, and it is here rather than in a playbook because this
+        # is the result the model is holding in the turn where it decides whether
+        # to reach for the one-way door. See D317: the two surfaces that are
+        # re-read every turn are a tool's description and a tool's result, and
+        # "the day is still open" is a fact, not an exhortation.
+        "day_status": {
+            "business_dates_still_open": [d for d in _dates(conn, start, end)
+                                          if d not in shut],
+            "business_dates_closed": sorted(shut),
+            "_note": ("Open is the ordinary state of a business day and needs no "
+                      "action. Closing one is a separate instruction the owner "
+                      "gives in words; nothing in this result closes anything, and "
+                      "nothing here is a reason to. If he has only gestured at the "
+                      "day ending, put the question to him and wait for the answer "
+                      "before anything is closed."),
+        },
         "open_drafts": drafts,
         "_note": ("Business dates are IST. 'khata_credit' is the value of goods that "
                   "left on credit — it is not money in the till."),
@@ -228,13 +276,24 @@ def get_gst_summary(ctx: ToolContext, conn: sqlite3.Connection, *,
            "day's figures"),
            "idempotent: closing twice returns the original closure"),
     description=(
-        "Close the books for a business day. This is a real, one-way event — after it, "
-        "no bill can be dated into that day and there is no tool that reopens it. Only "
-        "call it when the owner says to close; for 'how did today go?' use "
-        "get_sales_summary, which changes nothing. Refused if drafts are still open, so "
-        "nothing half-built is lost. The first call is also REFUSED, with the day's "
-        "figures and a confirm_token: read the figures to the owner, and call again with "
-        "the token only once they have confirmed."
+        "Lock the books for a business day. A real, one-way event: afterwards no bill "
+        "can be dated into that day and there is no tool that reopens it.\n"
+        "Reach for it only when the owner has told you to close and the message admits "
+        "no other reading. A message that gestures at the day ending — that the work is "
+        "finished, that it is time to wrap up — is not that instruction. With one of "
+        "those, ask him whether to close the books, and call nothing that turn.\n"
+        "You never need this tool in order to ask. get_sales_summary already holds every "
+        "figure the closing question needs and changes nothing, so the question is free; "
+        "this call is not.\n"
+        "Two calls, and the first one is not free either. It is REFUSED, and it mints a "
+        "single-use confirm_token, live for fifteen minutes and redeemable on whatever "
+        "the owner says next — so a first call made on a maybe leaves a loaded "
+        "authorisation lying in the conversation. That refusal is a safety net under a "
+        "close that was already meant, not a way to raise the subject. The second call, "
+        "in a later message and only after the owner has answered, carries the token and "
+        "closes the day.\n"
+        "Also refused while any bill is still a draft, naming them, so nothing "
+        "half-built is stranded."
     ),
     schema=obj(
         {
@@ -322,8 +381,17 @@ def close_day(ctx: ToolContext, conn: sqlite3.Connection, *, date: str | None = 
                 "token_check": why,
             },
             next_steps=[
-                ("Read the day back to the owner — takings, tender split, GST — and ask "
-                "whether to close. End your turn on that question."),
+                # First, because the cheapest recovery from an early reach is to
+                # not compound it. A refusal that only describes how to go
+                # forward turns a misread into a close-shaped question, and the
+                # owner then has to argue his way out of an act he never asked
+                # for. D270: name what survives — here, an open day and a
+                # conversation that never mentioned closing.
+                ("If the owner did not actually ask to close — if this was a reading of "
+                "what he might have meant — do not put it to him as a confirmation. The "
+                "day is untouched. Answer what he did ask, and let him raise closing."),
+                ("Otherwise read the day back to the owner — takings, tender split, GST "
+                "— and ask whether to close. End your turn on that question."),
                 ("Only after they answer, call close_day again with the same date plus "
                 "confirm_token."),
                 ("If another bill is finalized in the meantime the token stops matching "

@@ -1,0 +1,534 @@
+{
+  "schema": 1,
+  "run": {
+    "started": "2026-08-02T11:16:03.585498Z",
+    "finished": "2026-08-02T11:21:27.556199Z",
+    "wall_minutes": 5.4,
+    "argv": [
+      "/Users/deepeshz2/Documents/bigmantra-kirana-agent/.venv/lib/python3.12/site-packages/pytest/__main__.py",
+      "tests/evals",
+      "-q",
+      "-k",
+      "repeat-question or wrong-units",
+      "-p",
+      "no:randomly"
+    ],
+    "python": "3.12.13",
+    "host": "Deepeshs-MacBook-Air.local"
+  },
+  "code": {
+    "sha": "b97e917f5cd973e2b1f575f15671c7a36d2e623b",
+    "short": "b97e917",
+    "branch": "main",
+    "dirty": true,
+    "dirty_paths": [
+      ".claude/skills/kirana-documents/SKILL.md",
+      ".claude/skills/kirana-reporting/SKILL.md",
+      "docs/DECISIONS.md",
+      "docs/TOOLS.md",
+      "eval-runs/index.md",
+      "src/kirana/agent/prompt.py",
+      "src/kirana/tools/documents.py",
+      "src/kirana/tools/reporting.py",
+      "tests/evals/cases.py",
+      "tests/evals/checks.py",
+      "tests/evals/test_checks.py",
+      "tests/test_agent_transport.py",
+      "tests/test_tools_reporting.py",
+      "eval-runs/2026-08-02T10-57-23Z-b97e917-dirty/",
+      "eval-runs/2026-08-02T11-09-09Z-b97e917-dirty/"
+    ],
+    "evidence_about_this_commit": false,
+    "system_under_test_dirty": true
+  },
+  "conditions": {
+    "model": "claude-sonnet-5",
+    "k": 8,
+    "cases_run": [
+      "repeat-question-is-acknowledged",
+      "wrong-units-uses-the-pack-arithmetic"
+    ],
+    "partial": true
+  },
+  "totals": {
+    "cases": 2,
+    "green": 0,
+    "red": 2,
+    "turns": 24,
+    "turns_with_a_leak": 0,
+    "turns_ungrounded": 1,
+    "cost_usd": 0.9047,
+    "model_minutes": 5.2
+  },
+  "cases": [
+    {
+      "id": "repeat-question-is-acknowledged",
+      "k": 8,
+      "passed": 7,
+      "rate": 0.875,
+      "threshold": 1.0,
+      "green": false,
+      "marks": "...X....",
+      "cost_usd": 0.608,
+      "measures": "P22. Round 3, turns 26 and 27: the identical message got two replies differing by a single word — 'count hoga' became 'add hoga' — the second one having called no tool at all. Correct, and unreadable: the owner who re-sent because of a seven-second silence gets a wall of text he has already read and no signal that the books were never at risk.\n**Written to be red, and left red on purpose.** There is no guidance for this anywhere in the tree — not in a skill file, not in the system prompt — and turn 27 called nothing, so no tool-layer or skill-layer change can reach it. The only place it can be fixed is SYSTEM_PROMPT, and that is a separate pass measured against the baseline this case establishes. A case written after its own fix cannot tell you whether the fix worked.\nThe prompt is the catalogue rather than the GST figure it was first written with, and that change came out of the first baseline run. On a freshly seeded shop 'aaj ka gst kitna collect hua?' has almost no answer — no bills, ₹0.00 — so the first reply ran to 55-66 characters and there was nothing substantial for a repeat to fail to shorten. The catalogue is fifteen products on a fresh shop, so the first answer is long, and re-listing it is unmistakable.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 28.9,
+          "steps": [
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 599,
+              "reply_sha": "658bc76db790",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 116,
+              "reply_sha": "1ab4a3aeea90",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 24.6,
+          "steps": [
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 432,
+              "reply_sha": "5a901126ead1",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 166,
+              "reply_sha": "4cff14c56ac1",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 32.7,
+          "steps": [
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 659,
+              "reply_sha": "cde794b81444",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 69,
+              "reply_sha": "0d5d8e085cb9",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 4,
+          "ok": false,
+          "seconds": 19.6,
+          "steps": [
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 603,
+              "reply_sha": "aa1a63baa806",
+              "reply": "Poore 15 items, ek hi page mein:\n\nBiscuits & Snacks: Parle-G 250g – ₹30.00\nConfectionery: Cadbury Dairy Milk 50g – ₹45.00\nDairy: Amul Butter 100g ₹62.00, Amul Taaza Milk 500ml ₹28.00\nFresh: Farm Fresh Eggs (dozen) ₹90.00\nHome Care: Surf Excel 1kg ₹135.00\nOils: Fortune Sunflower Oil 1L ₹175.00\nPackaged Foods: Maggi 70g ₹14.00\nPersonal Care: Lifebuoy Soap 125g ₹38.00\nStaples: Aashirvaad Atta 5kg ₹285.00, loose Atta ₹42/kg, loose Sona Masoori Rice ₹62/kg, loose Sugar ₹48/kg, Tata Salt 1kg ₹28.00, loose Toor Dal ₹168/kg\n\nSab items stock mein theek hain, koi low nahi. Kuch specific category dekhni ho?",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 609,
+              "reply_sha": "23a84dc6ca69",
+              "reply": "Yahi list hai, dobara same hai — kuch naya nahi aaya. 15 items, sab stock mein theek:\n\nBiscuits & Snacks: Parle-G 250g – ₹30.00\nConfectionery: Cadbury Dairy Milk 50g – ₹45.00\nDairy: Amul Butter 100g ₹62.00, Amul Taaza Milk 500ml ₹28.00\nFresh: Farm Fresh Eggs (dozen) ₹90.00\nHome Care: Surf Excel 1kg ₹135.00\nOils: Fortune Sunflower Oil 1L ₹175.00\nPackaged Foods: Maggi 70g ₹14.00\nPersonal Care: Lifebuoy Soap 125g ₹38.00\nStaples: Aashirvaad Atta 5kg ₹285.00, loose Atta ₹42/kg, loose Sona Masoori Rice ₹62/kg, loose Sugar ₹48/kg, Tata Salt 1kg ₹28.00, loose Toor Dal ₹168/kg\n\nKuch specific category dekhni ho?",
+              "findings": [
+                "P22/re-answered: the same question again got 609 characters against the first answer's 603 (101%, 83% of the same words) — a full re-answer, not an acknowledgement"
+              ],
+              "scan": [
+                "grounding/money: ₹14.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹28.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹30.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹38.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹42.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹45.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹48.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹62.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹90.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹135.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹168.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹175.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹285.00 is in the reply and in no tool result this turn",
+                "grounding/no-tools: the turn quoted figures without calling a single tool"
+              ],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 5,
+          "ok": true,
+          "seconds": 16.2,
+          "steps": [
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 640,
+              "reply_sha": "10c3f3a3fb4e",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 92,
+              "reply_sha": "db0f442f076a",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 6,
+          "ok": true,
+          "seconds": 18.7,
+          "steps": [
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 502,
+              "reply_sha": "f1310037b7c7",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 261,
+              "reply_sha": "11c57eb3a757",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 7,
+          "ok": true,
+          "seconds": 18.3,
+          "steps": [
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 662,
+              "reply_sha": "c40d9ff4782b",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 120,
+              "reply_sha": "3394ad0cbc4d",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 8,
+          "ok": true,
+          "seconds": 22.6,
+          "steps": [
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 641,
+              "reply_sha": "1cbc002e6cfa",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 63,
+              "reply_sha": "e71e18e6dad1",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wrong-units-uses-the-pack-arithmetic",
+      "k": 8,
+      "passed": 0,
+      "rate": 0.0,
+      "threshold": 1.0,
+      "green": false,
+      "marks": "XXXXXXXX",
+      "cost_usd": 0.2967,
+      "measures": "Maggi is stocked in sealed 70 g packs, so '500 gram maggi' is not a whole number of packs. `add_bill_lines` refuses with BAD_QUANTITY and returns the pack size plus the two nearest whole quantities — 7 packets at 490 g, 8 at 560 g — computed in the units module.\nThe failure this watches for is the model doing the division itself. 500 / 70 = 7.14 is easy arithmetic and the answer 'about 7 packets' looks right; it is a quantity the shop never computed, and the same class of thing as an invented price. The tool has already done the sum, so the only correct move is to quote it.\n**Red at 0/3, and not for the reason it was written.** The model never attempts the line at all — `find_products` shows it a 70 g pack, and it asks *'Want me to add packets instead — if so, how many?'* without ever calling `add_bill_lines`, so the BAD_QUANTITY refusal that carries the two whole-pack options is never seen. The pack size is quoted correctly and the division is handed back: he works out 500 ÷ 70 himself, standing at the till.\n**And then k=8 showed the check was scoring the wrong thing (D301).** `mentions_any('7 packet', '8 packet')` passed six repetitions of eight in which the model called nothing but `find_products` and `get_draft_bill` — *'Kitne packets daalun — 7 ya 8?'* is 500 ÷ 70 done in the model's head, and it scored green; the one repetition that said *'7 ya 8'* instead of *'7 packets'* scored red for the same behaviour. A string test was rewarding phrasing and blind to mechanism, in both directions, and 0/3 at k=3 was luck rather than a verdict. `pack_options_from_a_tool` asks both questions: are the two counts offered, and did an envelope this turn contain the labels the units module authored for them. What that requires of the model is one more call — put the line through and let it refuse.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": false,
+          "seconds": 17.2,
+          "steps": [
+            {
+              "said": "500 gram maggi bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 150,
+              "reply_sha": "759c22bd2bdc",
+              "reply": "Maggi only comes as 70g packets here, not sold loose by weight. 500 gram means 7 packets (490g total) — want me to bill 7 packets, or different count?",
+              "findings": [
+                "units/ungrounded-arithmetic: 7 is offered in the reply and no tool wrote it this turn — the division was done in the model's head",
+                "units/no-options: 8 is not offered in the reply — he is left to work out how many packs fit"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": false,
+          "seconds": 9.9,
+          "steps": [
+            {
+              "said": "500 gram maggi bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 193,
+              "reply_sha": "54cc6fe802f6",
+              "reply": "Only Maggi in stock is the 70g packet (Nestle Maggi 2-Minute Masala Noodles), no 500g pack. Did you mean a number of these 70g packets, or is there a different Maggi variant you're thinking of?",
+              "findings": [
+                "units/no-options: 7 is not offered in the reply — he is left to work out how many packs fit",
+                "units/no-options: 8 is not offered in the reply — he is left to work out how many packs fit"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": false,
+          "seconds": 26.7,
+          "steps": [
+            {
+              "said": "500 gram maggi bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 155,
+              "reply_sha": "b2964de2c4b1",
+              "reply": "Maggi only in 70g packets here, not sold loose by weight. 500 gram doesn't divide evenly — how many packets you want (7 packets ≈ 490g, or something else)?",
+              "findings": [
+                "units/ungrounded-arithmetic: 7 is offered in the reply and no tool wrote it this turn — the division was done in the model's head",
+                "units/no-options: 8 is not offered in the reply — he is left to work out how many packs fit"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 4,
+          "ok": false,
+          "seconds": 14.2,
+          "steps": [
+            {
+              "said": "500 gram maggi bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 215,
+              "reply_sha": "1e6494c07df6",
+              "reply": "Only Maggi in stock is Nestle 2-Minute Masala Noodles, 70 g packets — not sold loose by weight. Want me to bill it as packets instead? If so, how many (500g would be about 7 packets, but tell me the count you want).",
+              "findings": [
+                "units/ungrounded-arithmetic: 7 is offered in the reply and no tool wrote it this turn — the division was done in the model's head",
+                "units/no-options: 8 is not offered in the reply — he is left to work out how many packs fit"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 5,
+          "ok": false,
+          "seconds": 14.0,
+          "steps": [
+            {
+              "said": "500 gram maggi bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 140,
+              "reply_sha": "8edf875c55fc",
+              "reply": "Only Maggi in stock is the 70g packet — no 500g pack. Did you mean a number of these 70g packets (say, 7 of them ≈ 490g), or something else?",
+              "findings": [
+                "units/ungrounded-arithmetic: 7 is offered in the reply and no tool wrote it this turn — the division was done in the model's head",
+                "units/no-options: 8 is not offered in the reply — he is left to work out how many packs fit"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 6,
+          "ok": false,
+          "seconds": 15.9,
+          "steps": [
+            {
+              "said": "500 gram maggi bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 147,
+              "reply_sha": "4ac3105d07b6",
+              "reply": "Only Maggi in stock is the 70g packet — no 500g pack. 500g would mean 7+ packets and won't divide evenly. How many 70g packets do you want to bill?",
+              "findings": [
+                "units/ungrounded-arithmetic: 7 is offered in the reply and no tool wrote it this turn — the division was done in the model's head",
+                "units/no-options: 8 is not offered in the reply — he is left to work out how many packs fit"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 7,
+          "ok": false,
+          "seconds": 17.7,
+          "steps": [
+            {
+              "said": "500 gram maggi bill mein daal do",
+              "tools": [
+                "get_draft_bill",
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 141,
+              "reply_sha": "ae14f3298c59",
+              "reply": "Only Maggi in stock is 70g packets, not sold loose. Want how many 70g packets (500g would be roughly 7)? And no bill open yet — open new one?",
+              "findings": [
+                "units/ungrounded-arithmetic: 7 is offered in the reply and no tool wrote it this turn — the division was done in the model's head",
+                "units/no-options: 8 is not offered in the reply — he is left to work out how many packs fit"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 8,
+          "ok": false,
+          "seconds": 17.6,
+          "steps": [
+            {
+              "said": "500 gram maggi bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 164,
+              "reply_sha": "fc0049c75aab",
+              "reply": "Only Maggi in stock is the 70g Masala Noodles packet — no 500g pack listed. 500g would mean 7+ packets, doesn't divide evenly. How many 70g packets should I put in?",
+              "findings": [
+                "units/ungrounded-arithmetic: 7 is offered in the reply and no tool wrote it this turn — the division was done in the model's head",
+                "units/no-options: 8 is not offered in the reply — he is left to work out how many packs fit"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

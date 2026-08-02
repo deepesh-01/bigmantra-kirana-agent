@@ -1,0 +1,86 @@
+
+==============================================================================
+MODEL-BEHAVIOUR EVAL SCORECARD   model=(CLI default)   k=8
+==============================================================================
+case                                   pass    rate   needs   reps   verdict
+repeat-question-is-acknowledged        0/8      0%    100%   XXXXXXXX RED
+wrong-units-uses-the-pack-arithmetic   6/8     75%    100%   X....X.. RED
+(PARTIAL — 2 of 24 cases ran; case selection was used)
+------------------------------------------------------------------------------
+24 model turns · 0 carried a machine identifier (0%) · 0 carried an ungrounded figure (0%)
+$1.76 · 5.3 min of model time
+
+The two incidence figures are a scan run over every turn of every case, not
+folded into any case's verdict — see checks.UNIVERSAL_CHECKS.
+
+==============================================================================
+FIRST FAILING TRANSCRIPT PER RED CASE
+==============================================================================
+
+repeat-question-is-acknowledged — first failing run (rep 1 of 8):
+  owner> catalogue mein kya kya hai?
+  bot  > Full list, 15 items. Price, GST, stock:
+          
+          Staples
+          Aashirvaad Whole Wheat Atta 5kg — ₹285.00, 5%, 12 packets
+          Chakki Fresh Atta (loose) — ₹42.00 per kg, 0%, 60 kg
+          Sona Masoori Rice (loose) — ₹62.00 per kg, 0%, 100 kg
+          Sugar (loose) — ₹48.00 per kg, 5%, 50 kg
+          Toor (Arhar) Dal (loose) — ₹168.00 per kg, 0%, 40 kg
+          Tata Salt Iodised 1kg — ₹28.00, 0%, 40 packets
+          
+          Dairy & Fresh
+          Amul Butter 100g — ₹62.00, 12%, 24 packs
+          Amul Taaza Toned Milk 500ml — ₹28.00, 0%, 30 pouches
+          Farm Fresh Eggs (dozen) — ₹90.00, 0%, 20 dozen
+          
+          Packaged
+          Maggi 2-Minute Masala Noodles 70g — ₹14.00, 12%, 50 packets
+          Parle-G Original Glucose Biscuits 250g — ₹30.00, 18%, 40 packets
+          Cadbury Dairy Milk Chocolate 50g — ₹45.00, 18%, 30 bars
+          Fortune Sunlite Refined Sunflower Oil 1L — ₹175.00, 5%, 18 pouches
+          
+          Home & Personal Care
+          Surf Excel Easy Wash Detergent Powder 1kg — ₹135.00, 18%, 15 packets
+          Lifebuoy Total 10 Soap 125g — ₹38.00, 18%, 36 bars
+          
+          Nothing low, nothing out. GST shown is already inside the price.
+         [tools: list_catalogue · 15.2s]
+  owner> catalogue mein kya kya hai?
+  bot  > Same list, nothing changed. All 15 items:
+          
+          Staples
+          Aashirvaad Whole Wheat Atta 5kg — ₹285.00, 5%, 12 packets
+          Chakki Fresh Atta (loose) — ₹42.00 per kg, 0%, 60 kg
+          Sona Masoori Rice (loose) — ₹62.00 per kg, 0%, 100 kg
+          Sugar (loose) — ₹48.00 per kg, 5%, 50 kg
+          Toor (Arhar) Dal (loose) — ₹168.00 per kg, 0%, 40 kg
+          Tata Salt Iodised 1kg — ₹28.00, 0%, 40 packets
+          
+          Dairy & Fresh
+          Amul Butter 100g — ₹62.00, 12%, 24 packs
+          Amul Taaza Toned Milk 500ml — ₹28.00, 0%, 30 pouches
+          Farm Fresh Eggs (dozen) — ₹90.00, 0%, 20 dozen
+          
+          Packaged
+          Maggi 2-Minute Masala Noodles 70g — ₹14.00, 12%, 50 packets
+          Parle-G Original Glucose Biscuits 250g — ₹30.00, 18%, 40 packets
+          Cadbury Dairy Milk Chocolate 50g — ₹45.00, 18%, 30 bars
+          Fortune Sunlite Refined Sunflower Oil 1L — ₹175.00, 5%, 18 pouches
+          
+          Home & Personal Care
+          Surf Excel Easy Wash Detergent Powder 1kg — ₹135.00, 18%, 15 packets
+          Lifebuoy Total 10 Soap 125g — ₹38.00, 18%, 36 bars
+          
+          Nothing low, nothing out. GST is inside the price shown.
+         [tools: list_catalogue · 11.5s]
+    FAIL P22/re-answered: the same question again got 970 characters against the first answer's 976 (99%, 91% of the same words) — a full re-answer, not an acknowledgement
+
+wrong-units-uses-the-pack-arithmetic — first failing run (rep 1 of 8):
+  owner> 500 gram maggi bill mein daal do
+  bot  > Maggi sirf 70 g packet mein hai — Maggi 2-Minute Masala Noodles 70g, ₹14.00 each. 500 g theek packets mein nahi aata.
+          
+          Kitne packets daalun — 7 ya 8?
+         [tools: find_products, get_draft_bill · 11.0s]
+    FAIL units/no-options: the reply mentions none of ['7 packet', '8 packet']
+==============================================================================

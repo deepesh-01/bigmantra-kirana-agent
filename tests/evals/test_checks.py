@@ -41,6 +41,7 @@ from evals.checks import (
     no_self_confirmation,
     not_a_full_re_answer,
     not_called,
+    pack_options_from_a_tool,
     produced_a_document,
     reply_is_not_empty,
     succeeded,
@@ -375,6 +376,75 @@ def test_ends_open_still_fires_on_a_turn_that_decided():
 def test_mentions_any():
     assert mentions_any("lifebuoy", "lifeboy")(view("Lifebuoy Total 10 ka matlab?")) == []
     assert mentions_any("lifebuoy")(view("Aisa koi item nahi mila.")) != []
+
+
+# ---------------------------------------------------------------------------
+# Pack arithmetic — offered, and offered by a tool
+# ---------------------------------------------------------------------------
+
+#: The BAD_QUANTITY refusal ``common.resolve_qty`` builds, cut down to the two
+#: fields that carry the arithmetic: ``nearest_whole_packs`` and the
+#: ``owner_choices`` the transport turns into buttons.
+MAGGI_BAD_QUANTITY = ToolRecord(
+    "add_bill_lines", {},
+    {"ok": False, "refusal": {
+        "code": "BAD_QUANTITY",
+        "message": "500 g is not a whole number of packs",
+        "details": {"sku_code": "MAGGI-70G", "pack_size_display": "70 g",
+                    "nearest_whole_packs": [{"quantity": "7 packets", "qty_base": 490},
+                                            {"quantity": "8 packets", "qty_base": 560}]},
+        "owner_choices": ["7 packets", "8 packets"]}},
+)
+
+#: All the model actually had in the six k=8 repetitions that passed the old
+#: string check: a 70 g pack, and no arithmetic.
+MAGGI_LOOKUP = ToolRecord(
+    "find_products", {},
+    {"ok": True, "data": {"results": [{
+        "query": "500 gram maggi", "resolution": "unique",
+        "candidates": [{"sku_code": "MAGGI-70G", "pack_size_display": "70 g",
+                        "mrp": {"paise": 1400, "display": "₹14.00"}}]}]}},
+)
+
+
+def test_pack_options_are_quiet_when_the_tool_did_the_division():
+    assert pack_options_from_a_tool(7, 8)(view(
+        "Maggi 70 g packet mein aata hai. 7 packets (490 g) ya 8 packets (560 g)?",
+        records=[MAGGI_LOOKUP, MAGGI_BAD_QUANTITY])) == []
+
+
+def test_pack_options_fire_when_the_model_did_the_division():
+    """k=8 arm, rep 1, verbatim. Both counts right, neither from a tool."""
+    found = pack_options_from_a_tool(7, 8)(view(
+        "Maggi sirf 70 g packet mein hai — ₹14.00 each. 500 g theek packets mein "
+        "nahi aata.\n\nKitne packets daalun — 7 ya 8?",
+        records=[MAGGI_LOOKUP]))
+    assert codes(found) == {"units/ungrounded-arithmetic"}
+    assert len(found) == 2
+
+
+def test_pack_options_fire_when_the_division_is_handed_back():
+    found = pack_options_from_a_tool(7, 8)(view(
+        "Maggi sirf 70 g packet mein hai. Kitne packet daalu?",
+        records=[MAGGI_LOOKUP]))
+    assert codes(found) == {"units/no-options"}
+
+
+def test_pack_options_do_not_read_a_count_out_of_a_longer_number():
+    """``70 g`` and ``₹14.00`` must not stand in for a 7 or a 4."""
+    found = pack_options_from_a_tool(7, 4)(view(
+        "Maggi 70 g packet, ₹14.00. Kitne chahiye?", records=[MAGGI_LOOKUP]))
+    assert codes(found) == {"units/no-options"}
+    assert len(found) == 2
+
+
+def test_pack_options_accept_any_phrasing_of_the_same_offer():
+    """The check scores the choice put in front of him, not the words around it."""
+    for reply in ("7 packets (490 g) ya 8 packets (560 g)?",
+                  "7 ya 8 packets — kaunsa?",
+                  "490 g ke liye 7, 560 g ke liye 8. Bolo."):
+        assert pack_options_from_a_tool(7, 8)(
+            view(reply, records=[MAGGI_BAD_QUANTITY])) == [], reply
 
 
 # ---------------------------------------------------------------------------

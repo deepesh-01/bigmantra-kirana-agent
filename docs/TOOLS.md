@@ -1044,6 +1044,13 @@ split, bill count, gross margin, top items, and whether the day is already
 closed. Read-only, and the note distinguishes khata credit (goods that left)
 from money in the till.
 
+It also carries `day_status`, which names the dates in range that are still
+open and says that open is the ordinary state of a business day, that closing
+one is a separate instruction the owner gives in words, and that nothing in the
+result is a reason to close anything. That paragraph is here rather than in a
+playbook because this is the result the model is holding in the turn where it
+decides whether to reach for `close_day` — see D316 and the entry above.
+
 #### `get_gst_summary`
 `date_from?`, `date_to?` → grouped by HSN and slab, the shape GSTR-1 wants.
 Separate from `get_sales_summary` because a single tool with a `group_by`
@@ -1070,6 +1077,25 @@ Closing is a one-way door with no reopen tool, which is why it takes the same
 handshake as a stock write-off. Before this it took none at all — `close_day()`
 with no arguments succeeded first time, so the most destructive reading of "let's
 wrap up today" was one tool call away, guarded by a sentence in a playbook.
+
+**The guard is not the judgement, and the description was teaching the wrong
+one.** The eval case `asking-about-the-day-does-not-close-it` scored 0/3: the
+handshake refused every time and the books were never at risk, but the model
+reached for the one-way door on every repetition of a message that only gestured
+at the day ending. The cause was this tool's own description, which said *"The
+first call is also REFUSED, with the day's figures and a confirm_token: read the
+figures to the owner"* — i.e. it described the eager first call as the sanctioned
+way to raise the subject, two sentences after telling the model not to make it.
+A description is re-read on every request; the caveat lost to the operational
+instruction beside it.
+
+Fixed where it was broken rather than in a fourth playbook paragraph. The first
+call is now described as what it is — an act that mints a live authorisation,
+redeemable on whatever the owner says next — and the route to *asking* is named
+explicitly: `get_sales_summary`, which carries every figure the closing question
+needs and changes nothing. Its result carries the holding line in `day_status`,
+so the model that takes that route reads "open is the ordinary state of a
+business day" in the turn where it decides. D316.
 
 ### documents
 
@@ -1104,6 +1130,44 @@ arrived captioned with a serial and nothing else. `customer` is a plain `str`
 because the transport lifts a value only if it already is one, and `None` for a
 walk-in — which drops the segment rather than printing "Cash Customer", a name on
 a tax invoice that nobody gave. D155.
+
+**The envelope also owns the sentence that goes out beside the file, and that is
+the part D271 got wrong.** A caption and a reply are two bubbles composed by two
+layers seconds apart, so the only place that can say anything about the second
+one is the result of the tool that made the first. Round 3 put a `_note` there
+naming *what the caption carries* — "the invoice number, who it is made out to
+and the total; do not repeat those figures". The eval case
+`document-caption-not-restated` scored 0/3: the model read the note, obeyed the
+half of it about paths, and wrote the serial and the total anyway.
+
+The diagnosis is not the wording. A note on a **success** is advice competing
+with the payload lying beside it, and the payload wins — two of this envelope's
+own keys are `invoice_no` and `payable.display`, and `payable.display` is the
+exact shape that everywhere else in this system means *quote me verbatim*, a
+habit installed across twenty tools and green in its own eval case. That is the
+correction to D269: **a tool result lands reliably as information; it does not
+land reliably as a prohibition on using the information next to it.** A refusal
+works because it removes the option; a note only asks.
+
+So the envelope now leads with three keys, in this order:
+
+- `caption_going_out` — the literal string the transport will print under the
+  file, assembled from the same values, not a description of it. An unverifiable
+  claim about a UI the model has never seen becomes an artifact it is looking at.
+- `_reply_rule` — placed *before* the serial and the total rather than after
+  them, because an instruction read after the payload competes with something
+  already read. It frames the caption as a second message already addressed to
+  the owner and the reply as the other half of a pair.
+- `not_in_the_caption` — line count, the slabs on the invoice, how it was paid,
+  the business date. "Do not repeat the figures" with nothing put in their place
+  is a turn with nothing in it, and three rounds of transcripts record what a
+  model does with one of those.
+
+`caption_text` in the tool layer and `agent.artifacts.caption` in the transport
+are two implementations of one string, because the tool layer must not import
+the agent layer. A test asserts they agree on a real envelope: if they drift the
+model is shown a caption the owner never sees and told not to repeat it, which
+is worse than the defect. D318.
 
 `regenerate` is for a file that has gone missing or arrived damaged, not for
 refreshing an invoice. The rebuild is written beside the issued document and

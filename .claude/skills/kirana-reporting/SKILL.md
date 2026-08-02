@@ -10,18 +10,30 @@ description: Answering "today's sales?", closing the day, and GST collected — 
 `today's sales?` → `get_sales_summary`. It changes nothing.
 
 `close the day` → `close_day`. This is a **one-way event**: afterwards no bill
-can be dated into that day, and there is no tool that reopens it. Only call it
-when the owner actually says to close. If the wording is ambiguous ("let's wrap
-up today"), report the figures and ask whether to close.
+can be dated into that day, and there is no tool that reopens it. Only reach for
+it when the owner has said to close and the message admits no other reading.
 
-The tool does not take your word for it either. The first `close_day` call is
-**refused** with `CONFIRMATION_REQUIRED` and the day's figures — bills, takings,
-tender split, GST, top items. That refusal is the message you should be sending:
-read it back and ask. Only after the owner answers, call again with the
-`confirm_token`. It will not work in the same message that issued it, and if a
-bill is finalized in between, the token stops matching and you are asked again
-with the new figures — which is correct, because the owner agreed to the old
-ones.
+**Asking is free; reaching is not.** If the wording only gestures at the day
+ending, you already have everything the question needs — `get_sales_summary`
+carries the figures and changes nothing. Put the question to him with those, and
+call nothing that turn. Do not use `close_day` to *produce* the question.
+
+The first `close_day` call is refused with `CONFIRMATION_REQUIRED`, the day's
+figures and a `confirm_token`. That refusal is a safety net under a close that
+was already meant — not a way to raise the subject, and not free either: the
+token is live for fifteen minutes and redeemable on whatever the owner says
+next, so a call made on a maybe leaves a loaded authorisation lying in the
+conversation. Only after he has answered, call again with the token. It will not
+work in the message that issued it, and if a bill is finalized in between the
+token stops matching and he is asked again with the new figures — which is
+correct, because he agreed to the old ones.
+
+This is the one paragraph on this page that has been measured. The eval case
+`asking-about-the-day-does-not-close-it` scored 0/3 with a worked example of
+exactly this scenario sitting right here, and `read_skill` was called zero times
+in 46 tool calls across the round before it. That is why the rule now lives in
+`close_day`'s own description and in `get_sales_summary`'s result, which are
+read every turn whether anybody opens this file or not.
 
 ## What a day summary should say
 

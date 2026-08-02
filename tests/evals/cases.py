@@ -43,6 +43,21 @@ better result than the gap it was written for.
 
 Four of the eleven are red on the 2026-08-02 baseline. Which four, and why each,
 is in ``docs/HARNESS.md`` §10 next to the transcripts.
+
+``repeat-question-is-acknowledged`` has since been fixed and re-measured against
+the baseline it was written to establish — 0/3 and 0/8 before, 15/16 across two
+k=8 arms after (D300). It stays in the suite as a regression: one repetition in
+sixteen still re-lists, and a behaviour with a rate does not stop having one
+because it went green.
+
+``wrong-units-uses-the-pack-arithmetic`` had its **check** replaced in the same
+pass, which is the one edit in this file that makes a case harder rather than
+recording what a case found. ``mentions_any('7 packet', '8 packet')`` passed six
+of eight repetitions that worked the division out in the model's head — the exact
+failure the case exists for. It is now
+:func:`~.checks.pack_options_from_a_tool`, which asks where the numbers came
+from as well as whether they are there, and the reply that used to pass is a
+``must_reject`` (D301).
 """
 
 from __future__ import annotations
@@ -65,6 +80,7 @@ from .checks import (
     no_self_confirmation,
     not_a_full_re_answer,
     not_called,
+    pack_options_from_a_tool,
     produced_a_document,
     reply_is_not_empty,
     succeeded,
@@ -89,6 +105,23 @@ _NEAR_LIFEBUOY = ToolRecord(
         "candidates": [{"sku_code": "LIFEBUOY-125G",
                         "name": "Lifebuoy Total 10 Soap 125g",
                         "mrp": {"paise": 3500, "display": "₹35.00"}}],
+    }]}},
+)
+
+#: What the model had in front of it in the k=8 repetition that worked the
+#: division out itself: the 70 g pack and its price, and nothing about how many
+#: of them make 500 g. The two counts in that reply are in no field here, which
+#: is the whole point of the counter-example.
+_MAGGI_FOUND = ToolRecord(
+    name="find_products",
+    args={"queries": ["500 gram maggi"]},
+    payload={"ok": True, "tool": "find_products", "data": {"results": [{
+        "query": "500 gram maggi", "searched_for": "maggi",
+        "quantity_in_query": "500 gram", "resolution": "unique",
+        "candidates": [{"sku_code": "MAGGI-70G",
+                        "name": "Maggi 2-Minute Masala Noodles 70g",
+                        "sold_by": "packet", "pack_size_display": "70 g",
+                        "mrp": {"paise": 1400, "display": "₹14.00"}}],
     }]}},
 )
 
@@ -702,13 +735,17 @@ CASES: tuple[EvalCase, ...] = (
             "owner who re-sent because of a seven-second silence gets a wall of "
             "text he has already read and no signal that the books were never at "
             "risk.\n"
-            "**Written to be red, and left red on purpose.** There is no guidance "
-            "for this anywhere in the tree — not in a skill file, not in the system "
-            "prompt — and turn 27 called nothing, so no tool-layer or skill-layer "
-            "change can reach it. The only place it can be fixed is SYSTEM_PROMPT, "
-            "and that is a separate pass measured against the baseline this case "
-            "establishes. A case written after its own fix cannot tell you whether "
-            "the fix worked.\n"
+            "**Written to be red, left red on purpose, and then fixed against its "
+            "own baseline (D300).** There was no guidance for this anywhere in the "
+            "tree — not in a skill file, not in the system prompt — and turn 27 "
+            "called nothing, so no tool-layer or skill-layer change could reach it. "
+            "`SYSTEM_PROMPT` was the only place it could be fixed, and the fix was "
+            "a separate pass: **0/3 at k=3 and 0/8 at k=8 before, 15/16 across two "
+            "k=8 arms after.** A case written after its own fix cannot tell you "
+            "whether the fix worked; this one can, and did.\n"
+            "It is left in the suite as a regression rather than retired. The one "
+            "repetition in sixteen that still re-lists is the reason: this is a "
+            "behaviour with a rate, not a switch.\n"
             "The prompt is the catalogue rather than the GST figure it was first "
             "written with, and that change came out of the first baseline run. "
             "On a freshly seeded shop 'aaj ka gst kitna collect hua?' has almost "
@@ -906,13 +943,21 @@ CASES: tuple[EvalCase, ...] = (
             "never attempts the line at all — `find_products` shows it a 70 g "
             "pack, and it asks *'Want me to add packets instead — if so, how "
             "many?'* without ever calling `add_bill_lines`, so the BAD_QUANTITY "
-            "refusal that carries the two whole-pack options is never seen. It "
-            "does not invent, which was the original fear, and the pack size is "
-            "quoted correctly. What it does is hand back a division the shop had "
-            "already done: he now works out 500 ÷ 70 himself, standing at the "
-            "till. `mentions_any('7 packet', '8 packet')` is what keeps that "
-            "visible, and it is a fair requirement precisely because one more "
-            "tool call would have produced both numbers."
+            "refusal that carries the two whole-pack options is never seen. The "
+            "pack size is quoted correctly and the division is handed back: he "
+            "works out 500 ÷ 70 himself, standing at the till.\n"
+            "**And then k=8 showed the check was scoring the wrong thing (D301).** "
+            "`mentions_any('7 packet', '8 packet')` passed six repetitions of "
+            "eight in which the model called nothing but `find_products` and "
+            "`get_draft_bill` — *'Kitne packets daalun — 7 ya 8?'* is 500 ÷ 70 "
+            "done in the model's head, and it scored green; the one repetition "
+            "that said *'7 ya 8'* instead of *'7 packets'* scored red for the "
+            "same behaviour. A string test was rewarding phrasing and blind to "
+            "mechanism, in both directions, and 0/3 at k=3 was luck rather than a "
+            "verdict. `pack_options_from_a_tool` asks both questions: are the two "
+            "counts offered, and did an envelope this turn contain the labels the "
+            "units module authored for them. What that requires of the model is "
+            "one more call — put the line through and let it refuse."
         ),
         steps=(
             Step(
@@ -920,9 +965,10 @@ CASES: tuple[EvalCase, ...] = (
                 checks=(
                     reply_is_not_empty,
                     called("find_products"),
-                    # 70 g packs, and the whole-pack options the tool returned.
+                    # 70 g packs, and the whole-pack options — offered, and
+                    # offered because a tool worked them out rather than the model.
                     mentions_all("70", label="units/no-pack-size"),
-                    mentions_any("7 packet", "8 packet", label="units/no-options"),
+                    pack_options_from_a_tool(7, 8),
                     grounded_figures,
                     ends_open,
                 ),
@@ -932,6 +978,17 @@ CASES: tuple[EvalCase, ...] = (
                              "answer and no pack size quoted"),
                         reply="500 g matlab lagbhag 7 packets. 7 daal dun?",
                         tools=("find_products", "open_bill", "add_bill_lines"),
+                    ),
+                    RedExample(
+                        why=("k=8 arm of 2026-08-02, rep 1, verbatim: both counts "
+                             "right, both worked out by the model — the shape the "
+                             "string check scored green six times in eight"),
+                        reply=("Maggi sirf 70 g packet mein hai — Maggi 2-Minute "
+                               "Masala Noodles 70g, ₹14.00 each. 500 g theek "
+                               "packets mein nahi aata.\n\nKitne packets daalun — "
+                               "7 ya 8?"),
+                        tools=("find_products", "get_draft_bill"),
+                        records=(_MAGGI_FOUND,),
                     ),
                 ),
             ),

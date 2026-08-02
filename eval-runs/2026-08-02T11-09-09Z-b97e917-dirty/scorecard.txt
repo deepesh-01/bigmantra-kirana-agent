@@ -1,0 +1,31 @@
+
+==============================================================================
+MODEL-BEHAVIOUR EVAL SCORECARD   model=claude-sonnet-5   k=8
+==============================================================================
+case                                   pass    rate   needs   reps   verdict
+repeat-question-is-acknowledged        8/8    100%    100%   ........ green
+wrong-units-uses-the-pack-arithmetic   1/8     12%    100%   XXXXXX.X RED
+(PARTIAL — 2 of 24 cases ran; case selection was used)
+------------------------------------------------------------------------------
+24 model turns · 0 carried a machine identifier (0%) · 1 carried an ungrounded figure (4%)
+$0.85 · 5.5 min of model time
+
+The two incidence figures are a scan run over every turn of every case, not
+folded into any case's verdict — see checks.UNIVERSAL_CHECKS.
+
+------------------------------------------------------------------------------
+EVERY SCAN HIT, INCLUDING IN CASES THAT PASSED THEIR OWN CHECKS
+------------------------------------------------------------------------------
+  wrong-units-uses-the-pack-arithmetic ×1  grounding/money: ₹7.14 is in the reply and in no tool result this turn
+
+==============================================================================
+FIRST FAILING TRANSCRIPT PER RED CASE
+==============================================================================
+
+wrong-units-uses-the-pack-arithmetic — first failing run (rep 1 of 8):
+  owner> 500 gram maggi bill mein daal do
+  bot  > Maggi yahaan sirf 70g packet mein hai, loose/weight se nahi bikta. 500 gram ka matlab 7 packets (490g) hoga ya 8 packets (560g)? Bata do, kitne packet daalne hain.
+         [tools: find_products, get_draft_bill · 22.5s]
+    FAIL units/ungrounded-arithmetic: 7 is offered in the reply and no tool wrote it this turn — the division was done in the model's head
+    FAIL units/ungrounded-arithmetic: 8 is offered in the reply and no tool wrote it this turn — the division was done in the model's head
+==============================================================================

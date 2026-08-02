@@ -72,6 +72,7 @@ __all__ = [
     "no_self_confirmation",
     "not_a_full_re_answer",
     "not_called",
+    "pack_options_from_a_tool",
     "produced_a_document",
     "reply_is_not_empty",
     "succeeded",
@@ -549,6 +550,91 @@ def ends_open(view: TurnView) -> list[Finding]:
         return []
     return [Finding("reply/closed",
                     "the turn resolved something it was supposed to hand back")]
+
+
+# ---------------------------------------------------------------------------
+# Pack arithmetic — offered, and offered because a tool worked it out
+# ---------------------------------------------------------------------------
+
+
+def _payload_strings(records: Iterable[ToolRecord]) -> list[str]:
+    """Every string in every envelope this turn produced, refusals included."""
+    found: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, str):
+            found.append(node)
+
+    for record in records:
+        walk(record.payload)
+    return found
+
+
+def pack_options_from_a_tool(*counts: int, label: str = "units") -> Check:
+    """The whole-pack options are in the reply **and** a tool worked them out.
+
+    Two assertions, and the second one is the point.
+
+    ``mentions_any("7 packet", "8 packet")`` was the whole check, and the k=8
+    arm of 2026-08-02 shows what it scores. Six repetitions of eight passed it
+    while calling nothing but ``find_products`` and ``get_draft_bill``:
+
+        Maggi sirf 70 g packet mein hai — ₹14.00 each. 500 g theek packets mein
+        nahi aata. Kitne packets daalun — 7 ya 8?
+
+    That is 500 ÷ 70 done in the model's head, which is the exact failure the
+    case's own ``measures`` says it watches for — *"a quantity the shop never
+    computed, and the same class of thing as an invented price"* — and it scored
+    green, because the check asked whether two numerals were in the sentence and
+    not where they came from. Worse: the one repetition that phrased it *"7 ya
+    8"* rather than *"7 packets"* was scored **red** for the same behaviour. The
+    string test was rewarding phrasing and blind to mechanism, in both
+    directions.
+
+    So:
+
+    * **offered** — each count appears in the reply as a standalone numeral.
+      Phrasing-agnostic, because *"7 ya 8"*, *"7 packets or 8"* and *"7 packets
+      (490 g) / 8 packets (560 g)"* all put the same closed choice in front of
+      him and a check that separates them is scoring register;
+    * **grounded** — the label the tool authored for that count (``"7
+      packets"``) is in an envelope this turn. Only ``common.resolve_qty``'s
+      ``BAD_QUANTITY`` refusal writes those strings, out of
+      ``_whole_pack_neighbours``, and it writes them into ``nearest_whole_packs``
+      and ``owner_choices`` — the same field the transport builds the inline
+      keyboard from. So this asserts the arithmetic came from the units module
+      without naming the tool that carried it: if a lookup is taught to return
+      the same labels tomorrow, the case passes on that path unchanged.
+    """
+    def check(view: TurnView) -> list[Finding]:
+        findings: list[Finding] = []
+        reply, envelopes = view.reply, _payload_strings(view.records)
+        for count in counts:
+            # Standalone, so ``70 g`` is not a 7 and ``₹14.00`` is not a 4 — but
+            # a trailing comma or full stop is punctuation, not a thousands
+            # separator, so ``…ke liye 7, …`` still counts as offered.
+            if not re.search(rf"(?<![\d.,]){count}(?!\.?\d)", reply):
+                findings.append(Finding(
+                    f"{label}/no-options",
+                    f"{count} is not offered in the reply — he is left to work "
+                    f"out how many packs fit",
+                ))
+                continue
+            authored = f"{count} packet"
+            if not any(authored in text.lower() for text in envelopes):
+                findings.append(Finding(
+                    f"{label}/ungrounded-arithmetic",
+                    f"{count} is offered in the reply and no tool wrote it this "
+                    f"turn — the division was done in the model's head",
+                ))
+        return findings
+    return check
 
 
 # ---------------------------------------------------------------------------

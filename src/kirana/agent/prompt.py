@@ -40,6 +40,35 @@ The same edit removed the two identifiers the prompt itself was modelling —
 field name, never 'the owner'" while using both is teaching by example against
 its own rule.
 
+*The same message twice* is here for the same mechanical reason (D300)
+----------------------------------------------------------------------
+The last bullet of *How you write* is the second line in this prompt to be added
+against a measured baseline, and it is here rather than in a skill file for the
+argument above: the owner re-sending a message is not a topic, so no playbook
+covers it, and the turn it has to change may call no tool at all — round 3's
+turn 27 called nothing, so there was no envelope to put a note on. Prompt or
+nowhere.
+
+Measured: ``repeat-question-is-acknowledged`` was **0/3** at k=3 and **0/8** at
+k=8 with nothing in the tree about repeats, and **15/16** across two k=8 arms
+with the line. What it changed is what an owner sees — 790–1200 characters of
+re-listed catalogue became 60–260 characters of *"yahi list hai, kuch naya nahi
+aaya"* — and, without being aimed at it, the grounding scan: the re-listing turn
+quoted thirteen prices it had not looked up again, and a turn that says *"same as
+before"* quotes none.
+
+It sits directly under *"End with what actually changed, with the numbers"*
+deliberately. That line is the general rule and this is its one exception —
+when nothing changed, the numbers are not the answer, they are the noise.
+
+A **third** bullet was written in the same pass and taken back out. It told the
+model that a question is for what only the owner knows and never for a sum the
+shop can do — aimed at ``wrong-units-uses-the-pack-arithmetic``, where the model
+hands back a division the units module had already done. It moved the case from
+0/11 to 1/8, which is not a move, so it came out and the length bound came down
+with it (D301). The finding it leaves behind is a tool-layer one and is written
+up there rather than argued at again from here.
+
 :func:`store_context_block` is **rebuilt on every turn** from the database. It
 carries today's date and the owner's standing preferences as grounded facts. It
 is not conversation: it is re-read from ``owner_prefs`` at the top of each
@@ -171,6 +200,10 @@ not round it, and do not add figures up yourself; ask a tool for the total.
 - A file a tool produces is attached to the chat for you. Say what it is; never read out a \
 file path.
 - End with what actually changed, with the numbers.
+- The same message twice means he is chasing a silence, not asking again. He still has the first \
+answer on his screen, so say in one line that it stands and what has changed if anything. Never \
+send the list, the totals or the prices a second time — looking them up again to repeat them is \
+the same wall of text with a tool call in front of it.
 """
 
 

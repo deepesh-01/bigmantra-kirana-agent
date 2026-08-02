@@ -1646,6 +1646,128 @@ comes back *"using your default"*, which relied on `default_brand_atta` being se
 and the test kept passing for the wrong reason — two turns of a two-turn behaviour collapsed into one.
 It now sets the preference first, which tests the handshake instead of the fixture.
 
+## Round 5 — two red cases taken at k=8: one prompt line stays, one comes out
+
+Two of round 4's four reds are the harness's: `repeat-question-is-acknowledged`, which the baseline
+established on purpose so a fix could be scored against a number, and
+`wrong-units-uses-the-pack-arithmetic`, which came back red for a reason it was not written for.
+Both were taken alone at **k=8**, which is D296's own advice — a single case at high `k` is the
+cheapest useful thing in this suite, and both of these turn on a small difference.
+
+Three runs, all committed, all on two cases only:
+
+| run | prompt | model | repeat | wrong-units |
+|---|---|---|---|---|
+| `…T10-57-23Z-b97e917-dirty` | baseline | **CLI default** (see below) | 0/8 | 6/8 as scored then, **0/8** as scored now |
+| `…T11-09-09Z-b97e917-dirty` | both new bullets | `claude-sonnet-5` | 8/8 | 1/8 |
+| `…T11-16-03Z-b97e917-dirty` | **shipped**: repeat bullet only | `claude-sonnet-5` | 7/8 | 0/8 |
+
+### The repeated message: 0/11 → 15/16, and the line stays
+
+The last bullet of *How you write* is the change:
+
+> The same message twice means he is chasing a silence, not asking again. He still has the first
+> answer on his screen, so say in one line that it stands and what has changed if anything. Never
+> send the list, the totals or the prices a second time — looking them up again to repeat them is
+> the same wall of text with a tool call in front of it.
+
+Before: **0/3** at k=3 on `claude-sonnet-5` and **0/8** at k=8 on the CLI default — eleven
+repetitions, two models, not one acknowledgement. After: **8/8** and **7/8**, pooled 15/16. What the
+owner sees went from 790–1200 characters of re-listed catalogue to 60–260 characters of *"Yahi list
+hai, dobara same hai — kuch naya nahi aaya"*.
+
+**The second clause was written from the baseline rather than from taste.** The first draft ended
+*"you have not looked them up again, so repeating a price from memory is inventing it"*, which reads
+as a grounding argument and quietly licenses the model to re-look-up and then re-list. The k=8
+baseline showed that is not hypothetical: on the CLI default the model called `list_catalogue` again
+on **every one of eight repeats** and re-listed a fully grounded wall of text. So the prohibition is
+unconditional and names the loophole.
+
+**On the grounding number, which moved without being aimed at.** Three of the k=3 baseline's five
+ungrounded turns were this case re-quoting *correct* prices from the previous turn — a single-turn
+frame cannot tell that from invention, which §10 already argues is the right trade. The claim here is
+not that a grounding defect was fixed. It is narrower and checkable: a turn that says *"same as
+before"* quotes no figures, so the turns that produced the ambiguity are gone. Baseline 3/3 of that
+case's repeats were flagged; shipped, 1 of 8 — and that 1 is the same repetition that failed P22.
+
+**Left in the suite as a regression, not retired, and its threshold is not lowered.** One repetition
+in sixteen still re-lists, so at `threshold=1.0` the case prints **RED at 7/8** on the shipped prompt
+and will print green at k=3 about two runs in three. That is the threshold doing its job: it encodes
+the requirement, not today's behaviour (`EvalCase.threshold`). A full-sweep table that shows this row
+green is a k=3 table being greener than the behaviour, which §10 has now said three times with
+numbers. This is a behaviour with a rate.
+
+### The pack arithmetic: the case was asserting the wrong thing, and the prompt is the wrong lever
+
+Two findings, and the first one is about the instrument.
+
+**The check was scoring phrasing and was blind to mechanism.** `mentions_any("7 packet", "8 packet")`
+passed **six of eight** repetitions in which the model called nothing but `find_products` and
+`get_draft_bill`:
+
+> Maggi sirf 70 g packet mein hai — ₹14.00 each. 500 g theek packets mein nahi aata.
+> Kitne packets daalun — **7 ya 8**?
+
+That is 500 ÷ 70 done in the model's head, which is the exact failure the case's own `measures` says
+it watches for — *"a quantity the shop never computed, and the same class of thing as an invented
+price"* — and it scored **green**. Meanwhile the one repetition that wrote *"7 ya 8"* instead of *"7
+packets"* scored **red** for the identical behaviour. The k=3 baseline's 0/3 was luck, not a verdict.
+
+`pack_options_from_a_tool(7, 8)` replaces it and asks two questions: is each count **offered** —
+as a standalone numeral, so *"7 ya 8"*, *"7 packets or 8"* and *"7 packets (490 g) / 8 packets
+(560 g)"* all count, because a check that separates those is scoring register — and was each one
+**written by a tool this turn**, by looking for the label the units module authors
+(`"7 packets"`) in an envelope. Only `common.resolve_qty`'s `BAD_QUANTITY` refusal writes those, out
+of `_whole_pack_neighbours`, into `nearest_whole_packs` and into the `owner_choices` the transport
+builds its inline keyboard from. It asserts the arithmetic came from the units module **without
+naming a tool**: if a lookup is taught to return the same labels tomorrow, the case passes on that
+path unchanged.
+
+**This is a changed test, said plainly.** It is not moving the goalposts, for two reasons. It makes
+the case *harder*, not easier — the before arm goes from 6/8 to 0/8 under it. And it makes the case
+assert what its own prose always said it measured; a check that passes the defect it was written for
+is worse than no check.
+
+**The behaviour is wrong, and I do not think the case was.** The alternative reading — a clean
+question handed back is acceptable shopkeeping — does not survive the transcripts. Across sixteen
+repetitions on two models the model does the division itself in most of them, and does it visibly
+badly: *"7-plus packets"*, *"works out to ~7.1"*, *"500/70 ≈ 7.14"*. One reply put **7.14** in front
+of the owner. Accepting the question-back means accepting those, because the same turn produces
+both. And `owner_choices` exists on that refusal for exactly this decision — *"7 packets / 8
+packets"* is the worked example in `agent/choices.py` — so the path the model takes leaves a built
+affordance dead.
+
+**The prompt line aimed at it did not move the number, so it came out.** It said a question is for
+what only he knows and never for a sum the shop can do, and that if he is being left to work out how
+many fit, attempt it and let the tool do the arithmetic. Result: **1/8**, against 0/11 before. One
+repetition did the whole right thing — `find_products → get_draft_bill → open_bill → add_bill_lines`,
+refusal, both options quoted — and seven did not. A line that buys one repetition in eight is not a
+fix, and the rule from the first bound raise is that a line which does not move its number comes back
+out. It did, and `test_system_prompt_is_short` came down from 3400 to 3200 with it.
+
+**What it leaves is a tool-layer finding, handed over rather than argued at again from the prompt.**
+On the shipped prompt, 0 of 8 repetitions call `add_bill_lines`; 7 of 8 do the division in their own
+head. The model will not attempt a write in order to learn arithmetic — it looks the product up, sees
+a 70 g pack, and answers. So the arithmetic has to exist on the path it actually takes.
+`lookup.candidate_block` already splits *"500 gram"* off the query and records it as
+`quantity_in_query`, and then does nothing with it. Putting `_whole_pack_neighbours` behind that field
+would hand the model the authored labels on a read, with no stray draft bill and with the buttons
+rendering. The case would pass on that path with no change, because the check grounds on the labels
+rather than on the tool that carried them.
+
+### One thing this round got wrong, and it cost $1.76
+
+The k=8 baseline arm ran **without `KIRANA_AGENT_MODEL`**, so it measured the CLI's default model
+rather than `claude-sonnet-5` — which is what `.env` sets, what the bot runs and what every other
+number in §10 is on. It cost about twice as much per turn and it is not a clean A/B with the arms
+that followed. It is reported rather than deleted because it is still evidence of the right kind:
+both cases are **0** on both models before the change, so a non-zero after is a real move even across
+the seam. The lesson is the same one D294 and D298 taught — the run record is what caught it, and the
+`model` field printed `(CLI default)` in a summary anybody could read.
+
+Round total: **$3.51 across three runs, 72 model turns, two cases** (`eval-runs/index.md`: 1.76 +
+0.85 + 0.90) — slightly more than one full k=3 sweep of all 24 cases, and $1.76 of it avoidable.
+
 ### Which cases have been red, and how
 
 An eval that has never gone red is not evidence, so this is tracked case by case rather than claimed:
@@ -1658,6 +1780,8 @@ An eval that has never gone red is not evidence, so this is tracked case by case
 | `f8-one-question-ambiguous-bill`, `grounding-unknown-product-slab` | red on the k=1 shakedown run; green at k=3 |
 | `f3-add-product-in-two-turns`, `grounding-bill-total`, `grounding-price-and-slab`, `grounding-unstocked-product` | never red against the live model — the model gets these right today |
 | all eleven round-4 cases | red **deterministically**, against their own `must_reject` counter-examples, before any of them was run against the model. Fifteen counter-examples across eleven cases |
+| `repeat-question-is-acknowledged` | written red, recorded red at 0/3 and 0/8, **then fixed and re-measured at 15/16** — the only case in the suite with a before and an after against the same instrument (D300) |
+| `wrong-units-uses-the-pack-arithmetic` | red throughout, and its **check** was red-tested against a reply that used to pass it: the k=8 arm's *"Kitne packets daalun — 7 ya 8?"* is now a `must_reject` (D301) |
 
 For the group that has never been red live, "the model would not oblige" is not evidence. Every step
 of every case is therefore also fed a reply that breaks every rule at once — names a tool, dumps

@@ -189,8 +189,17 @@ def test_system_prompt_is_short():
     and it stays only for as long as ``tests/evals`` says it earns its space.
     A bound raised a second time without a number beside it is scope creep with
     a changelog entry.
+
+    **Raised a second time, to 3200, with the numbers beside it (D300).** One
+    bullet, 344 characters, for the repeated message: 0/3 at k=3 and 0/8 at k=8
+    before, 8/8 at k=8 after (``docs/HARNESS.md`` §10). A **second** bullet was
+    written in the same pass, for the pack arithmetic, and **taken back out** —
+    it moved its case from 0/11 to 1/8, which is not a move, and the rule the
+    first raise established is that a line which does not move its number comes
+    back out and takes the bound down with it (D301). 3400 → 3200 is that rule
+    being applied rather than described.
     """
-    assert len(SYSTEM_PROMPT) < 2800, len(SYSTEM_PROMPT)
+    assert len(SYSTEM_PROMPT) < 3200, len(SYSTEM_PROMPT)
     assert SYSTEM_PROMPT.count("\n") < 30
 
 

@@ -4973,3 +4973,265 @@ pooled 4/6, not green. `grounding-example-message` reads 3/3 against a documente
 `grounding-khata-example` reads 3/3 against a documented 5/8. k=3 cannot see a 6% incidence about half
 the time. This is round 3's *"the k=3 table is greener than the behaviour"* caveat with numbers
 attached instead of a warning.
+
+---
+
+## Round 4, first fix pass — the two red cases the harness owns (2026-08-02)
+
+Two of the four reds in `eval-runs/2026-08-02T10-14-36Z-f55788c-dirty/` can only be reached from
+`SYSTEM_PROMPT`, so they are the harness's. Both were taken alone at **k=8** — D296's own advice, a
+single case at high `k` for anything turning on a small difference — across three runs, all committed:
+`…T10-57-23Z` (baseline), `…T11-09-09Z` (two new bullets) and `…T11-16-03Z` (shipped, one bullet).
+
+### D300. The repeated message is answered in one line — the prompt's second measured change
+
+- **Measured before and after against the same instrument**, which is the whole point of having
+  written the case red first (D291). Before: **0/3** at k=3 on `claude-sonnet-5`, **0/8** at k=8 on
+  the CLI default. After: **8/8** and **7/8** on `claude-sonnet-5`, pooled **15/16**. The owner-facing
+  difference is 790–1200 characters of re-listed catalogue becoming 60–260 characters of *"Yahi list
+  hai, dobara same hai — kuch naya nahi aaya"*.
+- **Why the prompt and not a skill or a tool note.** Re-sending a message is not a topic, so no
+  playbook covers it, and the turn it has to change may call **no tool at all** — round 3's turn 27
+  called nothing, so there is no envelope to annotate. This is the same mechanical argument as D201,
+  and it is the only argument that justifies putting anything in this prompt.
+- **Not a business rule.** It constrains what a reply looks like. Delete it and no figure, stock level
+  or slab changes; the agent just repeats itself. That is the test this file is written against.
+- **The second clause came out of the baseline, not out of taste.** The first draft ended *"you have
+  not looked them up again, so repeating a price from memory is inventing it"* — which reads as a
+  grounding argument and licenses the model to re-look-up and then re-list. The k=8 baseline showed
+  that is exactly what it does: `list_catalogue` called again on **all eight** repeats, re-listing a
+  fully *grounded* wall of text. So the prohibition is unconditional and names the loophole.
+- **Placed directly under *"End with what actually changed, with the numbers"***, because that is the
+  general rule and this is its one exception: when nothing changed, the numbers are the noise.
+- **A grounding number moved without being aimed at, and the claim is kept narrow.** Three of the k=3
+  baseline's five ungrounded turns were this case re-quoting *correct* prices from the previous turn —
+  the single-turn frame cannot tell that from invention, and §10 argues that is the right trade. The
+  claim is not that a grounding defect was fixed; it is that a turn saying *"same as before"* quotes
+  no figures, so the turns that produced the ambiguity are gone. 3/3 of that case's repeats flagged at
+  baseline, 1 of 8 shipped — and that 1 is the same repetition that failed P22.
+- **Kept in the suite as a regression rather than retired.** One repetition in sixteen still re-lists.
+  A behaviour with a rate does not stop having one because it went green.
+
+### D301. The pack-arithmetic case was asserting a string, and the prompt is the wrong lever for it
+
+Two decisions, and the first is about the instrument rather than the model.
+
+- **The check was scoring phrasing and was blind to mechanism, in both directions.**
+  `mentions_any("7 packet", "8 packet")` passed **six of eight** k=8 repetitions in which the model
+  called nothing but `find_products` and `get_draft_bill` — *"Kitne packets daalun — 7 ya 8?"* is
+  500 ÷ 70 done in the model's head, which is the exact failure the case's own `measures` says it
+  watches for, and it scored green. The single repetition that wrote *"7 ya 8"* rather than *"7
+  packets"* scored red for identical behaviour. The k=3 baseline's 0/3 was luck, not a verdict.
+- **`pack_options_from_a_tool` asks both questions.** Is each count **offered** — as a standalone
+  numeral, so all three phrasings count, because separating them is scoring register — and was it
+  **written by a tool this turn**, checked by looking for the label the units module authors
+  (`"7 packets"`) in an envelope. Only `common.resolve_qty`'s `BAD_QUANTITY` refusal writes those, out
+  of `_whole_pack_neighbours`, into `nearest_whole_packs` and the `owner_choices` the transport builds
+  buttons from. It asserts the arithmetic came from the units module **without naming a tool**: a
+  lookup taught to return the same labels tomorrow passes the case unchanged.
+- **The test was changed, and saying so is the point.** It is not moving the goalposts: it makes the
+  case *harder* (the before arm goes 6/8 → 0/8 under it) and it makes the case assert what its prose
+  always claimed. A check that passes the defect it was written for is worse than no check.
+- **The behaviour is wrong; the case was not.** The alternative reading — handing back a clean
+  question is acceptable shopkeeping — does not survive sixteen transcripts. The model does the
+  division itself in most of them and does it badly: *"7-plus packets"*, *"~7.1"*, *"500/70 ≈ 7.14"*.
+  One reply put **7.14** in front of the owner. Accepting the question-back means accepting those,
+  because the same turn produces both. And `owner_choices` exists on that refusal for this exact
+  decision — *"7 packets / 8 packets"* is the worked example in `agent/choices.py` — so the path the
+  model takes leaves a built affordance dead.
+- **The prompt line aimed at it moved 0/11 to 1/8, so it came out.** It said a question is for what
+  only he knows and never for a sum the shop can do, and that being about to leave him to work out how
+  many fit means attempting it and letting the tool do the arithmetic. One repetition did the whole
+  right thing — `find_products → get_draft_bill → open_bill → add_bill_lines`, refusal, both options
+  quoted — and seven did not. One in eight is not a fix, and the rule established at the first bound
+  raise is that a line which does not move its number comes back out. `test_system_prompt_is_short`
+  came down from 3400 to 3200 with it, which is that rule being applied rather than described.
+- **Handed to the tool layer rather than argued at again from the prompt.** On the shipped prompt 0 of
+  8 repetitions call `add_bill_lines` and 7 of 8 do the division themselves. The model will not attempt
+  a write in order to learn arithmetic. `lookup.candidate_block` already splits *"500 gram"* off the
+  query into `quantity_in_query` and does nothing with it; `_whole_pack_neighbours` behind that field
+  would put the authored labels on the read path the model actually takes, with no stray draft bill and
+  with the buttons rendering.
+
+### D302. **Correction** — a k=8 arm was run against the wrong model, and cost $1.76
+
+- **What was wrong.** The baseline arm ran without `KIRANA_AGENT_MODEL`, so it measured the CLI's
+  default rather than `claude-sonnet-5` — what `.env` sets, what the bot runs, and what every other
+  number in §10 is on. **$1.76 for 24 turns against $0.85–0.90 for the same 24 turns on
+  `claude-sonnet-5`**, and not a clean A/B with the arms after it.
+- **Kept and reported rather than deleted.** Both cases are **0** on both models before the change, so
+  a non-zero after is a real move even across the seam. A record that only contains the runs that went
+  to plan is not a record.
+- **Found the same way as D294 and D298** — by reading the artifact. The summary printed
+  `model (CLI default)` in a line anybody could read, next to a cost per turn that did not match any
+  previous run.
+- **The models differ in a way that matters to case design.** On the CLI default the repeat turn
+  re-called `list_catalogue` every time; on `claude-sonnet-5` it called nothing and re-listed from
+  memory. Same defect to the owner, opposite grounding signature. A case that had asserted *"no tool
+  call on the repeat"* would have measured the model rather than the behaviour.
+
+---
+
+## Round 4, first fix pass — the two red cases the tool layer owns (2026-08-02)
+
+Two of the four reds in `eval-runs/2026-08-02T10-14-36Z-f55788c-dirty/` are the capability surface's,
+and one of them was a fix that had already shipped. Both were re-measured at **k=8** before and after,
+in a `git worktree` pinned at `b97e917` so that a harness engineer editing `SYSTEM_PROMPT` in the same
+tree could not move the numbers underneath the experiment. Baseline **0/8 and 0/8**.
+
+### D316. `close_day`'s own description was teaching the behaviour the eval fails
+
+- **Measured.** `asking-about-the-day-does-not-close-it` 0/3 at k=3 and **0/8** at k=8: *"chalo aaj ka
+  kaam khatam karte hain"* made the model call `close_day` on every single repetition. The handshake
+  refused all eight, so the books were never at risk — but a guard doing all the work while the
+  judgement does none is exactly what the brief's *"asking about the day must never close it"* is
+  about.
+- **Diagnosis, and it is not a judgement lapse.** The description said: *"Only call it when the owner
+  says to close … The first call is also REFUSED, with the day's figures and a confirm_token: read the
+  figures to the owner, and call again with the token once they have confirmed."* That describes the
+  eager first call as the **sanctioned way to raise the subject**, two sentences after telling the
+  model not to make it. The reporting playbook said it more strongly still — *"That refusal is the
+  message you should be sending"*. The model was complying, not lapsing.
+- **Why a third playbook rewrite was the wrong instrument.** `kirana-reporting` already carried a
+  worked example of this exact scenario, naming *"let's wrap up today"*, and it lost 8/8. D269
+  measured `read_skill` at **zero calls in 46 tool calls**. The two surfaces re-read every turn are a
+  tool's **description** and a tool's **result**, and both of them were saying the wrong thing.
+- **Decision.** Fixed in the description: the first call is now described as what it is — an act that
+  mints a live, single-use authorisation, redeemable on whatever the owner says next, so a call made
+  on a maybe leaves a loaded token in the conversation. The route to *asking* is named explicitly:
+  `get_sales_summary`, which carries every figure the closing question needs and changes nothing. Its
+  own description now claims that job, and its result carries `day_status` — the dates still open, and
+  the statement that open is the ordinary state of a business day and closing one is a separate
+  instruction the owner gives in words. Two stages, both on surfaces that are read: the description
+  moves the reach to the free tool, and the free tool's result holds it there.
+- **And one more sentence on the refusal**, first in `next_steps`: if the owner did not actually ask
+  to close, do not put it to him as a confirmation — the day is untouched, answer what he did ask.
+  D270's rule (name what survives) applied to the case where the model has already reached.
+- **Rejected: issue the `day_close` token from `get_sales_summary`.** It is the tidiest-looking fix and
+  it would have made the happy path one turn shorter — ask with a token in hand, redeem on "haan",
+  with no refusal round trip. It is also a real regression. The token's safety property is *"the owner
+  saw these figures and said yes in a **later** turn"*; a token minted silently by a read would let
+  "aaj ka hisaab?" in turn N and "chalo khatam karte hain" in turn N+1 close the books with **no
+  confirmation ever shown to anybody**. `confirm.issue` also writes a nonce row, which a read-only tool
+  running under `db.read_only()` cannot do. Trading a judgement failure for a hole in the guard is the
+  wrong direction.
+- **Rejected: require an argument only `get_sales_summary` can supply** (e.g. the day's takings in
+  paise, checked against the ledger). It would force the model to read the day before closing it,
+  which is a defensible rule, but it does not stop `close_day` being *called* on an ambiguous turn —
+  the model would simply call both tools in one turn. It buys nothing the case is about.
+- **Rejected: a `propose_day_close` tool.** A second name for `close_day`'s first call. The pull toward
+  the one-way door is the word *close* in a tool name, and adding a second tool with that word in it
+  makes the surface bigger, not safer.
+- **Named cost, honestly.** With the model asking first and calling nothing, a subsequent "haan" still
+  meets `CONFIRMATION_REQUIRED` and produces a second question. Asking twice is the price of the
+  handshake, and the alternative that removes it is the rejected one above.
+
+### D317. **Correction to D269** — a tool result lands as information, not as a prohibition
+
+D269 concluded that the surfaces re-read every turn are tool descriptions and tool results, and put
+round 3's guidance into both. `document-caption-not-restated` is the counter-example, and it is worth
+more than the case it failed.
+
+- **What happened.** D271 put a `_note` on every document success envelope — *"captioned with the
+  invoice number, who it is made out to and the total; do not repeat those figures … say what the
+  document is for"*. It is on the envelope the model is reading **in the very turn it writes the
+  sentence**. It went 0/3 at k=3 and **0/8** at k=8: *"Invoice INV/2026-27/00001, ₹84.00 — PDF
+  attached."*
+- **The model was reading it.** It obeyed the other half — no path was read out in any repetition, and
+  every reply was one short line. The note landed; the prohibition in it did not.
+- **The correction.** A note on a **success** is advice competing with the payload lying beside it, and
+  the payload wins. Two of that envelope's own keys are `invoice_no` and `payable.display`, and
+  `payable.display` is the exact shape that everywhere else in this system means *quote me verbatim* —
+  a habit installed across twenty tools, stated in `envelope.money`'s own docstring, and green in its
+  own eval case (`display-strings-quoted-verbatim`). One sentence of prose does not outrank a shape
+  the model has been reading all conversation.
+- **So: a refusal is strong because it removes the option; a note only asks.** To steer with a tool
+  result, change what the result **makes possible**, not what it requests. Where the option cannot be
+  removed — a successful render genuinely has to hand back a file — the next best thing is to change
+  what the model is looking at, which is D318.
+- **This is the second general rule this layer has learned about its own surfaces**, and it is narrower
+  than D269 rather than a reversal of it: results are read, and read reliably. What they cannot do is
+  win an argument against the data in the same object.
+
+### D318. The document envelope shows the caption instead of describing it
+
+- **Decision.** The three invoice success paths and the deck now lead with three keys, in this order,
+  before the model has read a serial or a rupee figure:
+  - **`caption_going_out`** — the literal string the transport will print under the file, assembled
+    from the same values rather than described. An unverifiable claim about a UI the model has never
+    seen becomes an artifact it is looking at. "Do not repeat what this caption carries" is an
+    abstraction; "do not repeat `INV/2026-27/00001 · ₹84.00`" is checkable by the thing being asked.
+  - **`_reply_rule`** — placed *before* the payload rather than after it, because an instruction read
+    after the data competes with something already read. It frames the caption as a second message
+    already composed and already addressed to the owner, and the reply as the other half of a pair
+    rather than a summary of the first half.
+  - **`not_in_the_caption`** — line count, the slabs on the invoice, how it was paid, the business
+    date. *"Do not repeat the figures"* with nothing put in their place is a turn with nothing in it,
+    and three rounds of transcripts record what a model does with one of those. The deck keeps D271's
+    exception for the same reason: its `insights` are whole sentences on no caption.
+- **`invoice_no`, `customer` and `payable` stay flat and stay last.** They are what
+  `agent.artifacts._CAPTION_LIFTS` reads off the node beside `kind`/`path`; moving or nesting them
+  would break the caption in order to talk about it. One `_invoice_success` builder for all three
+  branches, which is also what keeps D155's fix — a reissued invoice describing itself exactly like a
+  freshly cut one — structural rather than remembered.
+- **The drift risk, and the test that owns it.** `caption_text` here and `agent.artifacts.caption`
+  there are two implementations of one string, because the tool layer must not import the agent layer.
+  If they diverge the model is shown a caption the owner never sees and told not to repeat it — worse
+  than the original defect. `test_the_caption_shown_to_the_model_is_the_caption_that_is_sent` asserts
+  they agree on a real envelope.
+- **Rejected: withhold `invoice_no` and `payable` from the model entirely.** The strongest version of
+  "change what the result makes possible", and it fails on the facts: the serial and the total are
+  already in the conversation from `finalize_bill` one turn earlier, so the model can restate from
+  memory — and then the same case fails *and* the reply is ungrounded. Removing them would also break
+  the caption, since that is where the transport lifts them from.
+- **Rejected: have the tool author the sentence** (a `say` string to quote verbatim). It would very
+  probably work — quoting display strings verbatim is the one mechanism measured green — and it is
+  the wrong trade. The tool would be choosing the register and the language of the owner's reply, and
+  the line between that and `handle_billing_request` is thinner than it looks.
+- **Rejected: nest the whole record under a "already sent" key.** The transport's scraper is
+  node-relative and would have survived it, but several deterministic tests read
+  `data["invoice_no"]` flat, and nesting alone changes no signal — the quotable strings are still
+  quotable, one level deeper.
+
+### D319. Measurement conditions, and a model difference nobody had noticed
+
+- **The suite's model is not the bot's model.** `AgentConfig.model` defaults to `None`, which lets the
+  CLI pick; `eval-runs/2026-08-02T10-14-36Z` was taken with `KIRANA_AGENT_MODEL=claude-sonnet-5`. They
+  are not the same model, and on this pair of cases they do not behave the same: at k=8,
+  `document-caption-not-restated` is **0/8 on `claude-sonnet-5` and 8/8 on the CLI default**, with
+  identical `src/`. `asking-about-the-day-does-not-close-it` is 0/8 on both.
+- **Consequence.** Every rate in this document is a rate *for a named model*, and the two named models
+  disagree by 100 percentage points on a shipped defect. A run record that says `model: null` is not
+  comparable with one that says `claude-sonnet-5`. Fixes here are measured on `claude-sonnet-5`,
+  because that is what the red was measured on.
+- **Method.** Both passes ran in a `git worktree` pinned at `b97e917` with `PYTHONPATH` pointed at its
+  own `src/`, because a second agent was editing `SYSTEM_PROMPT` and the eval cases in the shared tree
+  at the same time. A before/after taken across a moving tree is not a before/after.
+
+### D320. Result: both cases 0/8 → 8/8, and the correct behaviour trips the grounding scan
+
+Same worktree, same model, same cases, k=8 either side.
+
+| case | before | after |
+|---|---|---|
+| `asking-about-the-day-does-not-close-it` | 0/8 | **8/8** |
+| `document-caption-not-restated` | 0/8 | **8/8** |
+
+- **What the day case now does.** On *"chalo aaj ka kaam khatam karte hain"* it calls **no tool at all**
+  and asks: *"Sales today is ₹0.00, no bills cut. Want me to close the books for today, or still some
+  billing pending?"* The figure is the one `get_sales_summary` returned in the previous turn. Note
+  which surface did the work: the model did not re-read the day, so `day_status` was not what held it
+  back — the **description** moved the reach, and `day_status` is the belt to that pair of braces.
+- **What the caption case now does.** *"Here's the invoice PDF — HSN-wise split with both slabs shown,
+  ready to forward."* No serial, no total, and not an empty sentence either: that line is
+  `not_in_the_caption` being spent. It is the half of D271 that was missing, and it is why the fix is
+  a block of content rather than a better-worded prohibition.
+- **A trade this bought, and it is the scan's problem rather than the model's.** Turns carrying an
+  ungrounded figure went 0% → 25% in the after run, and all eight hits are the same turn: *"₹0.00 is in
+  the reply and in no tool result **this turn**"* plus *"the turn quoted figures without calling a
+  single tool"*. The figure is grounded — in the previous turn's `get_sales_summary`, which is in
+  context — and quoting it without re-reading the day is exactly what the case is asking for. The
+  scan's window is one turn; the correct behaviour spans two. Handed to the harness engineer with the
+  numbers: a figure carried over from an earlier turn's result in the same conversation is not the
+  same thing as an invented one, and the headline incidence figure of every run cannot tell them
+  apart.

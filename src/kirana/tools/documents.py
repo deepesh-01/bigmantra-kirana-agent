@@ -14,6 +14,14 @@ cheapest way to make it structural is to give the renderer no database at all.
 If a renderer is ever unavailable the tools still build and validate the payload
 and refuse with ``NOT_IMPLEMENTED`` carrying the payload's own summary, so the
 agent can read the real figures out instead of claiming a file was sent.
+
+A document tool's success envelope is also the only place that can say anything
+about the **sentence** that goes out with the file, because a caption and a
+reply are two bubbles composed by two different layers seconds apart. That is
+what ``_reply_rule``, ``caption_going_out`` and ``not_in_the_caption`` are for,
+and why they are the first three keys rather than a footnote. See D318 for what
+was wrong with the version of that instruction which merely described the
+caption instead of showing it.
 """
 
 from __future__ import annotations
@@ -35,34 +43,74 @@ from .schema import integer, obj, string
 __all__ = ["build_analysis_payload", "build_invoice_payload", "half_rate_str"]
 
 
-def _announce(carried: str) -> str:
-    """What to say about a file that is already captioned. Round 3, M2/P20.
+#: How the transport joins caption parts (``agent.artifacts.CAPTION_SEPARATOR``).
+#: Duplicated rather than imported because the tool layer must not depend on the
+#: agent layer; ``TestTheCaptionShownToTheModelIsTheCaptionSent`` asserts the two
+#: agree on a real envelope, so a drift is a red test rather than a lie told to
+#: the model in the one turn where it matters.
+CAPTION_SEPARATOR = " · "
 
-    The transport lifts the already-formatted strings out of these envelopes and
-    puts them under the document as its caption (``kirana.agent.artifacts``), so
-    the serial and the total reach the owner **on the file**. Round 2's defect
-    was a file arriving bare; round 3's is the sentence above it saying the same
-    thing again, 1.9 seconds earlier.
 
-    The guidance is a note on the result rather than a line in a playbook on
-    purpose: a playbook is read when the model chooses to read one, and across
-    39 live turns it chose to read none. A tool result is read in the turn it
-    matters, by the model that is about to write the sentence.
+def caption_text(*parts: Any) -> str | None:
+    """The caption the transport will build, assembled from the same strings.
 
-    It says what to do, not only what to avoid, because "do not repeat the
-    figures" on its own leaves nothing to say and the last three rounds are a
-    record of what a model does when a turn has nothing left in it.
+    Selects already-formatted strings and joins them. No formatting and no
+    arithmetic here either — for the same reason the transport does none: a
+    rupee figure reaches a caption because ``money()`` produced those exact
+    characters.
     """
-    return (f"The file goes out attached to your reply, captioned with {carried}. "
-            f"Do not repeat those figures in your sentence and do not read out a "
-            f"path — say what the document is for in one short line.")
+    kept = [p.strip() for p in parts if isinstance(p, str) and p.strip()]
+    return CAPTION_SEPARATOR.join(kept) if kept else None
 
 
-#: The invoice caption is serial, customer and total; the deck's is the period
-#: and the sales figure for it. Named here so the sentence stays true if the
-#: transport's caption order changes — it is the same list, in the same order.
-_INVOICE_NOTE = _announce("the invoice number, who it is made out to and the total")
-_DECK_NOTE = _announce("the period it covers and the total sales in it")
+def _reply_rule(caption: str | None, *, spend_it_on: str) -> str:
+    """What the sentence above a captioned file is for. Round 4, D318.
+
+    Round 3's fix (D271) was a ``_note`` describing what the caption *carries* —
+    "captioned with the invoice number, who it is made out to and the total; do
+    not repeat those figures". The eval case says it did not hold: the model
+    read the note, obeyed the half of it about paths, and wrote the serial and
+    the total anyway.
+
+    The diagnosis is not that the note was worded badly. It is that a note on a
+    **success** is advice competing with the payload lying beside it, and the
+    payload wins. Two of this envelope's own keys are ``invoice_no`` and
+    ``payable.display``, and ``payable.display`` is the exact shape that
+    everywhere else in this system means *quote me verbatim* — a habit installed
+    across twenty tools and measured green in its own eval case. One sentence of
+    prose does not outrank it. That is the correction to D269: a tool result
+    lands reliably as **information**; it does not land reliably as a
+    prohibition on using the information next to it. A refusal works because it
+    removes the option. A note only asks.
+
+    So this stops describing the caption and shows it. The model is handed the
+    literal string that goes out under the file, framed as what it is — a second
+    message already composed and already addressed to the owner — and told the
+    sentence is the other half of a pair, not a summary of the first half. An
+    unverifiable claim about a UI it has never seen becomes a concrete artifact
+    it is looking at.
+
+    It also stops leaving the turn empty. "Do not repeat the figures" with
+    nothing put in their place is a turn with nothing in it, and three rounds of
+    transcripts record what a model does with one of those. The envelope now
+    carries ``not_in_the_caption`` — what is inside the document — and this
+    sentence points at it.
+    """
+    if not caption:
+        return ("No caption could be built for this file, so it arrives with nothing "
+                "on it but a filename. Your sentence is the only thing naming it: say "
+                "what it is and what it covers. Never read out a path.")
+    return (
+        "Before you write anything: the string in `caption_going_out` is not data for "
+        "you to quote. It is a second message, already written, that Telegram prints "
+        "under this file in the owner's chat — he will read those exact characters "
+        "whatever you say. Your sentence is the other half of the pair, so it must not "
+        "contain any part of that line: not the serial, not the amount, not the name. "
+        "Repeating it puts the same words on his screen twice, seconds apart, and that "
+        "is the defect this field exists to stop. Spend the sentence on what the "
+        f"caption cannot carry — {spend_it_on} — or on what he does with the file "
+        "next. Never read out a path."
+    )
 
 
 def half_rate_str(bp: int) -> str:
@@ -431,7 +479,11 @@ def _record(conn: sqlite3.Connection, kind: str, path: Path, *, bill_id: int | N
         "Produce the GST tax invoice PDF for a finalized bill and return the file for "
         "sending. Refused for a draft — a draft has no invoice number and no legal "
         "total. Calling it twice returns the file that already exists, under the same "
-        "invoice number."
+        "invoice number.\n"
+        "The file is attached to your reply and Telegram prints a caption under it. "
+        "The result hands you that caption already written, so your sentence is a "
+        "second bubble beside it, not a summary of it — read `_reply_rule` before "
+        "writing a word."
     ),
     schema=obj(
         {
@@ -489,22 +541,16 @@ def create_invoice_pdf(ctx: ToolContext, conn: sqlite3.Connection, *,
         " ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
     forced = str(regenerate).lower() in ("true", "1", "yes")
     if existing is not None and not forced and Path(existing["path"]).exists():
-        return ok(tool, {
+        # `payable` and `customer` were once missing on *this* branch only, and
+        # this is the branch "send me that bill again" takes, so a reissued
+        # invoice arrived captioned with a serial and nothing else while a
+        # freshly cut one carried the total. `_invoice_success` is what makes
+        # that unrepeatable rather than merely fixed.
+        return ok(tool, _invoice_success(conn, row, {
             "artifact_id": existing["id"], "kind": "invoice_pdf",
             "path": existing["path"], "sha256": existing["sha256"],
-            "bytes": existing["bytes"], "invoice_no": row["invoice_no"],
-            # `payable` and `customer` were missing on *this* branch only, and
-            # this is the branch "send me that bill again" takes. The transport
-            # builds its document caption by lifting sibling keys off the
-            # envelope, so a reissued invoice arrived captioned with a serial and
-            # nothing else while a freshly cut one carried the total. All three
-            # success paths of this tool now describe the same document the same
-            # way — a caption should not depend on which branch produced it.
-            "payable": money(row["total_payable_paise"]),
-            "customer": _customer_label(row),
-            "reused_existing": True,
-            "_note": _INVOICE_NOTE,
-        })
+            "bytes": existing["bytes"],
+        }, reused_existing=True))
 
     payload = build_invoice_payload(ctx, conn, row)
     out_dir = Path(ctx.artifacts_dir)
@@ -539,10 +585,69 @@ def create_invoice_pdf(ctx: ToolContext, conn: sqlite3.Connection, *,
 
     record = _record(conn, "invoice_pdf", out_path, bill_id=row["id"], period=None,
                      key=f"invoice_pdf:{row['invoice_no']}")
-    return ok(tool, {**record, "invoice_no": row["invoice_no"],
-                     "payable": money(row["total_payable_paise"]),
-                     "customer": _customer_label(row),
-                     "_note": _INVOICE_NOTE})
+    return ok(tool, _invoice_success(conn, row, record))
+
+
+def _not_in_the_caption(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    """What the document holds that its caption cannot.
+
+    The caption is an identifier — serial, name, total. This is content: how
+    many lines, which slabs appear, how it was paid, which business day it
+    belongs to. It exists so that the sentence above the file has somewhere to
+    go that is not the caption's own words, which is the half of D271 that was
+    missing. Every value is read off the invoice as issued, so anything the
+    model says out of this block is as grounded as anything else it quotes.
+    """
+    bill_id = row["id"]
+    lines = conn.execute(
+        "SELECT COUNT(*) AS c FROM bill_items WHERE bill_id=?", (bill_id,)
+    ).fetchone()["c"]
+    slabs = [bp_to_percent_str(r["gst_rate_bp"]) for r in conn.execute(
+        "SELECT DISTINCT gst_rate_bp FROM bill_items WHERE bill_id=?"
+        " ORDER BY gst_rate_bp", (bill_id,)).fetchall()]
+    paid = [r["mode"] for r in conn.execute(
+        "SELECT DISTINCT mode FROM payments WHERE bill_id=? ORDER BY mode",
+        (bill_id,)).fetchall()]
+    return {
+        "line_count": lines,
+        "gst_slabs_on_it": slabs,
+        "paid_by": paid,
+        "business_date": row["business_date"],
+        "the_document_shows": ("each line with its HSN code and its CGST and SGST "
+                               "split out separately, an HSN-wise tax summary, and "
+                               "the amount in words"),
+    }
+
+
+def _invoice_success(conn: sqlite3.Connection, row: sqlite3.Row,
+                     record: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    """The one success shape all three invoice branches return.
+
+    Key order is deliberate and is the second half of D318. The reply rule and
+    the caption it is about come **first**, before the model has read a serial
+    or a rupee figure, because an instruction placed after the payload is an
+    instruction competing with something already read. ``invoice_no``,
+    ``customer`` and ``payable`` stay flat and stay last: they are what
+    ``agent.artifacts`` lifts to build the caption, and moving them would break
+    the caption in order to talk about it.
+
+    One shape for all three branches for the reason the branches were wrong
+    before — a reissued invoice used to describe itself differently from a
+    freshly cut one, and a caption should not depend on which branch ran.
+    """
+    caption = caption_text(row["invoice_no"], _customer_label(row),
+                           money(row["total_payable_paise"])["display"])
+    return {
+        "caption_going_out": caption,
+        "_reply_rule": _reply_rule(
+            caption, spend_it_on="`not_in_the_caption` is what the document holds"),
+        "not_in_the_caption": _not_in_the_caption(conn, row),
+        **record,
+        "invoice_no": row["invoice_no"],
+        "customer": _customer_label(row),
+        "payable": money(row["total_payable_paise"]),
+        **extra,
+    }
 
 
 def _customer_label(row: sqlite3.Row) -> str | None:
@@ -611,15 +716,11 @@ def _accept_rebuild(tool: str, conn: sqlite3.Connection, row: sqlite3.Row,
     rebuilt.replace(out_path)
     conn.execute("UPDATE artifacts SET path=?, bytes=? WHERE id=?",
                  (str(out_path), out_path.stat().st_size, existing["id"]))
-    return ok(tool, {
+    return ok(tool, _invoice_success(conn, row, {
         "artifact_id": existing["id"], "kind": "invoice_pdf",
         "path": str(out_path), "sha256": digest,
-        "bytes": out_path.stat().st_size, "invoice_no": row["invoice_no"],
-        "payable": money(row["total_payable_paise"]),
-        "customer": _customer_label(row),
-        "regenerated": True, "unchanged": True,
-        "_note": _INVOICE_NOTE,
-    })
+        "bytes": out_path.stat().st_size,
+    }, regenerated=True, unchanged=True))
 
 
 @register(
@@ -631,7 +732,11 @@ def _accept_rebuild(tool: str, conn: sqlite3.Connection, row: sqlite3.Row,
     description=(
         "Build the PPTX business-analysis deck: sales trend, top items, GST collected, "
         "tender mix, stock health and khata exposure, with real charts. Defaults to the "
-        "last 7 days, ending today."
+        "last 7 days, ending today.\n"
+        "The file is attached to your reply and Telegram prints a caption under it. The "
+        "result hands you that caption already written, so your sentence is a second "
+        "bubble beside it, not a summary of it — read `_reply_rule` before writing a "
+        "word."
     ),
     schema=obj(
         {
@@ -677,9 +782,22 @@ def create_analysis_deck(ctx: ToolContext, conn: sqlite3.Connection, *,
 
     record = _record(conn, "analysis_pptx", out_path, bill_id=None,
                      period=(start, end), key=f"analysis:{start}:{end}")
-    return ok(tool, {**record, "period": payload["period"],
-                     "headline": payload["headline"], "insights": payload["insights"],
-                     "_note": _DECK_NOTE})
+    # The deck's caption is the period and the sales figure in it. Its exception
+    # (D271) survives: `insights` are sentences that are *not* on the caption, so
+    # quoting one gives the owner the answer without opening the file.
+    caption = caption_text(payload["period"].get("label"),
+                           payload["headline"].get("total_sales_display"))
+    return ok(tool, {
+        "caption_going_out": caption,
+        "_reply_rule": _reply_rule(
+            caption,
+            spend_it_on=("`insights` below are whole sentences that are on no caption, "
+                         "and one of them is the best thing this turn can say")),
+        **record,
+        "period": payload["period"],
+        "headline": payload["headline"],
+        "insights": payload["insights"],
+    })
 
 
 @register(
