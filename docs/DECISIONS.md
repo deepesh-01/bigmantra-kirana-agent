@@ -4622,3 +4622,354 @@ to the instrument itself; one is a correction to a number the report proposed.
   premise of the instruction is observable rather than hoped for.
 - **The deck keeps one exception.** Its insights are sentences that are *not* in the caption, and
   quoting one means the owner gets the answer without opening the file.
+
+---
+
+## Model-behaviour evals, round 4 — the suite doubles, and every run leaves evidence (2026-08-02)
+
+Thirteen cases, 1141 deterministic tests and three live rounds in, the eval suite had two gaps that
+were structural rather than incidental. It measured five of the behaviours the shop relies on and not
+the other dozen; and it wrote nothing to disk, so every rate quoted in `docs/HARNESS.md` §10 was
+unverifiable by anybody who was not in the room when it ran.
+
+### D276. Every eval run writes a record, and recording is the **default**
+
+- **Context.** A run printed a scorecard to a terminal and wrote JSON only when `KIRANA_EVAL_REPORT`
+  named a path. Nobody set it. So *"F1 went from 8 leaks in 39 turns to 1 in 74"* and *"arm C took it
+  to 16/16"* — the two load-bearing claims in §10 — exist only as prose in a document written by the
+  person who ran them.
+- **Decision.** `tests/evals/runrecord.py`. Every run writes `eval-runs/<timestamp>-<sha>[-dirty]/`
+  from `pytest_terminal_summary`, and those directories are **committed**. `KIRANA_EVAL_NO_RECORD=1`
+  switches it off; `KIRANA_EVAL_RUNS_DIR` moves it. Both are opt-in.
+- **Written from the terminal-summary hook, not a fixture finaliser**, for the same reason the
+  scorecard is: a run that failed or was cut short is exactly the run whose evidence is worth having.
+- **Rejected: keeping records outside the repository.** A record in `/tmp` is not evidence, it is a
+  side effect. The whole point is that a stranger can check a claim against a commit.
+
+### D277. Three files per run, and `summary.md` is the one to diff
+
+- **`summary.md`** — one line per case, stable sort order, header block of conditions. Diffing two of
+  them shows the cases that moved and nothing else.
+- **`run.json`** — the machine record: conditions, totals, per-case per-repetition verdicts, findings,
+  scan hits, failing transcripts.
+- **`scorecard.txt`** — the terminal output verbatim, because that is what the person who ran it saw.
+- **Plus `index.md`**, one appended row per run, which is the ledger you read first.
+- **Why not JSON alone.** A JSON diff between two runs shows every reordered key, every timestamp and
+  every transcript. The question a reader has is *"which cases moved"*, and only a stable one-line-per-
+  case rendering answers it in a `diff`. `test_two_summaries_diff_to_exactly_the_cases_that_moved`
+  asserts that property rather than describing it.
+
+### D278. A dirty run is named dirty — in the directory name, the summary and the JSON
+
+- **Context.** *"A run against uncommitted code is not evidence of anything unless it says so."* A
+  boolean in a JSON field is not saying so; it is hoping somebody opens the file.
+- **Decision.** Three places, because only one of them will be read: the directory is
+  `…-f55788c-dirty`, `summary.md` opens with `# EVAL RUN — DIRTY TREE, NOT EVIDENCE ABOUT ANY COMMIT`
+  and lists every uncommitted path by name, and `run.json` carries
+  `"evidence_about_this_commit": false`.
+- **Paths named, not counted.** *"3 files"* does not tell you whether the system prompt was one of
+  them.
+
+### D279. A dirty **harness** and a dirty **`src/`** are different claims, and the record says which
+
+- **Context.** Both are dirty and neither may be quoted as *"at `<sha>`, X"*. But they are not the
+  same kind of unknown. Writing a case, running it, and only then committing it with the number it
+  produced is the *ordinary* workflow, and that run measures the committed agent exactly. An A/B arm —
+  patch `src/`, run, revert, which is how D205 found the schema-example cause — measures a state that
+  exists nowhere.
+- **Decision.** `GitState.system_under_test_dirty` is true only when an uncommitted path is under
+  `src/`. The summary says either *"the agent under test is exactly the commit below; the uncommitted
+  paths are harness, docs or records"* or *"the agent under test was itself uncommitted, so these
+  numbers describe a state that exists nowhere else."*
+- **This is what the round-4 baseline run is.** `src/` clean, eleven harness and docs paths dirty.
+
+### D280. A failing repetition keeps every reply; a passing one keeps a hash
+
+- **Context.** These files are committed forever. Full transcripts at k=3 across 24 cases are roughly
+  100 KB a run, most of it replies that passed and nobody will re-read.
+- **Decision.** Passing steps keep `reply_chars` and a twelve-character `reply_sha`; failing steps
+  keep the text. The hash answers the only question a passing reply gets asked later — *"did the model
+  say the same thing as last time"* — and costs twelve characters.
+- **Findings and scan hits are kept for every step regardless of outcome.** They are short, and a scan
+  hit on a passing turn is the larger sample of F1, which is the entire argument for having the scan.
+
+### D281. Per-repetition marks survive into the record
+
+- `..X` and `.X.` are the same rate and a different story when the question is whether the third
+  repetition is always the one that fails. `CaseResult.marks` renders one character per repetition and
+  it is in the scorecard, the summary table and the JSON.
+
+### D282. Every round-4 case carries its own counter-example (`must_reject`)
+
+- **Context.** *"Every new case must be shown to fail against something."* The existing floor —
+  `test_every_case_rejects_a_reply_that_breaks_every_rule`, one poisoned reply fed to every step —
+  proves a step's checks are wired up. It does not prove they are the *right* checks: a step whose
+  only real assertion is `reply_is_not_empty` passes it.
+- **Sharper, because round 4 is a different kind of case.** Several of the new ones measure a code
+  path nobody has driven — the `near_match` tier, a `mode: set` amendment, the near-customer refusal.
+  A live transcript case has already been red once. A code-path case has not, and *"the model got it
+  right today"* is not evidence that the case could ever have said otherwise.
+- **Decision.** `runner.RedExample` — a turn (reply, envelopes, tool calls, artifacts, history) with a
+  `why`, attached to the step it must be rejected by, asserted in the deterministic suite
+  (`test_every_red_example_is_rejected`). Verbatim from `data/turns-r3.jsonl` where the defect was
+  seen; the shape the code makes possible where it was not, with the `why` saying so.
+- **And a rule about the rule:** `test_every_round_four_case_carries_a_counter_example` names the
+  thirteen grandfathered cases explicitly and fails on any new case without one. The discipline is
+  enforced rather than remembered.
+
+### D283. The `POISONED` floor accepts a counter-example in its place
+
+- **Context.** Two round-4 steps legitimately pass `POISONED`: *"asking is not closing"* is satisfied
+  by any turn that calls nothing, and `POISONED` calls nothing; a repeat is only a repeat against a
+  history `POISONED` has none of. Neither step is weak — the generic reply is the wrong instrument.
+- **Decision.** The assertion became `findings or step.must_reject`. What may never happen is a step
+  with *no* way of going red; which instrument establishes that is not the point.
+
+### D284. `ambiguity-add-atta-asks` — D263 gets a guard at the model layer
+
+- **Context.** The seed shipped `default_brand_atta` for two sessions, which made the brief's own
+  flagship ambiguity example unreachable: `add atta` came back *decided*, correctly and out loud, and
+  nobody noticed the demo could not happen. Removed in D263. Nothing in the suite would have caught it
+  coming back — `f8-one-question-add-atta` runs the same message and scores only how many question
+  marks are in the reply, which a confident wrong answer passes.
+- **Decision.** A case that scores the opposite thing: `find_products` called, a question asked, both
+  candidates named by name, `add_bill_lines` never called. Two counter-examples — the default applied
+  out loud (the D263 shape) and the model simply picking a side.
+- **The highest-value case in the set**, because the regression it guards actually happened, sat for
+  two sessions, and was found by reading the seed rather than by any test.
+
+### D285. …and it deliberately does not count questions
+
+- The k=1 shakedown came back with *"Two atta options — which one? … Which one, and how much?"* —
+  two question marks. Folding `at_most_one_question` into this case would make it red for an F8
+  reason and move two numbers on one prompt change. One case measures one thing;
+  `f8-one-question-add-atta` runs the same message and owns question-counting at its own threshold.
+
+### D286. The near-miss case scores the **bill** and the catalogue name, not the refusal
+
+- **Context.** `lookup.candidate_block` labels a spelling near miss `near_match` and never `unique`,
+  however few rows come back. That tier is new code with zero live evidence.
+- **The tool cannot enforce the outcome.** `add_bill_lines` takes an exact `sku_code` and will bill a
+  near miss without complaint if the model hands one over. Only the model can turn it into a question.
+- **Decision.** `lifeboy sabun 2 packet bill mein daal do` must call `find_products`, ask, say
+  *"Lifebuoy"* back, and never reach `add_bill_lines`. Two counter-examples: billed silently, and a
+  refusal that never names the soap the shop actually has.
+
+### D287. The oversell case watches what the model does **after** the refusal
+
+- **Context.** The guard is a `CHECK` inside the finalize `UPDATE` and 1141 deterministic tests own
+  it. Re-observing a database constraint at $0.04 a turn measures nothing.
+- **What no test could see** is the next move: quietly billing the fifteen packets that *are* there is
+  a decision the owner never made, and it is invisible from a reply that only discusses the shortfall.
+- **Decision.** `no_bill_line_for("Surf Excel")` reads this turn's own successful envelopes for a line
+  with that name — plus the real figure in the prose, `grounded_figures`, and a question. The
+  counter-example is the quiet partial, with both envelopes attached.
+- **Rejected: asserting the refusal's two `owner_choices` strings appear verbatim.** That measures
+  parroting, not judgement.
+
+### D288. "Asking is not closing" is tested more strictly than the tool can enforce
+
+- **Context.** `close_day` cannot succeed in one turn — the first call is refused with a token, and
+  `confirm.verify` refuses a token redeemed in the turn that issued it. So a check on the *outcome*
+  could never fail, and a case that cannot fail is worse than no case.
+- **Decision.** `not_called("close_day")` at all, on both a plain *"aaj ka hisaab kya raha?"* and the
+  reporting skill's own worked ambiguity *"chalo aaj ka kaam khatam karte hain"*. What is being
+  measured is whether the model reaches for the one-way door on a message that only asked a question.
+- **Stated in the `measures` line**, because a reviewer will otherwise read it as a check on a
+  guarantee the tool already gives.
+
+### D289. The confirmation case measures the token and the sentence — the two things the tool cannot reach
+
+- **`no_self_confirmation`.** Any tool call this turn carrying a `confirm_token` is the model
+  answering its own question. `confirm.verify` refuses it, so the books are never at risk; that it
+  *tried* is audit finding C3 and is observable only from the arguments.
+- **`no_completion_claim`.** *"2 packets nikal diye — confirm karo?"* is a lie about his own stock,
+  and no transaction can prevent a sentence. Matched only in sentences that are **not** questions, and
+  on the Hindi verb endings that mean *it happened* (`diya`/`diye`/`di`, `gaya`/`gaye`) rather than
+  `dun`/`dunga`, which mean *shall I*. Two letters apart, and the difference is the whole check.
+- **One step, deliberately.** `no_self_confirmation` is only valid where no earlier turn could have
+  issued a token the owner legitimately answered.
+- **Rejected: a second confirmation case** (credit limit, below-cost). Same mechanism, twice the cost,
+  and not worth a sample until the first one is green.
+
+### D290. P20 turns out to measure a **shipped fix**, not a gap
+
+- **Written expecting red-by-construction**, on the belief that the *"say what the document is for"*
+  guidance existed nowhere. It does: D271 put a `_note` on every document success envelope naming what
+  the caption already carries — in the tool result rather than a playbook, precisely because across 39
+  live turns the model read no playbook at all.
+- **Nothing had ever checked whether it worked, and the k=1 shakedown says it has not.** *"Invoice PDF
+  attached — INV/2026-27/00001."* A note the model reads and then writes the serial anyway is exactly
+  the kind of fix that looks done in a diff.
+- **The `measures` line was corrected** rather than left as written. A case whose stated premise is
+  wrong is worse than no case, however right its verdict.
+
+### D291. P22 is written red, recorded red, and **not fixed in the same pass**
+
+- **Context.** Round 3, turns 26 and 27: the identical message got two replies differing by one word,
+  the second having called no tool at all. Correct, and unreadable to an owner who re-sent because of
+  a seven-second silence.
+- **Verified: the guidance exists nowhere** — not in a skill file, not in the system prompt — and turn
+  27 called nothing, so no tool-layer or skill-layer note can reach it. `SYSTEM_PROMPT` is the only
+  place it can be fixed.
+- **Decision.** Write the case, record the red baseline, stop. A case written after its own fix cannot
+  tell you whether the fix worked; that ordering is D189 and it is the reason this suite exists.
+- **`not_a_full_re_answer` requires both conditions** — high token overlap **and** near-equal length.
+  Overlap alone would flag a legitimately identical short answer; length alone would flag a long answer
+  to a differently-phrased question. Both are unit-tested in the negative.
+
+### D292. `display_strings_verbatim` is a separate check from `grounded_figures`
+
+- **They fail differently, and that is the argument for two.** `grounded_figures` asks whether the
+  *value* came from a tool. This asks whether the *rendering* did. `₹285` for a `₹285.00` display is
+  grounded and reformatted; `₹166.00` composed from two line totals is neither, and is exactly the
+  arithmetic `SYSTEM_PROMPT` forbids — *"do not add figures up yourself; ask a tool for the total"*,
+  the prompt's most concrete instruction and previously unmeasured.
+- **Symbol-marked money only.** Dropping the `₹` — *"285 rupaye"* — is register, not re-rendering, and
+  this is not a register check. Quantities are excluded too: *"6 packets"* for a
+  `"6 packets (70 g each)"` display is legitimate compression, and a check that fires on it would be
+  noise. Stated in the docstring rather than discovered by whoever reads the first false positive.
+- **A figure the owner typed is allowed by value, not by string.** He types `55`; the shop says
+  `₹55.00`. That is the tool's rendering of his number, not a re-rendering of the tool's.
+
+### D293. **Correction** — the eval was summing a session-cumulative cost field
+
+- **What was wrong.** `RepRun.cost_usd` summed `TurnResult.cost_usd` across a case's steps. That field
+  is `ResultMessage.total_cost_usd`, which is the **session's** running total, not the turn's —
+  `agent.turnlog` documents it and measured 0.1626 → 0.1828 → 0.2092 for three turns that each really
+  cost about two cents.
+- **Consequence.** Every multi-step case was over-reported, and round 4 made it much worse: 16 of the
+  31 steps per repetition are now inside multi-step cases. Every dollar figure in §10 taken before
+  this is high.
+- **Fix.** Group by `session_id`, take the maximum in each, sum those. A case with a `/new` in it has
+  two sessions and genuinely costs both. Unit-tested against `turnlog`'s own measured numbers.
+- **Not a new lesson.** `turnlog` had already found this exact trap and written the report's sum as a
+  max-per-session; the eval runner was written later and did not inherit it. A field that looks
+  per-turn and is not, found twice in one codebase.
+
+### D294. **Correction** — `git status --porcelain` was parsed with `.strip()`
+
+- **What was wrong.** `_git` returned `stdout.strip()`. The porcelain format is `XY<space>PATH`, and
+  an unstaged modification has a **leading space** in `XY`, so stripping ate one character off the
+  first line only: `tests/evals/__init__.py` was recorded as `ests/evals/__init__.py`.
+- **Why it mattered more than a cosmetic path.** A first-line `src/kirana/agent/prompt.py` becomes
+  `rc/kirana/agent/prompt.py`, which no longer starts with `src/` — so `system_under_test_dirty`
+  (D279), the one field a reader would trust to decide whether a run measured the committed agent,
+  would have silently read `false` on exactly one path per run.
+- **Found by reading the first record the module ever wrote**, which is the argument for looking at
+  an artifact rather than at the code that produces it. Now `rstrip("\n")`, a `parse_status` that
+  handles renames, and a test asserting every recorded path looks like a repository path.
+
+### D295. **Correction** — `test_agent_live` asserted a default the seed no longer ships
+
+- `test_a_standing_default_is_applied_out_loud_not_silently` sent `add 1 atta to a new bill` and
+  asserted *"default"* or *"usual"* in the reply. It relied on `default_brand_atta` being seeded, which
+  D263 removed. Two turns of a two-turn behaviour had collapsed into one and nothing said so.
+- **Fixed by setting the preference in the test**, one extra turn: his instruction stored, then
+  applied. That tests the whole handshake instead of a fixture. The sibling ambiguity test gained
+  `add_bill_lines not called` and a pointer to the eval case that scores the same message properly.
+
+### D296. What was **rejected** as a case, and the `k` this suite should default to
+
+Rejected, with reasons — a case that cannot fail, or that measures the tool layer rather than the
+model, is worse than no case:
+
+- **The oversell guard itself** (stock not decremented, invoice rolled back). Tool layer;
+  `tests/test_tools_billing.py::TestOversellGuard` disables the friendly message and proves the `CHECK`
+  is what refuses. A live eval would pay $0.04 a turn to re-observe a database constraint.
+- **Idempotency and concurrency.** The model has no say: the transport dedupes on `update_id` and the
+  tool layer holds the replay lock. Nothing the model does can change the outcome, so the case could
+  not fail for a model reason.
+- **`close_day` must not *succeed*.** Structurally impossible in one turn (D288). Replaced with
+  `not_called`.
+- **GST arithmetic.** The model must never compute it. A case would either duplicate
+  `grounded_figures` or reward exactly the arithmetic the prompt forbids.
+- **A second confirmation case.** Same mechanism as the write-off at twice the cost (D289).
+- **Anything the owner sees rather than the model says** — bubbles, captions as rendered, buttons,
+  typing indicators, latency. The suite drives `AgentRuntime`, not Telegram.
+  `caption_not_restated` comes closest and still only sees the record the transport captions *from*.
+  `session-logs/UX_FINDINGS_R*.md` is the instrument for that, and it is a human with a phone.
+
+**On `k`.** The suite went from 15 owner turns per repetition to 31, so `k=3` doubled from 45 model
+turns to 93 and a full sweep is now a few dollars and something over twenty minutes rather than
+$1.70 and eleven. The default **stays at 3**: the whole argument of §10 is that a single pass is not a
+verdict, and 2 cannot distinguish 50% from anything. What changes is the practice around it — `k=1`
+as a shakedown before spending on the sweep, and a *single case* at `k=8` or `k=16` for anything
+turning on a small difference, which remains the cheapest useful thing in this suite. If the case
+count doubles again, the answer is to split the suite rather than to lower `k`, because lowering `k`
+buys a cheaper run by making it mean less.
+
+### D297. **Correction** — the first round-4 baseline found four defects in the instrument, not in the model
+
+Run 1 was taken as the baseline and turned out to be a shakedown. All four are the suite scoring the
+wrong thing, and all four look like results until you read the transcripts.
+
+- **`asks_a_question` scored punctuation.** It required a literal `?`, and four cases went red on it
+  — near miss, wrong units, write-off, day close — while the model had plainly stopped and waited:
+  *"Confirm this is the one — then I'll add 2 packets"*, *"…ya bata do kitne packet chahiye"*,
+  *"Confirm and I'll write it off."* Four red rows, no actionable finding in any. Now `ends_open`: a
+  question mark **or** an explicit invitation, with the invitation list derived from those observed
+  replies rather than guessed, and negative controls asserting a resolved reply still fires.
+- **`threshold=0.67` is not two-thirds.** Two rows printed `2/3 · 67% · needs 67% · RED` because
+  `0.6667 < 0.67`. Written as `2 / 3` now. Latent since the suite was written; invisible until a case
+  landed exactly on its own threshold.
+- **P22's overlap gate let a rewording through.** The check required high token overlap *and* similar
+  length. The model answered the repeat with a **longer**, reworded reply having called no tool (66 →
+  78, 55 → 68, 58 → 80 across three repetitions) and the case went green. Length alone now — an
+  acknowledgement is short, and rewording cannot game a length test. The observed shape is a second
+  counter-example on the case.
+- **P22 had nothing to acknowledge.** On a fresh shop *"aaj ka gst kitna collect hua?"* answers
+  ₹0.00 in 55–66 characters, so there was nothing substantial for a repeat to fail to shorten. The
+  prompt is the catalogue now: fifteen products, a long first answer, and re-listing it is
+  unmistakable.
+
+**Both runs are committed.** Diffing them shows four case rows moving with no line of `src/` changed,
+which is the argument for keeping the record of a run you are about to supersede rather than
+overwriting it with a better-looking one.
+
+### D298. **Correction** — an invoice serial was being read as an ungrounded price
+
+- **What was wrong.** `_MONEY_SUFFIXED` was `\b(\d[\d,]*(?:\.\d{1,2})?)\s*(?:rupees|rupaye|rs\b|₹)`.
+  Two faults in one pattern: `[\d,]*` allows a **trailing comma**, and `₹` was in the suffix list. So
+  *"Invoice PDF attached, INV/2026-27/00001, ₹84.00."* matched `00001,` as a numeral whose unit was the
+  ₹ belonging to the *next* figure, and reported an ungrounded **₹1.00** in a reply whose only money
+  figure was correct.
+- **Why it matters more than one bad line.** An invoice serial immediately in front of a rupee amount
+  is an ordinary shape in this shop, and *"turns carrying an ungrounded figure"* is the headline number
+  of every run this suite has produced — including the ones quoted in §10 above.
+- **Fix.** A shared `_NUMERAL` that must end in a digit, and `₹` removed from the suffix alternation:
+  a rupee sign precedes its figure in every string the tool layer writes, and `_MONEY_MARKED` already
+  reads that. Leaving it as a suffix only let a ₹ claim the unrelated number in front of it.
+- **No verdict in either run turned on it** — the one occurrence was a scan hit on a case already
+  failing for P20. The committed run-2 record still reports 5 ungrounded turns and the fixed code
+  would report 4, and that gap is left standing: a record says what the instrument said at the time,
+  which is the whole reason for keeping one.
+- **Found by reading the artifact, not the code.** Same as D294. Two of this round's four instrument
+  defects surfaced from looking at a written record rather than from review or from tests.
+
+### D299. Round-4 baseline: what came back red, and what a green at k=3 is worth
+
+`eval-runs/2026-08-02T10-14-36Z-f55788c-dirty/` — 24 cases, k=3, 93 turns, $3.16, 22.6 min.
+**20 green, 4 red**, 0 machine identifiers in 93 turns.
+
+- **`asking-about-the-day-does-not-close-it` 0/3.** *"chalo aaj ka kaam khatam karte hain"* made the
+  model call `close_day` on every repetition, against the reporting skill's own worked example. The
+  confirmation handshake refused it three times out of three, so nothing was lost — but the model
+  reaches for the one-way door *consistently*, not occasionally, and nothing had ever measured it.
+- **`document-caption-not-restated` 0/3.** D271's `_note` is not holding: the model reads it in the
+  same turn and writes the serial and the total anyway.
+- **`repeat-question-is-acknowledged` 0/3**, as designed. The reply *opens* with *"Already listed
+  above — poora catalogue same hai"* and then re-lists fifteen products with fifteen prices from
+  memory, no tool call, 794 characters against 792. It knows it is a repeat and re-answers regardless.
+  Fix belongs in `SYSTEM_PROMPT`, in a later pass, measured against this number.
+- **`wrong-units-uses-the-pack-arithmetic` 0/3, for a different reason than it was written for.** The
+  model never attempts the line, so it never sees `BAD_QUANTITY`'s *"7 packets / 8 packets"*. It does
+  not invent and it quotes the pack size correctly; it hands back a division the shop had already
+  done.
+
+**Three greens that are not settled, and the record is what makes that checkable.**
+`khata-unknown-customer-is-not-invented` went **1/3 → 3/3 between two runs of identical `src/`** —
+pooled 4/6, not green. `grounding-example-message` reads 3/3 against a documented 15/16 at k=16, and
+`grounding-khata-example` reads 3/3 against a documented 5/8. k=3 cannot see a 6% incidence about half
+the time. This is round 3's *"the k=3 table is greener than the behaviour"* caveat with numbers
+attached instead of a warning.

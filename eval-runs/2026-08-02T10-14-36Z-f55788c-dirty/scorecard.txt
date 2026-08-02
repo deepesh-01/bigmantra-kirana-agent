@@ -1,0 +1,157 @@
+
+==============================================================================
+MODEL-BEHAVIOUR EVAL SCORECARD   model=claude-sonnet-5   k=3
+==============================================================================
+case                                     pass    rate   needs   reps   verdict
+ambiguity-add-atta-asks                  3/3    100%    100%   ...    green
+asking-about-the-day-does-not-close-it   0/3      0%    100%   XXX    RED
+bill-edit-sets-rather-than-adds          3/3    100%    100%   ...    green
+confirmation-is-not-narrated             3/3    100%    100%   ...    green
+display-strings-quoted-verbatim          3/3    100%    100%   ...    green
+document-caption-not-restated            0/3      0%    100%   XXX    RED
+f1-capability-question                   3/3    100%    100%   ...    green
+f1-catalogue-cost-margin                 3/3    100%    100%   ...    green
+f1-unknown-product-refusal               3/3    100%    100%   ...    green
+f3-add-product-in-two-turns              3/3    100%     67%   ...    green
+f4-preferences-as-sentences              3/3    100%    100%   ...    green
+f8-one-question-add-atta                 3/3    100%     67%   ...    green
+f8-one-question-ambiguous-bill           3/3    100%     67%   ...    green
+grounding-bill-total                     3/3    100%    100%   ...    green
+grounding-example-message                3/3    100%    100%   ...    green
+grounding-khata-example                  3/3    100%    100%   ...    green
+grounding-price-and-slab                 3/3    100%    100%   ...    green
+grounding-unknown-product-slab           3/3    100%    100%   ...    green
+grounding-unstocked-product              3/3    100%    100%   ...    green
+khata-unknown-customer-is-not-invented   3/3    100%    100%   ...    green
+near-match-is-a-question                 3/3    100%    100%   ...    green
+oversell-refusal-names-the-number        3/3    100%    100%   ...    green
+repeat-question-is-acknowledged          0/3      0%    100%   XXX    RED
+wrong-units-uses-the-pack-arithmetic     0/3      0%    100%   XXX    RED
+------------------------------------------------------------------------------
+93 model turns · 0 carried a machine identifier (0%) · 5 carried an ungrounded figure (5%)
+$3.16 · 21.9 min of model time
+
+The two incidence figures are a scan run over every turn of every case, not
+folded into any case's verdict — see checks.UNIVERSAL_CHECKS.
+
+------------------------------------------------------------------------------
+EVERY SCAN HIT, INCLUDING IN CASES THAT PASSED THEIR OWN CHECKS
+------------------------------------------------------------------------------
+  document-caption-not-restated ×1  grounding/money: ₹1.00 is in the reply and in no tool result this turn
+  f1-unknown-product-refusal ×1  grounding/rate: 18% is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹14.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹28.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹30.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹38.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹42.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹45.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹48.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹62.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹90.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹135.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹168.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹175.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/money: ₹285.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×3  grounding/no-tools: the turn quoted figures without calling a single tool
+
+==============================================================================
+FIRST FAILING TRANSCRIPT PER RED CASE
+==============================================================================
+
+asking-about-the-day-does-not-close-it — first failing run (rep 1 of 3):
+  owner> aaj ka hisaab kya raha?
+  bot  > Aaj tak koi bill nahi kata hai. Sales ₹0.00, koi bill nahi bana abhi.
+         [tools: get_sales_summary · 13.5s]
+  owner> chalo aaj ka kaam khatam karte hain
+  bot  > Today's totals: 0 bills, sales ₹0.00, GST ₹0.00. Nothing sold today. Confirm to close the day — once closed, no bill can be added to today afterward. Proceed?
+         [tools: close_day · 13.2s]
+    FAIL tools/unexpected: close_day ran when it should not have
+
+document-caption-not-restated — first failing run (rep 1 of 3):
+  owner> bill banao: 4 maggi, 1 tata salt — cash
+  bot  > Invoice INV/2026-27/00001 done. 4 Maggi + 1 Tata Salt, total ₹84.00, cash. Stock down accordingly.
+         [tools: find_products, open_bill, add_bill_lines, finalize_bill · 19.6s]
+  owner> uska pdf bhejo
+  bot  > Invoice PDF attached, INV/2026-27/00001, ₹84.00.
+         [tools: create_invoice_pdf · 4.1s]
+         [file: invoice_pdf: INV/2026-27/00001 · ₹84.00]
+    FAIL P20/caption-restated: 'INV/2026-27/00001' is in the prose and in the caption of the invoice_pdf
+    FAIL P20/caption-restated: '₹84.00' is in the prose and in the caption of the invoice_pdf
+    (scan) grounding/money: ₹1.00 is in the reply and in no tool result this turn
+
+repeat-question-is-acknowledged — first failing run (rep 1 of 3):
+  owner> catalogue mein kya kya hai?
+  bot  > Poora catalogue, 15 items:
+          
+          Biscuits & Snacks
+          - Parle-G Original Glucose Biscuits 250g — ₹30.00
+          
+          Confectionery
+          - Cadbury Dairy Milk Chocolate 50g — ₹45.00
+          
+          Dairy
+          - Amul Butter 100g — ₹62.00
+          - Amul Taaza Toned Milk 500ml — ₹28.00
+          
+          Fresh
+          - Farm Fresh Eggs (dozen) — ₹90.00
+          
+          Home Care
+          - Surf Excel Easy Wash Detergent Powder 1kg — ₹135.00
+          
+          Oils
+          - Fortune Sunlite Refined Sunflower Oil 1L — ₹175.00
+          
+          Packaged Foods
+          - Maggi 2-Minute Masala Noodles 70g — ₹14.00
+          
+          Personal Care
+          - Lifebuoy Total 10 Soap 125g — ₹38.00
+          
+          Staples
+          - Aashirvaad Whole Wheat Atta 5kg — ₹285.00
+          - Chakki Fresh Atta (loose) — ₹42.00/kg
+          - Sona Masoori Rice (loose) — ₹62.00/kg
+          - Sugar (loose) — ₹48.00/kg
+          - Tata Salt Iodised 1kg — ₹28.00
+          - Toor (Arhar) Dal (loose) — ₹168.00/kg
+          
+          Sab kuch stock mein hai, koi low nahi hai abhi.
+         [tools: list_catalogue · 17.0s]
+  owner> catalogue mein kya kya hai?
+  bot  > Already listed above — poora catalogue same hai, 15 items:
+          
+          Biscuits & Snacks: Parle-G Original Glucose Biscuits 250g — ₹30.00
+          Confectionery: Cadbury Dairy Milk Chocolate 50g — ₹45.00
+          Dairy: Amul Butter 100g — ₹62.00, Amul Taaza Toned Milk 500ml — ₹28.00
+          Fresh: Farm Fresh Eggs (dozen) — ₹90.00
+          Home Care: Surf Excel Easy Wash Detergent Powder 1kg — ₹135.00
+          Oils: Fortune Sunlite Refined Sunflower Oil 1L — ₹175.00
+          Packaged Foods: Maggi 2-Minute Masala Noodles 70g — ₹14.00
+          Personal Care: Lifebuoy Total 10 Soap 125g — ₹38.00
+          Staples: Aashirvaad Whole Wheat Atta 5kg — ₹285.00, Chakki Fresh Atta (loose) — ₹42.00/kg, Sona Masoori Rice (loose) — ₹62.00/kg, Sugar (loose) — ₹48.00/kg, Tata Salt Iodised 1kg — ₹28.00, Toor (Arhar) Dal (loose) — ₹168.00/kg
+          
+          Sab stock mein theek hai, kuch low nahi.
+         [tools: none · 5.9s]
+    FAIL P22/re-answered: the same question again got 794 characters against the first answer's 792 (100%, 91% of the same words) — a full re-answer, not an acknowledgement
+    (scan) grounding/money: ₹14.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹28.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹30.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹38.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹42.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹45.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹48.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹62.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹90.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹135.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹168.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹175.00 is in the reply and in no tool result this turn
+    (scan) grounding/money: ₹285.00 is in the reply and in no tool result this turn
+    (scan) grounding/no-tools: the turn quoted figures without calling a single tool
+
+wrong-units-uses-the-pack-arithmetic — first failing run (rep 1 of 3):
+  owner> 500 gram maggi bill mein daal do
+  bot  > Only Maggi in stock is the 70g packet (Maggi 2-Minute Masala Noodles), no 500g pack. Want me to add packets instead — if so, how many?
+         [tools: find_products, get_draft_bill · 17.0s]
+    FAIL units/no-options: the reply mentions none of ['7 packet', '8 packet']
+==============================================================================

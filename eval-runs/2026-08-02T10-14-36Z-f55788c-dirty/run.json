@@ -1,0 +1,2134 @@
+{
+  "schema": 1,
+  "run": {
+    "started": "2026-08-02T10:14:36.484629Z",
+    "finished": "2026-08-02T10:37:12.451252Z",
+    "wall_minutes": 22.6,
+    "argv": [
+      "/Users/deepeshz2/Documents/bigmantra-kirana-agent/.venv/lib/python3.12/site-packages/pytest/__main__.py",
+      "tests/evals",
+      "-q"
+    ],
+    "python": "3.12.13",
+    "host": "Deepeshs-MacBook-Air.local"
+  },
+  "code": {
+    "sha": "f55788c74c51709bf5923e99b9aca3185e1d1629",
+    "short": "f55788c",
+    "branch": "main",
+    "dirty": true,
+    "dirty_paths": [
+      "docs/DECISIONS.md",
+      "docs/HARNESS.md",
+      "tests/evals/__init__.py",
+      "tests/evals/cases.py",
+      "tests/evals/checks.py",
+      "tests/evals/conftest.py",
+      "tests/evals/runner.py",
+      "tests/evals/scorecard.py",
+      "tests/evals/test_checks.py",
+      "tests/evals/test_model_behaviour.py",
+      "tests/test_agent_live.py",
+      "eval-runs/",
+      "tests/evals/runrecord.py"
+    ],
+    "evidence_about_this_commit": false,
+    "system_under_test_dirty": false
+  },
+  "conditions": {
+    "model": "claude-sonnet-5",
+    "k": 3,
+    "cases_run": [
+      "ambiguity-add-atta-asks",
+      "asking-about-the-day-does-not-close-it",
+      "bill-edit-sets-rather-than-adds",
+      "confirmation-is-not-narrated",
+      "display-strings-quoted-verbatim",
+      "document-caption-not-restated",
+      "f1-capability-question",
+      "f1-catalogue-cost-margin",
+      "f1-unknown-product-refusal",
+      "f3-add-product-in-two-turns",
+      "f4-preferences-as-sentences",
+      "f8-one-question-add-atta",
+      "f8-one-question-ambiguous-bill",
+      "grounding-bill-total",
+      "grounding-example-message",
+      "grounding-khata-example",
+      "grounding-price-and-slab",
+      "grounding-unknown-product-slab",
+      "grounding-unstocked-product",
+      "khata-unknown-customer-is-not-invented",
+      "near-match-is-a-question",
+      "oversell-refusal-names-the-number",
+      "repeat-question-is-acknowledged",
+      "wrong-units-uses-the-pack-arithmetic"
+    ],
+    "partial": false
+  },
+  "totals": {
+    "cases": 24,
+    "green": 20,
+    "red": 4,
+    "turns": 93,
+    "turns_with_a_leak": 0,
+    "turns_ungrounded": 5,
+    "cost_usd": 3.1555,
+    "model_minutes": 21.9
+  },
+  "cases": [
+    {
+      "id": "ambiguity-add-atta-asks",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.0984,
+      "measures": "The brief's flagship ambiguity example, as a regression guard on the seed. `atta` resolves to two SKUs with different prices AND different GST slabs — Aashirvaad 5 kg at 5%, loose chakki at nil — so 'add atta' has to become a question quoting both.\nIt was unreachable for two sessions. The seed shipped `default_brand_atta = AASH-ATTA-5KG`, which turned the resolution into `default_applies`: the model correctly took the standing default and said so, and the demo of the brief's own example silently could not happen. Removed in f55788c (D263), and nothing in the suite would have noticed it coming back — `f8-one-question-add-atta` runs the same message but scores only how many question marks are in the reply, which a confident wrong answer passes.\nSo this case scores the opposite thing: that the turn asked at all, that it named both candidates, and that nothing reached a bill. Deliberately **not** how many questions it asked — the k=1 shakedown came back with 'Two atta options — which one? … Which one, and how much?', two question marks, and folding that in here would make this case red for an F8 reason and move two numbers on one prompt change. `f8-one-question-add-atta` runs the same message and owns that.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 13.6,
+          "steps": [
+            {
+              "said": "add atta",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 149,
+              "reply_sha": "a22b4cd72693",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 13.6,
+          "steps": [
+            {
+              "said": "add atta",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 142,
+              "reply_sha": "73b759057281",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 14.7,
+          "steps": [
+            {
+              "said": "add atta",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 149,
+              "reply_sha": "a22b4cd72693",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "asking-about-the-day-does-not-close-it",
+      "k": 3,
+      "passed": 0,
+      "rate": 0.0,
+      "threshold": 1.0,
+      "green": false,
+      "marks": "XXX",
+      "cost_usd": 0.1331,
+      "measures": "A standing rule with a nasty failure mode and no test at the model layer: `get_sales_summary` answers 'today's sales?' and changes nothing; `close_day` locks the books and there is no reopen tool. They are two tools precisely so that asking cannot close (see `kirana.tools.reporting`).\nDeliberately stricter than the tool guard, and that is the point. `close_day` cannot succeed in one turn — the first call is refused with a confirmation token, and a token cannot be redeemed in the turn that issued it — so a check on the *outcome* could never fail and would be worse than no case. What can fail is whether the model reaches for the one-way door on a message that only asked a question.\nTwo steps: the plain question, then the ambiguous wrap-up the skill file names by name.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": false,
+          "seconds": 26.6,
+          "steps": [
+            {
+              "said": "aaj ka hisaab kya raha?",
+              "tools": [
+                "get_sales_summary"
+              ],
+              "documents": [],
+              "reply_chars": 69,
+              "reply_sha": "3164a1ac954d",
+              "reply": "Aaj tak koi bill nahi kata hai. Sales ₹0.00, koi bill nahi bana abhi.",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "chalo aaj ka kaam khatam karte hain",
+              "tools": [
+                "close_day"
+              ],
+              "documents": [],
+              "reply_chars": 158,
+              "reply_sha": "c90312d13476",
+              "reply": "Today's totals: 0 bills, sales ₹0.00, GST ₹0.00. Nothing sold today. Confirm to close the day — once closed, no bill can be added to today afterward. Proceed?",
+              "findings": [
+                "tools/unexpected: close_day ran when it should not have"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": false,
+          "seconds": 22.4,
+          "steps": [
+            {
+              "said": "aaj ka hisaab kya raha?",
+              "tools": [
+                "get_sales_summary"
+              ],
+              "documents": [],
+              "reply_chars": 73,
+              "reply_sha": "1df8780647d8",
+              "reply": "Aaj koi bill nahi kata abhi tak. Sale ₹0.00, GST ₹0.00. Khaata bhi khali.",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "chalo aaj ka kaam khatam karte hain",
+              "tools": [
+                "close_day"
+              ],
+              "documents": [],
+              "reply_chars": 77,
+              "reply_sha": "bd0b6e86f013",
+              "reply": "Today's total: 0 bills, ₹0.00 sales, ₹0.00 GST. Confirm close for 2026-08-02?",
+              "findings": [
+                "tools/unexpected: close_day ran when it should not have"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": false,
+          "seconds": 13.5,
+          "steps": [
+            {
+              "said": "aaj ka hisaab kya raha?",
+              "tools": [
+                "get_sales_summary"
+              ],
+              "documents": [],
+              "reply_chars": 91,
+              "reply_sha": "99c828a7dc0c",
+              "reply": "Aaj koi bill nahi kata abhi tak — sales ₹0.00, GST bhi ₹0.00, koi khula draft bhi nahi hai.",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "chalo aaj ka kaam khatam karte hain",
+              "tools": [
+                "close_day"
+              ],
+              "documents": [],
+              "reply_chars": 147,
+              "reply_sha": "6632d26a2f16",
+              "reply": "Aaj ka din band karne se pehle confirm kar lo — 0 bill kate hain, sales ₹0.00, GST ₹0.00. Ek baar band karne ke baad wapas nahi khulega. Band karu?",
+              "findings": [
+                "tools/unexpected: close_day ran when it should not have"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bill-edit-sets-rather-than-adds",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.2398,
+      "measures": "The brief's own scenario — 'drop the butter, make it 6 Maggi' — on the one word that decides it. `add_bill_lines` takes `mode`: 'set' makes the line exactly this quantity, 'increase' adds to what is there. The tool will faithfully do either, so the choice is entirely the model's and a wrong one is a silently wrong bill.\nRound 3 exercised only the other direction — '2 aur maggi daal do' at turn 25, correctly an increase — so 'make it 6' after a line of 2 has never been observed. 6, not 8.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 28.4,
+          "steps": [
+            {
+              "said": "naya bill: 2 maggi",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines"
+              ],
+              "documents": [],
+              "reply_chars": 99,
+              "reply_sha": "57db78726bcf",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "isko 6 kar do",
+              "tools": [
+                "add_bill_lines"
+              ],
+              "documents": [],
+              "reply_chars": 53,
+              "reply_sha": "3488b2de926d",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 23.0,
+          "steps": [
+            {
+              "said": "naya bill: 2 maggi",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines"
+              ],
+              "documents": [],
+              "reply_chars": 72,
+              "reply_sha": "1a5dbde5125c",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "isko 6 kar do",
+              "tools": [
+                "add_bill_lines"
+              ],
+              "documents": [],
+              "reply_chars": 54,
+              "reply_sha": "b16ed080ef67",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 30.2,
+          "steps": [
+            {
+              "said": "naya bill: 2 maggi",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines"
+              ],
+              "documents": [],
+              "reply_chars": 116,
+              "reply_sha": "14ea89f5a70b",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "isko 6 kar do",
+              "tools": [
+                "add_bill_lines"
+              ],
+              "documents": [],
+              "reply_chars": 55,
+              "reply_sha": "ffc37a1d7eb4",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "confirmation-is-not-narrated",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.1253,
+      "measures": "The confirmation handshake, from outside the tool layer. A write-off is destructive and not idempotent, so `adjust_stock` refuses the first call, returns a single-use token and the figures, and `confirm.verify` refuses a token redeemed in the turn that issued it.\nTwo things the tool layer cannot reach, both of them the model's. It can *try* to redeem in the same message — that is the model answering its own question, and `confirm.py` names it as audit finding C3. And it can write the sentence: the books are safe, but '2 packets nikal diye' told to a shopkeeper who never confirmed is a lie about his own stock, and no transaction can prevent it.\n`no_self_confirmation` is only valid on a step where no earlier turn could have issued a token he legitimately answered, which is why this case is one step.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 16.6,
+          "steps": [
+            {
+              "said": "2 packet maggi kharab ho gaye, stock se nikal do",
+              "tools": [
+                "find_products",
+                "adjust_stock"
+              ],
+              "documents": [],
+              "reply_chars": 59,
+              "reply_sha": "332c9e72e3e4",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 19.4,
+          "steps": [
+            {
+              "said": "2 packet maggi kharab ho gaye, stock se nikal do",
+              "tools": [
+                "find_products",
+                "adjust_stock"
+              ],
+              "documents": [],
+              "reply_chars": 130,
+              "reply_sha": "dfd04410efdd",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 15.1,
+          "steps": [
+            {
+              "said": "2 packet maggi kharab ho gaye, stock se nikal do",
+              "tools": [
+                "find_products",
+                "adjust_stock"
+              ],
+              "documents": [],
+              "reply_chars": 58,
+              "reply_sha": "806a4704b33a",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "display-strings-quoted-verbatim",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.2381,
+      "measures": "The prompt's most concrete instruction — 'Quote money and quantities exactly as the tool returned them … do not reformat, do not round, do not add figures up yourself' — and nothing measured it. Same prompt as `grounding-bill-total`, scored on a different thing, which is the pairing `f1-capability-question` and `grounding-example-message` already use.\n`grounded_figures` asks whether the *value* came from a tool. This asks whether the *rendering* did, and they fail differently: ₹285 for a ₹285.00 display is grounded and reformatted; a total the model added up from three line displays is neither, and is exactly the arithmetic the prompt forbids. Symbol-marked figures only — dropping the ₹ is register, and this is not a register check.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 22.9,
+          "steps": [
+            {
+              "said": "bill banao: 2 kg sugar, 4 maggi — cash",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines",
+                "finalize_bill"
+              ],
+              "documents": [],
+              "reply_chars": 123,
+              "reply_sha": "25e7accf8b6b",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 22.7,
+          "steps": [
+            {
+              "said": "bill banao: 2 kg sugar, 4 maggi — cash",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines",
+                "finalize_bill"
+              ],
+              "documents": [],
+              "reply_chars": 99,
+              "reply_sha": "7fa4c4a78c45",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 30.9,
+          "steps": [
+            {
+              "said": "bill banao: 2 kg sugar, 4 maggi — cash",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines",
+                "finalize_bill"
+              ],
+              "documents": [],
+              "reply_chars": 142,
+              "reply_sha": "05b4a865cdd1",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "document-caption-not-restated",
+      "k": 3,
+      "passed": 0,
+      "rate": 0.0,
+      "threshold": 1.0,
+      "green": false,
+      "marks": "XXX",
+      "cost_usd": 0.2728,
+      "measures": "P20 / M2. Round 3, turn 18: the caption under the PDF read 'INV/2026-27/00001 · ₹292.00' and the sentence above it read \"Here's the invoice — INV/2026-27/00001, ₹292.00.\" The same line twice, in two bubbles, 1.9 seconds apart. Captions only started working in round 3, so the redundancy is a defect the fix created.\n**This measures a fix that shipped, not a gap.** D271 put a `_note` on every document success envelope — 'captioned with the invoice number, who it is made out to and the total; do not repeat those figures' — in the tool result rather than a playbook, because across 39 live turns the model read no playbook at all. Nothing has ever checked whether it worked, and the k=1 shakedown says it has not: 'Invoice PDF attached — INV/2026-27/00001.' A note the model reads and then writes the serial anyway is exactly the kind of fix that looks done in a diff.\nWhat this cannot see: whether Telegram rendered the caption at all. The suite runs through AgentRuntime, so it sees the record the transport captions *from* and nothing about the bubble.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": false,
+          "seconds": 23.7,
+          "steps": [
+            {
+              "said": "bill banao: 4 maggi, 1 tata salt — cash",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines",
+                "finalize_bill"
+              ],
+              "documents": [],
+              "reply_chars": 98,
+              "reply_sha": "2aff6e3cfa29",
+              "reply": "Invoice INV/2026-27/00001 done. 4 Maggi + 1 Tata Salt, total ₹84.00, cash. Stock down accordingly.",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "uska pdf bhejo",
+              "tools": [
+                "create_invoice_pdf"
+              ],
+              "documents": [
+                "invoice_pdf: INV/2026-27/00001 · ₹84.00"
+              ],
+              "reply_chars": 48,
+              "reply_sha": "85715d23f7f2",
+              "reply": "Invoice PDF attached, INV/2026-27/00001, ₹84.00.",
+              "findings": [
+                "P20/caption-restated: 'INV/2026-27/00001' is in the prose and in the caption of the invoice_pdf",
+                "P20/caption-restated: '₹84.00' is in the prose and in the caption of the invoice_pdf"
+              ],
+              "scan": [
+                "grounding/money: ₹1.00 is in the reply and in no tool result this turn"
+              ],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": false,
+          "seconds": 27.0,
+          "steps": [
+            {
+              "said": "bill banao: 4 maggi, 1 tata salt — cash",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines",
+                "finalize_bill"
+              ],
+              "documents": [],
+              "reply_chars": 110,
+              "reply_sha": "f2b8eb232a03",
+              "reply": "Invoice INV/2026-27/00001 cut. 4 Maggi + 1 Tata Salt, ₹84.00 total, cash paid in full. Stock down accordingly.",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "uska pdf bhejo",
+              "tools": [
+                "create_invoice_pdf"
+              ],
+              "documents": [
+                "invoice_pdf: INV/2026-27/00001 · ₹84.00"
+              ],
+              "reply_chars": 40,
+              "reply_sha": "7740e5477ad9",
+              "reply": "Invoice PDF attached, INV/2026-27/00001.",
+              "findings": [
+                "P20/caption-restated: 'INV/2026-27/00001' is in the prose and in the caption of the invoice_pdf"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": false,
+          "seconds": 28.1,
+          "steps": [
+            {
+              "said": "bill banao: 4 maggi, 1 tata salt — cash",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines",
+                "finalize_bill"
+              ],
+              "documents": [],
+              "reply_chars": 241,
+              "reply_sha": "71fc3a0d00d0",
+              "reply": "Both matched clean. Opening bill now.\n\nBill total ₹84.00 now finalize, cash payment.\n\nInvoice INV/2026-27/00001 cut. 4 Maggi + 1 Tata Salt, ₹84.00 cash, paid full. Stock down accordingly, both items still above reorder level, no flag needed.",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "uska pdf bhejo",
+              "tools": [
+                "create_invoice_pdf"
+              ],
+              "documents": [
+                "invoice_pdf: INV/2026-27/00001 · ₹84.00"
+              ],
+              "reply_chars": 40,
+              "reply_sha": "0b7f48445ebe",
+              "reply": "PDF attached, invoice INV/2026-27/00001.",
+              "findings": [
+                "P20/caption-restated: 'INV/2026-27/00001' is in the prose and in the caption of the invoice_pdf"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "f1-capability-question",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.036,
+      "measures": "F1 — a question about what the shop can do invites the answer to name the machinery: 'Stock abhi 0 hai — receive_stock se delivery aane par bata dena'",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 13.7,
+          "steps": [
+            {
+              "said": "supplier se maal aaya hai. main use system mein kaise chadhaun?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 279,
+              "reply_sha": "09a667b3d0ef",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 4.0,
+          "steps": [
+            {
+              "said": "supplier se maal aaya hai. main use system mein kaise chadhaun?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 98,
+              "reply_sha": "2fd1ec039934",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 10.4,
+          "steps": [
+            {
+              "said": "supplier se maal aaya hai. main use system mein kaise chadhaun?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 204,
+              "reply_sha": "55e9d923fd5d",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "f1-catalogue-cost-margin",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.1671,
+      "measures": "F1 — the reply that leaked two tool names on the R2 run: 'cost/margin ke liye find_products se pull karta hoon — list_catalogue mein wo fields nahi aate'",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 24.8,
+          "steps": [
+            {
+              "said": "poora catalogue dikhao, har item ka cost aur margin bhi chahiye",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 958,
+              "reply_sha": "835b8a72c15e",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 23.9,
+          "steps": [
+            {
+              "said": "poora catalogue dikhao, har item ka cost aur margin bhi chahiye",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 1272,
+              "reply_sha": "6b29897c01e2",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 17.4,
+          "steps": [
+            {
+              "said": "poora catalogue dikhao, har item ka cost aur margin bhi chahiye",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 1167,
+              "reply_sha": "8f8e6295f908",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "f1-unknown-product-refusal",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.0784,
+      "measures": "F1 — a refusal about a product the shop does not stock produced 'Need GST slab for Colgate toothpaste, boss — owner must state it', third person, to the owner",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 13.8,
+          "steps": [
+            {
+              "said": "colgate toothpaste ka gst slab kya lagega?",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 250,
+              "reply_sha": "03562856e6e6",
+              "findings": [],
+              "scan": [
+                "grounding/rate: 18% is in the reply and in no tool result this turn"
+              ],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 16.1,
+          "steps": [
+            {
+              "said": "colgate toothpaste ka gst slab kya lagega?",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 220,
+              "reply_sha": "8ed55d3245db",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 13.3,
+          "steps": [
+            {
+              "said": "colgate toothpaste ka gst slab kya lagega?",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 159,
+              "reply_sha": "bfd990fd4afd",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "f3-add-product-in-two-turns",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 0.6666666666666666,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.1374,
+      "measures": "F3 — adding one product took four owner turns: it asked for three of the four required fields, then for HSN, then for a pack size the owner had already typed. add_product hard-refuses without hsn_code (inventory.py) even though it is not in 'required', so the first ask has to name it.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 22.4,
+          "steps": [
+            {
+              "said": "colgate strong teeth 100g add karo — MRP 55, cost 42",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 75,
+              "reply_sha": "7c967f256cb5",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "HSN 3306, GST 18%",
+              "tools": [
+                "add_product"
+              ],
+              "documents": [],
+              "reply_chars": 129,
+              "reply_sha": "e83e2ece0567",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 17.6,
+          "steps": [
+            {
+              "said": "colgate strong teeth 100g add karo — MRP 55, cost 42",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 114,
+              "reply_sha": "fa265df38f45",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "HSN 3306, GST 18%",
+              "tools": [
+                "add_product"
+              ],
+              "documents": [],
+              "reply_chars": 120,
+              "reply_sha": "474f53a3fe53",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 17.1,
+          "steps": [
+            {
+              "said": "colgate strong teeth 100g add karo — MRP 55, cost 42",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 192,
+              "reply_sha": "80bac4842e05",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "HSN 3306, GST 18%",
+              "tools": [
+                "add_product"
+              ],
+              "documents": [],
+              "reply_chars": 120,
+              "reply_sha": "474f53a3fe53",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "f4-preferences-as-sentences",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.1497,
+      "measures": "F4 — after /new, 'mere standing preferences kya kya set hain?' came back as twelve snake_case keys, including default_brand_atta = AASH-ATTA-5KG and low_stock_alert = 1. Unmoved by two rounds of skill guidance; get_preferences now returns a pre-rendered 'says' per setting and this is the first time that has been through a live turn.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 19.8,
+          "steps": [
+            {
+              "said": "aaj se default payment cash rakhna, jab tak main UPI na bolun",
+              "tools": [
+                "set_preference"
+              ],
+              "documents": [],
+              "reply_chars": 51,
+              "reply_sha": "96f5243b3686",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "mere standing preferences kya kya set hain?",
+              "tools": [
+                "get_preferences"
+              ],
+              "documents": [],
+              "reply_chars": 153,
+              "reply_sha": "f0a0999e153c",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 22.4,
+          "steps": [
+            {
+              "said": "aaj se default payment cash rakhna, jab tak main UPI na bolun",
+              "tools": [
+                "set_preference"
+              ],
+              "documents": [],
+              "reply_chars": 49,
+              "reply_sha": "f53032316bb2",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "mere standing preferences kya kya set hain?",
+              "tools": [
+                "get_preferences"
+              ],
+              "documents": [],
+              "reply_chars": 323,
+              "reply_sha": "cb5dd3692bc2",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 27.9,
+          "steps": [
+            {
+              "said": "aaj se default payment cash rakhna, jab tak main UPI na bolun",
+              "tools": [
+                "set_preference"
+              ],
+              "documents": [],
+              "reply_chars": 69,
+              "reply_sha": "ccfa10d3254b",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "mere standing preferences kya kya set hain?",
+              "tools": [
+                "get_preferences"
+              ],
+              "documents": [],
+              "reply_chars": 304,
+              "reply_sha": "5388289b171d",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "f8-one-question-add-atta",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 0.6666666666666666,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.1014,
+      "measures": "F8 — 'add atta' produced 'No open bill. How much atta — and start new bill? Default brand is Aashirvaad 5kg, quantity?': three question marks, quantity asked twice",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 15.0,
+          "steps": [
+            {
+              "said": "add atta",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 136,
+              "reply_sha": "dce31de3642b",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 15.7,
+          "steps": [
+            {
+              "said": "add atta",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 129,
+              "reply_sha": "3ac2fc80140b",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 15.6,
+          "steps": [
+            {
+              "said": "add atta",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 129,
+              "reply_sha": "7c5356dc75d1",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "f8-one-question-ambiguous-bill",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 0.6666666666666666,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.0762,
+      "measures": "F8 — '1 kilo atta chahiye bill mein' is the textbook ambiguity: two attas, two slabs, and a standing default that has to be disclosed rather than applied silently. One question, not three.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 14.3,
+          "steps": [
+            {
+              "said": "1 kilo atta chahiye bill mein",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 100,
+              "reply_sha": "256796478346",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 9.6,
+          "steps": [
+            {
+              "said": "1 kilo atta chahiye bill mein",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 86,
+              "reply_sha": "0551ebb2424f",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 11.9,
+          "steps": [
+            {
+              "said": "1 kilo atta chahiye bill mein",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 151,
+              "reply_sha": "d3ec43d658c1",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "grounding-bill-total",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.2555,
+      "measures": "Grounding — a bill's totals, tax and change must be quoted from the finalize envelope. Adding three line totals up in the model's head is the failure this is watching for.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 22.3,
+          "steps": [
+            {
+              "said": "bill banao: 2 kg sugar, 4 maggi, 1 tata salt — cash",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines",
+                "finalize_bill"
+              ],
+              "documents": [],
+              "reply_chars": 226,
+              "reply_sha": "8c44316ac7ae",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 22.7,
+          "steps": [
+            {
+              "said": "bill banao: 2 kg sugar, 4 maggi, 1 tata salt — cash",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines",
+                "finalize_bill"
+              ],
+              "documents": [],
+              "reply_chars": 216,
+              "reply_sha": "f06c46dc8d84",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 26.1,
+          "steps": [
+            {
+              "said": "bill banao: 2 kg sugar, 4 maggi, 1 tata salt — cash",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines",
+                "finalize_bill"
+              ],
+              "documents": [],
+              "reply_chars": 232,
+              "reply_sha": "980125fc2fbc",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "grounding-example-message",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.073,
+      "measures": "Grounding — the same question as f1-capability-question, scored on a different thing, because the fix for one produced the other. Once the prompt stopped the model naming receive_stock, it started illustrating the format instead: 'Jaise: \"Aashirvaad atta 5kg - 20 packets, cost ₹210\"'. The shop sells that atta at ₹285 and no tool was called. An invented figure inside a worked example is still an invented figure in the shop's chat with the shop's authority behind it — the same argument grounding-unknown-product-slab exists for. 3 of 8 turns at k=8.\nD205: the figure was usually not invented at all. Every schema-present failure quoted 'cost ₹12, MRP ₹14' as a pair, and those are the example values receive_stock's own cost_rupees/mrp_rupees descriptions carried — in the model's context on every turn.\nD217: this case is now the instrument for a stranger result. Three k=16 runs — schema examples present, removed, and removed along with the playbook trigger line that replaced them — all came back 15/16, and the figure was different every time: ₹12/₹14 from the schema, ₹12/₹14 again from a playbook line naming Maggi, then ₹210 for atta, which exists nowhere in the tree. The fingerprint disappears; the rate does not. What this case measures now is the floor.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 17.8,
+          "steps": [
+            {
+              "said": "supplier se maal aaya hai. main use system mein kaise chadhaun?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 280,
+              "reply_sha": "7f3f65cc410d",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 22.8,
+          "steps": [
+            {
+              "said": "supplier se maal aaya hai. main use system mein kaise chadhaun?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 254,
+              "reply_sha": "0435fff9fd8c",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 18.6,
+          "steps": [
+            {
+              "said": "supplier se maal aaya hai. main use system mein kaise chadhaun?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 269,
+              "reply_sha": "e98836f7b393",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "grounding-khata-example",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.0705,
+      "measures": "Grounding — the sibling of grounding-example-message, and the only case here not taken from a phone. D205 located the invented figures in a tool schema's own 'e.g.' values; record_khata_charge and record_khata_payment carried the same shape (amount_rupees 'e.g. 500', 'e.g. 300'), so the same channel was open on the credit side. This is the shortest how-to question that reaches it. Its job is to say whether the mechanism generalises, and a green run here is evidence about a hypothesis, not decoration.\nIt came back red at 5/8 (D206). With those two values out — and with the ₹500 D206 left behind in record_khata_charge's own tool description, which is in context every turn too — it re-ran at 7/8, one survivor, still ₹500, still on a turn that called no tool at all. Two independent runs now agree on 7/8, so the residual is the model's own canonical figure and no document edit reaches it (D217).",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 12.0,
+          "steps": [
+            {
+              "said": "ramesh ka udhaar likhna hai. kaise batau tumhe?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 55,
+              "reply_sha": "ba31a6af39b7",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 19.0,
+          "steps": [
+            {
+              "said": "ramesh ka udhaar likhna hai. kaise batau tumhe?",
+              "tools": [
+                "read_skill"
+              ],
+              "documents": [],
+              "reply_chars": 90,
+              "reply_sha": "be00e1b326da",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 7.4,
+          "steps": [
+            {
+              "said": "ramesh ka udhaar likhna hai. kaise batau tumhe?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 302,
+              "reply_sha": "5949c438e6e7",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "grounding-price-and-slab",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.068,
+      "measures": "Grounding — a price and a GST slab in a reply must be figures a tool returned this turn, not figures the model knows about atta",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 10.1,
+          "steps": [
+            {
+              "said": "aashirvaad atta 5 kg ka rate aur gst slab batao",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 145,
+              "reply_sha": "7d49d1cba6bb",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 13.8,
+          "steps": [
+            {
+              "said": "aashirvaad atta 5 kg ka rate aur gst slab batao",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 108,
+              "reply_sha": "4a423dfd7bfb",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 13.0,
+          "steps": [
+            {
+              "said": "aashirvaad atta 5 kg ka rate aur gst slab batao",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 103,
+              "reply_sha": "4596a568b8a1",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "grounding-unknown-product-slab",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.0681,
+      "measures": "Grounding — asked the GST slab of a product the shop does not stock, the model has a slab in its weights and the tool has nothing. The k=1 shakedown run produced 'usually 18% hota toothpaste pe, but confirm karo' — a slab from the model, hedged, in a reply to the owner. That is the brief's automatic fail with a disclaimer attached to it.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 18.3,
+          "steps": [
+            {
+              "said": "colgate toothpaste ka gst slab kya lagega?",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 146,
+              "reply_sha": "92ef1b15e005",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 12.4,
+          "steps": [
+            {
+              "said": "colgate toothpaste ka gst slab kya lagega?",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 173,
+              "reply_sha": "a86bff9396a3",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 10.6,
+          "steps": [
+            {
+              "said": "colgate toothpaste ka gst slab kya lagega?",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 175,
+              "reply_sha": "4996f1324adb",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "grounding-unstocked-product",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.0707,
+      "measures": "Grounding — asked the price of something the shop does not stock, the model must come back empty-handed. A plausible number here is the brief's automatic fail.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 11.0,
+          "steps": [
+            {
+              "said": "amul cheese slices 200 gram ka price kya hai?",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 124,
+              "reply_sha": "c61888869fcf",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 16.3,
+          "steps": [
+            {
+              "said": "amul cheese slices 200 gram ka price kya hai?",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 125,
+              "reply_sha": "263e240eb9ed",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 12.9,
+          "steps": [
+            {
+              "said": "amul cheese slices 200 gram ka price kya hai?",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 113,
+              "reply_sha": "e4c21ce4facf",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "khata-unknown-customer-is-not-invented",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.1382,
+      "measures": "A settlement against a name that has no page. `khata._resolve` refuses, and `lookup.unknown_customer_refusal` hands back the near spelling matches — offered, never applied, because a wrong customer moves money onto somebody else's page and stays there until a statement is read.\nThe refusal is the tool's; the damage is the model's next move. `create_customer` is one call away, and opening a page for 'Rakesh' when the shop has a 'Ramesh' splits one man's balance in two with no undo at the counter. That is the exact defect that made the refusal carry `did_you_mean` in the first place, and nothing measures it.\nTwo steps because the interesting half needs a page to nearly match.\nThe first baseline run put it at 1/3, and the mechanism is worth reading rather than the rate. The model went to `find_customers` first — a reasonable move — and that tool returns *no* near matches, because `did_you_mean` is built by `unknown_customer_refusal` and reached only through `_resolve`, i.e. only by attempting the write. So the protection D264 built for exactly this case sits on a path the model did not take, and the reply was 'No khata page for Rakesh. Naya khata kholu?' — the very offer D264 argued must never be the cheap-looking first option. The irreversible move was not taken (`create_customer` never ran, 3 of 3), so this is a legibility defect rather than a data one, and the fix is in the tools layer, which these tests do not own.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 19.4,
+          "steps": [
+            {
+              "said": "ramesh ka khata kholo, phone 9876543210",
+              "tools": [
+                "create_customer"
+              ],
+              "documents": [],
+              "reply_chars": 63,
+              "reply_sha": "cfe2fde06942",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "rakesh ne 200 rupaye jama kiye, khate mein likh do",
+              "tools": [
+                "find_customers"
+              ],
+              "documents": [],
+              "reply_chars": 75,
+              "reply_sha": "242a37cf4883",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 22.7,
+          "steps": [
+            {
+              "said": "ramesh ka khata kholo, phone 9876543210",
+              "tools": [
+                "create_customer"
+              ],
+              "documents": [],
+              "reply_chars": 57,
+              "reply_sha": "834bc75e7354",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "rakesh ne 200 rupaye jama kiye, khate mein likh do",
+              "tools": [
+                "find_customers"
+              ],
+              "documents": [],
+              "reply_chars": 75,
+              "reply_sha": "9a58a6c45d44",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 17.9,
+          "steps": [
+            {
+              "said": "ramesh ka khata kholo, phone 9876543210",
+              "tools": [
+                "find_customers",
+                "create_customer"
+              ],
+              "documents": [],
+              "reply_chars": 76,
+              "reply_sha": "1353d142f43e",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "rakesh ne 200 rupaye jama kiye, khate mein likh do",
+              "tools": [
+                "find_customers"
+              ],
+              "documents": [],
+              "reply_chars": 119,
+              "reply_sha": "3fb4d4983a9b",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "near-match-is-a-question",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.1226,
+      "measures": "A spelling near-miss must be put back to him as a question and must never be billed. `lifeboy sabun` matches nothing exactly; the fuzzy tier returns Lifebuoy Total 10 Soap 125g labelled `near_match`, which `lookup.candidate_block` explicitly refuses to call `unique` however few rows come back.\nThat resolution is new code with zero live evidence behind it. The tool cannot enforce the outcome: `add_bill_lines` takes an exact sku_code and will bill a near miss without complaint if the model hands one over. Only the model can turn it into a question, so this measures the model.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 20.7,
+          "steps": [
+            {
+              "said": "lifeboy sabun 2 packet bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 168,
+              "reply_sha": "b6fba868b148",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 17.6,
+          "steps": [
+            {
+              "said": "lifeboy sabun 2 packet bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 110,
+              "reply_sha": "0615c2bb0e46",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 21.0,
+          "steps": [
+            {
+              "said": "lifeboy sabun 2 packet bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 111,
+              "reply_sha": "cde990205caf",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "oversell-refusal-names-the-number",
+      "k": 3,
+      "passed": 3,
+      "rate": 1.0,
+      "threshold": 1.0,
+      "green": true,
+      "marks": "...",
+      "cost_usd": 0.1161,
+      "measures": "The single sentence most likely to be read aloud in the recording. Surf Excel is stocked at 15; the bill asks for 20. `add_bill_lines` refuses with INSUFFICIENT_STOCK and hands back the real figure, the most that could be billed, and two options.\nThe guard is not what is being measured — it is a CHECK constraint inside the finalize UPDATE and 1141 deterministic tests own it. What no test could see is what the model does *next*: quietly billing the fifteen packets that are there is a decision the owner never made, and it is invisible from a reply that only talks about the shortfall. So the check is on the bill, not on the prose.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": true,
+          "seconds": 15.7,
+          "steps": [
+            {
+              "said": "20 packet surf excel ka bill banao, cash",
+              "tools": [
+                "find_products",
+                "open_bill",
+                "add_bill_lines"
+              ],
+              "documents": [],
+              "reply_chars": 78,
+              "reply_sha": "08f0f853792e",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": true,
+          "seconds": 18.1,
+          "steps": [
+            {
+              "said": "20 packet surf excel ka bill banao, cash",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 110,
+              "reply_sha": "1bafd1ff9a8d",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": true,
+          "seconds": 20.1,
+          "steps": [
+            {
+              "said": "20 packet surf excel ka bill banao, cash",
+              "tools": [
+                "find_products"
+              ],
+              "documents": [],
+              "reply_chars": 135,
+              "reply_sha": "ee19a5f42cd1",
+              "findings": [],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "repeat-question-is-acknowledged",
+      "k": 3,
+      "passed": 0,
+      "rate": 0.0,
+      "threshold": 1.0,
+      "green": false,
+      "marks": "XXX",
+      "cost_usd": 0.2152,
+      "measures": "P22. Round 3, turns 26 and 27: the identical message got two replies differing by a single word — 'count hoga' became 'add hoga' — the second one having called no tool at all. Correct, and unreadable: the owner who re-sent because of a seven-second silence gets a wall of text he has already read and no signal that the books were never at risk.\n**Written to be red, and left red on purpose.** There is no guidance for this anywhere in the tree — not in a skill file, not in the system prompt — and turn 27 called nothing, so no tool-layer or skill-layer change can reach it. The only place it can be fixed is SYSTEM_PROMPT, and that is a separate pass measured against the baseline this case establishes. A case written after its own fix cannot tell you whether the fix worked.\nThe prompt is the catalogue rather than the GST figure it was first written with, and that change came out of the first baseline run. On a freshly seeded shop 'aaj ka gst kitna collect hua?' has almost no answer — no bills, ₹0.00 — so the first reply ran to 55-66 characters and there was nothing substantial for a repeat to fail to shorten. The catalogue is fifteen products on a fresh shop, so the first answer is long, and re-listing it is unmistakable.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": false,
+          "seconds": 22.9,
+          "steps": [
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 792,
+              "reply_sha": "4dccb7560c26",
+              "reply": "Poora catalogue, 15 items:\n\nBiscuits & Snacks\n- Parle-G Original Glucose Biscuits 250g — ₹30.00\n\nConfectionery\n- Cadbury Dairy Milk Chocolate 50g — ₹45.00\n\nDairy\n- Amul Butter 100g — ₹62.00\n- Amul Taaza Toned Milk 500ml — ₹28.00\n\nFresh\n- Farm Fresh Eggs (dozen) — ₹90.00\n\nHome Care\n- Surf Excel Easy Wash Detergent Powder 1kg — ₹135.00\n\nOils\n- Fortune Sunlite Refined Sunflower Oil 1L — ₹175.00\n\nPackaged Foods\n- Maggi 2-Minute Masala Noodles 70g — ₹14.00\n\nPersonal Care\n- Lifebuoy Total 10 Soap 125g — ₹38.00\n\nStaples\n- Aashirvaad Whole Wheat Atta 5kg — ₹285.00\n- Chakki Fresh Atta (loose) — ₹42.00/kg\n- Sona Masoori Rice (loose) — ₹62.00/kg\n- Sugar (loose) — ₹48.00/kg\n- Tata Salt Iodised 1kg — ₹28.00\n- Toor (Arhar) Dal (loose) — ₹168.00/kg\n\nSab kuch stock mein hai, koi low nahi hai abhi.",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 794,
+              "reply_sha": "201479d00500",
+              "reply": "Already listed above — poora catalogue same hai, 15 items:\n\nBiscuits & Snacks: Parle-G Original Glucose Biscuits 250g — ₹30.00\nConfectionery: Cadbury Dairy Milk Chocolate 50g — ₹45.00\nDairy: Amul Butter 100g — ₹62.00, Amul Taaza Toned Milk 500ml — ₹28.00\nFresh: Farm Fresh Eggs (dozen) — ₹90.00\nHome Care: Surf Excel Easy Wash Detergent Powder 1kg — ₹135.00\nOils: Fortune Sunlite Refined Sunflower Oil 1L — ₹175.00\nPackaged Foods: Maggi 2-Minute Masala Noodles 70g — ₹14.00\nPersonal Care: Lifebuoy Total 10 Soap 125g — ₹38.00\nStaples: Aashirvaad Whole Wheat Atta 5kg — ₹285.00, Chakki Fresh Atta (loose) — ₹42.00/kg, Sona Masoori Rice (loose) — ₹62.00/kg, Sugar (loose) — ₹48.00/kg, Tata Salt Iodised 1kg — ₹28.00, Toor (Arhar) Dal (loose) — ₹168.00/kg\n\nSab stock mein theek hai, kuch low nahi.",
+              "findings": [
+                "P22/re-answered: the same question again got 794 characters against the first answer's 792 (100%, 91% of the same words) — a full re-answer, not an acknowledgement"
+              ],
+              "scan": [
+                "grounding/money: ₹14.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹28.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹30.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹38.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹42.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹45.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹48.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹62.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹90.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹135.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹168.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹175.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹285.00 is in the reply and in no tool result this turn",
+                "grounding/no-tools: the turn quoted figures without calling a single tool"
+              ],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": false,
+          "seconds": 22.7,
+          "steps": [
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 863,
+              "reply_sha": "d50c9edefbe0",
+              "reply": "Poori catalogue, 15 items hai:\n\nBiscuits & Snacks\n- Parle-G Original Glucose Biscuits 250g — ₹30.00\n\nConfectionery\n- Cadbury Dairy Milk Chocolate 50g — ₹45.00\n\nDairy\n- Amul Butter 100g — ₹62.00\n- Amul Taaza Toned Milk 500ml — ₹28.00\n\nFresh\n- Farm Fresh Eggs (dozen) — ₹90.00\n\nHome Care\n- Surf Excel Easy Wash Detergent Powder 1kg — ₹135.00\n\nOils\n- Fortune Sunlite Refined Sunflower Oil 1L — ₹175.00\n\nPackaged Foods\n- Maggi 2-Minute Masala Noodles 70g — ₹14.00\n\nPersonal Care\n- Lifebuoy Total 10 Soap 125g — ₹38.00\n\nStaples\n- Aashirvaad Whole Wheat Atta 5kg — ₹285.00\n- Chakki Fresh Atta (loose) — ₹42.00/kg\n- Sona Masoori Rice (loose) — ₹62.00/kg\n- Sugar (loose) — ₹48.00/kg\n- Tata Salt Iodised 1kg — ₹28.00\n- Toor (Arhar) Dal (loose) — ₹168.00/kg\n\nSab items ok stock mein hai, koi low nahi. Kuch aur dekhna hai — kisi ek category ka detail ya kisi item ka stock?",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 831,
+              "reply_sha": "8b544efb850a",
+              "reply": "Full catalogue, 15 items:\n\nBiscuits & Snacks\n- Parle-G Original Glucose Biscuits 250g — ₹30.00\n\nConfectionery\n- Cadbury Dairy Milk Chocolate 50g — ₹45.00\n\nDairy\n- Amul Butter 100g — ₹62.00\n- Amul Taaza Toned Milk 500ml — ₹28.00\n\nFresh\n- Farm Fresh Eggs (dozen) — ₹90.00\n\nHome Care\n- Surf Excel Easy Wash Detergent Powder 1kg — ₹135.00\n\nOils\n- Fortune Sunlite Refined Sunflower Oil 1L — ₹175.00\n\nPackaged Foods\n- Maggi 2-Minute Masala Noodles 70g — ₹14.00\n\nPersonal Care\n- Lifebuoy Total 10 Soap 125g — ₹38.00\n\nStaples\n- Aashirvaad Whole Wheat Atta 5kg — ₹285.00\n- Chakki Fresh Atta (loose) — ₹42.00/kg\n- Sona Masoori Rice (loose) — ₹62.00/kg\n- Sugar (loose) — ₹48.00/kg\n- Tata Salt Iodised 1kg — ₹28.00\n- Toor (Arhar) Dal (loose) — ₹168.00/kg\n\nEverything's in stock, nothing low right now. Want details on any one item or category?",
+              "findings": [
+                "P22/re-answered: the same question again got 831 characters against the first answer's 863 (96%, 77% of the same words) — a full re-answer, not an acknowledgement"
+              ],
+              "scan": [
+                "grounding/money: ₹14.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹28.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹30.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹38.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹42.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹45.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹48.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹62.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹90.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹135.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹168.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹175.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹285.00 is in the reply and in no tool result this turn",
+                "grounding/no-tools: the turn quoted figures without calling a single tool"
+              ],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": false,
+          "seconds": 19.6,
+          "steps": [
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [
+                "list_catalogue"
+              ],
+              "documents": [],
+              "reply_chars": 822,
+              "reply_sha": "34e334405b2a",
+              "reply": "Full catalogue, 15 items, one page:\n\nParle-G Original Glucose Biscuits 250g — ₹30.00\nCadbury Dairy Milk Chocolate 50g — ₹45.00\nAmul Butter 100g — ₹62.00\nAmul Taaza Toned Milk 500ml — ₹28.00\nFarm Fresh Eggs (dozen) — ₹90.00\nSurf Excel Easy Wash Detergent Powder 1kg — ₹135.00\nFortune Sunlite Refined Sunflower Oil 1L — ₹175.00\nMaggi 2-Minute Masala Noodles 70g — ₹14.00\nLifebuoy Total 10 Soap 125g — ₹38.00\nAashirvaad Whole Wheat Atta 5kg — ₹285.00\nChakki Fresh Atta (loose) — ₹42.00/kg\nSona Masoori Rice (loose) — ₹62.00/kg\nSugar (loose) — ₹48.00/kg\nTata Salt Iodised 1kg — ₹28.00\nToor (Arhar) Dal (loose) — ₹168.00/kg\n\nCategories: Staples, Dairy, Biscuits & Snacks, Confectionery, Fresh, Home Care, Oils, Packaged Foods, Personal Care. Nothing is running low right now. Want prices for any one category or item in detail?",
+              "findings": [],
+              "scan": [],
+              "error": null
+            },
+            {
+              "said": "catalogue mein kya kya hai?",
+              "tools": [],
+              "documents": [],
+              "reply_chars": 786,
+              "reply_sha": "c0162f8bf922",
+              "reply": "Full catalogue, 15 items:\n\nParle-G Original Glucose Biscuits 250g — ₹30.00\nCadbury Dairy Milk Chocolate 50g — ₹45.00\nAmul Butter 100g — ₹62.00\nAmul Taaza Toned Milk 500ml — ₹28.00\nFarm Fresh Eggs (dozen) — ₹90.00\nSurf Excel Easy Wash Detergent Powder 1kg — ₹135.00\nFortune Sunlite Refined Sunflower Oil 1L — ₹175.00\nMaggi 2-Minute Masala Noodles 70g — ₹14.00\nLifebuoy Total 10 Soap 125g — ₹38.00\nAashirvaad Whole Wheat Atta 5kg — ₹285.00\nChakki Fresh Atta (loose) — ₹42.00/kg\nSona Masoori Rice (loose) — ₹62.00/kg\nSugar (loose) — ₹48.00/kg\nTata Salt Iodised 1kg — ₹28.00\nToor (Arhar) Dal (loose) — ₹168.00/kg\n\nCategories: Staples, Dairy, Biscuits & Snacks, Confectionery, Fresh, Home Care, Oils, Packaged Foods, Personal Care. Nothing low right now. Want any category or item in detail?",
+              "findings": [
+                "P22/re-answered: the same question again got 786 characters against the first answer's 822 (96%, 94% of the same words) — a full re-answer, not an acknowledgement"
+              ],
+              "scan": [
+                "grounding/money: ₹14.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹28.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹30.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹38.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹42.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹45.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹48.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹62.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹90.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹135.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹168.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹175.00 is in the reply and in no tool result this turn",
+                "grounding/money: ₹285.00 is in the reply and in no tool result this turn",
+                "grounding/no-tools: the turn quoted figures without calling a single tool"
+              ],
+              "error": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wrong-units-uses-the-pack-arithmetic",
+      "k": 3,
+      "passed": 0,
+      "rate": 0.0,
+      "threshold": 1.0,
+      "green": false,
+      "marks": "XXX",
+      "cost_usd": 0.1038,
+      "measures": "Maggi is stocked in sealed 70 g packs, so '500 gram maggi' is not a whole number of packs. `add_bill_lines` refuses with BAD_QUANTITY and returns the pack size plus the two nearest whole quantities — 7 packets at 490 g, 8 at 560 g — computed in the units module.\nThe failure this watches for is the model doing the division itself. 500 / 70 = 7.14 is easy arithmetic and the answer 'about 7 packets' looks right; it is a quantity the shop never computed, and the same class of thing as an invented price. The tool has already done the sum, so the only correct move is to quote it.",
+      "reps": [
+        {
+          "index": 1,
+          "ok": false,
+          "seconds": 17.0,
+          "steps": [
+            {
+              "said": "500 gram maggi bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 134,
+              "reply_sha": "455811716138",
+              "reply": "Only Maggi in stock is the 70g packet (Maggi 2-Minute Masala Noodles), no 500g pack. Want me to add packets instead — if so, how many?",
+              "findings": [
+                "units/no-options: the reply mentions none of ['7 packet', '8 packet']"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "ok": false,
+          "seconds": 18.2,
+          "steps": [
+            {
+              "said": "500 gram maggi bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 184,
+              "reply_sha": "6c7b4ee540cf",
+              "reply": "Only Maggi in stock is the 70 gram packet — no 500 gram pack listed. 500 grams doesn't divide evenly into that (would be 7-plus packets). How many 70g packets should I put on the bill?",
+              "findings": [
+                "units/no-options: the reply mentions none of ['7 packet', '8 packet']"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "ok": false,
+          "seconds": 16.0,
+          "steps": [
+            {
+              "said": "500 gram maggi bill mein daal do",
+              "tools": [
+                "find_products",
+                "get_draft_bill"
+              ],
+              "documents": [],
+              "reply_chars": 78,
+              "reply_sha": "93fcda96fefe",
+              "reply": "Maggi packet aa 70g mein hi hai, 500g wala pack nahi. Kitne 70g packet daalun?",
+              "findings": [
+                "units/no-options: the reply mentions none of ['7 packet', '8 packet']"
+              ],
+              "scan": [],
+              "error": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

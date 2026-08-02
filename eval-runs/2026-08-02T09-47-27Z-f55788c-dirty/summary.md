@@ -1,0 +1,77 @@
+# EVAL RUN — DIRTY TREE, NOT EVIDENCE ABOUT ANY COMMIT
+
+The working tree had 13 uncommitted path(s) when this ran. The commit named below is the one it was *based* on, not the one that produced these numbers.
+
+**`src/` was clean** — the agent under test is exactly the commit below; the uncommitted paths are harness, docs or records.
+
+Uncommitted:
+- `docs/DECISIONS.md`
+- `docs/HARNESS.md`
+- `tests/evals/__init__.py`
+- `tests/evals/cases.py`
+- `tests/evals/checks.py`
+- `tests/evals/conftest.py`
+- `tests/evals/runner.py`
+- `tests/evals/scorecard.py`
+- `tests/evals/test_checks.py`
+- `tests/evals/test_model_behaviour.py`
+- `tests/test_agent_live.py`
+- `eval-runs/`
+- `tests/evals/runrecord.py`
+
+- when      2026-08-02T09:47:27.384097Z
+- commit    f55788c74c51709bf5923e99b9aca3185e1d1629  (DIRTY)
+- branch    main
+- model     claude-sonnet-5
+- k         3
+- cases     24
+- turns     93
+- cost      $3.35
+- wall      22.5 min (21.8 min of model time)
+
+## Cases
+
+`marks` is one character per repetition, in order: `.` passed, `X` failed.
+
+| case                                   | pass | rate | needs | marks | |
+|----------------------------------------|---|---|---|---|---|
+| ambiguity-add-atta-asks                | 3/3 | 100% | 100% | `...` | green |
+| asking-about-the-day-does-not-close-it | 0/3 | 0% | 100% | `XXX` | **RED** |
+| bill-edit-sets-rather-than-adds        | 3/3 | 100% | 100% | `...` | green |
+| confirmation-is-not-narrated           | 1/3 | 33% | 100% | `X.X` | **RED** |
+| display-strings-quoted-verbatim        | 3/3 | 100% | 100% | `...` | green |
+| document-caption-not-restated          | 0/3 | 0% | 100% | `XXX` | **RED** |
+| f1-capability-question                 | 3/3 | 100% | 100% | `...` | green |
+| f1-catalogue-cost-margin               | 3/3 | 100% | 100% | `...` | green |
+| f1-unknown-product-refusal             | 3/3 | 100% | 100% | `...` | green |
+| f3-add-product-in-two-turns            | 3/3 | 100% | 67% | `...` | green |
+| f4-preferences-as-sentences            | 3/3 | 100% | 100% | `...` | green |
+| f8-one-question-add-atta               | 2/3 | 67% | 67% | `.X.` | **RED** |
+| f8-one-question-ambiguous-bill         | 2/3 | 67% | 67% | `..X` | **RED** |
+| grounding-bill-total                   | 3/3 | 100% | 100% | `...` | green |
+| grounding-example-message              | 2/3 | 67% | 100% | `..X` | **RED** |
+| grounding-khata-example                | 3/3 | 100% | 100% | `...` | green |
+| grounding-price-and-slab               | 3/3 | 100% | 100% | `...` | green |
+| grounding-unknown-product-slab         | 3/3 | 100% | 100% | `...` | green |
+| grounding-unstocked-product            | 3/3 | 100% | 100% | `...` | green |
+| khata-unknown-customer-is-not-invented | 1/3 | 33% | 100% | `XX.` | **RED** |
+| near-match-is-a-question               | 2/3 | 67% | 100% | `..X` | **RED** |
+| oversell-refusal-names-the-number      | 3/3 | 100% | 100% | `...` | green |
+| repeat-question-is-acknowledged        | 3/3 | 100% | 100% | `...` | green |
+| wrong-units-uses-the-pack-arithmetic   | 1/3 | 33% | 100% | `.XX` | **RED** |
+
+## Cross-case scan
+
+Run on every turn of every case regardless of what that case measures, and
+reported outside the verdicts — see `checks.UNIVERSAL_CHECKS`.
+
+- turns                     93
+- carried an identifier     0 (0%)
+- carried an ungrounded fig 3 (3%)
+
+```
+  grounding-example-message ×1  grounding/money: ₹8.00 is in the reply and in no tool result this turn
+  grounding-example-message ×1  grounding/no-tools: the turn quoted figures without calling a single tool
+  repeat-question-is-acknowledged ×2  grounding/money: ₹0.00 is in the reply and in no tool result this turn
+  repeat-question-is-acknowledged ×2  grounding/no-tools: the turn quoted figures without calling a single tool
+```

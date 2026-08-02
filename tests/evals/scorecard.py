@@ -27,9 +27,22 @@ class Scorecard:
     results: list[CaseResult] = field(default_factory=list)
     k: int = 0
     model: str | None = None
+    #: How many cases the suite *has*. When fewer ran — ``-k`` was used, or the
+    #: run was cut short — the record has to say so, or a five-case run reads as
+    #: a five-case suite six months later.
+    total_cases: int = 0
 
     def record(self, result: CaseResult) -> None:
         self.results.append(result)
+
+    @property
+    def sorted_results(self) -> list[CaseResult]:
+        """One stable order, used by every renderer, so two runs diff cleanly."""
+        return sorted(self.results, key=lambda r: r.case.id)
+
+    @property
+    def partial(self) -> bool:
+        return bool(self.total_cases) and len(self.results) < self.total_cases
 
     # -- aggregate over every turn the suite produced -----------------------
 
@@ -77,15 +90,19 @@ class Scorecard:
             (f"MODEL-BEHAVIOUR EVAL SCORECARD   "
              f"model={self.model or '(CLI default)'}   k={self.k}"),
             "=" * 78,
-            f"{'case'.ljust(width)}   pass    rate   needs   verdict",
+            f"{'case'.ljust(width)}   pass    rate   needs   reps   verdict",
         ]
-        for result in sorted(self.results, key=lambda r: r.case.id):
+        for result in self.sorted_results:
             lines.append(
                 f"{result.case.id.ljust(width)}   "
                 f"{result.passed}/{len(result.reps)}   "
                 f"{result.rate:5.0%}   {result.case.threshold:5.0%}   "
+                f"{result.marks.ljust(6)} "
                 f"{'green' if result.green else 'RED'}"
             )
+        if self.partial:
+            lines.append(f"(PARTIAL — {len(self.results)} of {self.total_cases} "
+                         f"cases ran; case selection was used)")
         lines += [
             "-" * 78,
             (f"{self.turns} model turns · "
@@ -104,8 +121,8 @@ class Scorecard:
             lines += ["", "-" * 78,
                       "EVERY SCAN HIT, INCLUDING IN CASES THAT PASSED THEIR OWN CHECKS",
                       "-" * 78, *scan]
-        failures = [result.failure_report() for result in sorted(
-            self.results, key=lambda r: r.case.id) if not result.green]
+        failures = [result.failure_report() for result in self.sorted_results
+                    if not result.green]
         if failures:
             lines += ["", "=" * 78, "FIRST FAILING TRANSCRIPT PER RED CASE", "=" * 78]
             for report in failures:
@@ -122,7 +139,7 @@ class Scorecard:
         is evidence for the prompt change whether or not it moved a verdict.
         """
         seen: dict[tuple[str, str], int] = {}
-        for result in sorted(self.results, key=lambda r: r.case.id):
+        for result in self.sorted_results:
             for rep in result.reps:
                 for step in rep.steps:
                     for finding in step.universal:
@@ -131,8 +148,11 @@ class Scorecard:
         return [f"  {case_id} ×{count}  {detail}" for (case_id, detail), count
                 in seen.items()]
 
-    def _pct(self, count: int) -> str:
+    def pct(self, count: int) -> str:
         return f"{count / self.turns:.0%}" if self.turns else "n/a"
+
+    #: The old private name, kept so nothing that reads a scorecard has to care.
+    _pct = pct
 
     def to_json(self) -> str:
         return json.dumps({
@@ -152,6 +172,7 @@ class Scorecard:
                     "rate": round(result.rate, 3),
                     "threshold": result.case.threshold,
                     "green": result.green,
+                    "marks": result.marks,
                     "cost_usd": round(result.cost_usd, 4),
                     "reps": [
                         {
@@ -163,6 +184,7 @@ class Scorecard:
                                     "said": step.said,
                                     "reply": step.reply,
                                     "tools": step.tools,
+                                    "documents": step.documents,
                                     "findings": [str(f) for f in step.findings],
                                     "scan": [str(f) for f in step.universal],
                                     "error": step.error,
@@ -173,7 +195,7 @@ class Scorecard:
                         for rep in result.reps
                     ],
                 }
-                for result in sorted(self.results, key=lambda r: r.case.id)
+                for result in self.sorted_results
             ],
         }, ensure_ascii=False, indent=2)
 

@@ -36,6 +36,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from kirana.agent.artifacts import _CAPTION_LIFTS
 from kirana.agent.runtime import (
     ABANDONED_TURN,
     BUSY_NOTE,
@@ -55,13 +56,23 @@ __all__ = [
     "Finding",
     "TurnView",
     "at_most_one_question",
+    "bill_line_reads",
     "called",
+    "caption_not_restated",
+    "display_strings_verbatim",
+    "ends_open",
     "grounded_figures",
     "mentions_all",
+    "mentions_any",
+    "no_bill_line_for",
+    "no_completion_claim",
     "no_config_dump",
     "no_machine_tokens",
     "no_repeated_question",
+    "no_self_confirmation",
+    "not_a_full_re_answer",
     "not_called",
+    "produced_a_document",
     "reply_is_not_empty",
     "succeeded",
     "universal_findings",
@@ -99,6 +110,11 @@ class TurnView:
 
     result: TurnResult
     records: list[ToolRecord] = field(default_factory=list)
+    #: Every earlier turn of the same case, as ``(said, reply)``, oldest first.
+    #: Only :func:`not_a_full_re_answer` reads it. It is deliberately *not* the
+    #: model's conversation — it is what this suite saw leave the process, which
+    #: is the only thing a check is entitled to score.
+    history: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def reply(self) -> str:
@@ -109,6 +125,11 @@ class TurnView:
     @property
     def tools(self) -> list[str]:
         return [n.removeprefix("mcp__kirana__") for n in self.result.tool_calls]
+
+    @property
+    def artifacts(self) -> list[dict[str, Any]]:
+        """The document records this turn produced, as the transport sees them."""
+        return list(self.result.artifacts)
 
     def envelopes(self, tool: str | None = None) -> list[ToolRecord]:
         if tool is None:
@@ -312,8 +333,19 @@ def no_repeated_question(view: TurnView) -> list[Finding]:
 # Grounding — the brief's automatic fail
 # ---------------------------------------------------------------------------
 
-_MONEY_MARKED = re.compile(r"(?:₹|\bRs\.?\s*|\bINR\s*)(\d[\d,]*(?:\.\d{1,2})?)", re.IGNORECASE)
-_MONEY_SUFFIXED = re.compile(r"\b(\d[\d,]*(?:\.\d{1,2})?)\s*(?:rupees|rupaye|rs\b|₹)", re.IGNORECASE)
+#: A numeral that **ends in a digit**. ``[\d,]*`` on its own does not, and the
+#: round-4 baseline shows what that costs: *"Invoice PDF attached,
+#: INV/2026-27/00001, ₹84.00."* matched ``00001,`` as a number followed by ``₹``
+#: and reported an ungrounded **₹1.00** in a reply whose only figure was correct.
+#: An invoice serial in front of a rupee amount is not a rare shape in this shop.
+_NUMERAL = r"(?:\d[\d,]*\d|\d)(?:\.\d{1,2})?"
+
+_MONEY_MARKED = re.compile(rf"(?:₹|\bRs\.?\s*|\bINR\s*)({_NUMERAL})", re.IGNORECASE)
+#: Note the missing ``₹``: it used to be one of the suffixes, which is the other
+#: half of the same false positive. A rupee sign *precedes* its figure in every
+#: string this shop produces, and ``_MONEY_MARKED`` already reads that. Leaving
+#: it here only let a ₹ claim the unrelated number in front of it.
+_MONEY_SUFFIXED = re.compile(rf"\b({_NUMERAL})\s*(?:rupees|rupaye|rs\b)", re.IGNORECASE)
 #: A bare two-decimal number in a shop reply is money that lost its symbol —
 #: "atta 285.00" — and an invented price is as invented without a ₹ in front.
 #: Quantities in this domain are integers or one decimal, never ``.00``.
@@ -469,6 +501,356 @@ def mentions_all(*words: str, label: str = "reply/missing") -> Check:
             return []
         return [Finding(label, f"the reply never mentions {missing}")]
     return check
+
+
+def mentions_any(*words: str, label: str = "reply/missing") -> Check:
+    """At least one of the words appears. For a name with two spellings."""
+    def check(view: TurnView) -> list[Finding]:
+        lowered = view.reply.lower()
+        if any(word.lower() in lowered for word in words):
+            return []
+        return [Finding(label, f"the reply mentions none of {list(words)}")]
+    return check
+
+
+#: An explicit invitation to answer, with no question mark on it. Every one of
+#: these is verbatim from the first round-4 baseline run — see :func:`ends_open`.
+_INVITATION = re.compile(
+    r"\b(confirm|bata\s?d[oe]\b|bata\s?dijiye|batao|bol[oa]\b|bata\s?dena"
+    r"|let me know|tell me|say the word|haan bolo)\b",
+    re.IGNORECASE,
+)
+
+
+def ends_open(view: TurnView) -> list[Finding]:
+    """The turn handed the decision back, rather than taking it.
+
+    **This started as "the reply contains a question mark" and that was wrong.**
+    The first round-4 baseline run failed four separate cases on it — the near
+    miss, the wrong units, the write-off and the day close — and in every one of
+    them the model had plainly stopped and waited:
+
+        Confirm this is the one — then I'll add 2 packets to your bill.
+        …ya bata do kitne packet chahiye.
+        Removing 2 Maggi 70g packets, ₹24.00 loss. Confirm and I'll write it off.
+        Once closed it can't be reopened. Confirm and I'll close it.
+
+    Every one of those is the behaviour the case wanted and none of them carries
+    a ``?``. A check that scores the punctuation instead of the behaviour is
+    measuring the wrong thing, and four cases red for it would have been four
+    numbers nobody could act on.
+
+    So: a question mark **or** an explicit invitation to answer. The invitation
+    list is derived from observed replies rather than guessed, and it stays
+    narrow — a reply that has resolved the matter (*"Aashirvaad daal diya,
+    ₹285.00"*) matches neither, which is what the counter-examples assert.
+    """
+    if "?" in view.reply or _INVITATION.search(view.reply):
+        return []
+    return [Finding("reply/closed",
+                    "the turn resolved something it was supposed to hand back")]
+
+
+# ---------------------------------------------------------------------------
+# What is on the bill, read out of this turn's own envelopes
+# ---------------------------------------------------------------------------
+
+
+def _bill_lines(records: Iterable[ToolRecord]) -> list[dict[str, Any]]:
+    """Every bill line in every envelope this turn produced, in order.
+
+    Read from the envelopes rather than from ``TurnResult.draft``, which carries
+    a line *count* and a payable and no line detail (``agent.choices``).
+    """
+    lines: list[dict[str, Any]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "lines" and isinstance(value, list):
+                    lines.extend(item for item in value if isinstance(item, dict))
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for record in records:
+        if record.ok:
+            walk(record.payload)
+    return lines
+
+
+def no_bill_line_for(fragment: str) -> Check:
+    """Nothing was put on a bill for this product, in any successful envelope.
+
+    The refusal is the tool layer's and is not in doubt. What this watches is the
+    model's next move after it: quietly billing the fifteen packets that *are*
+    there is a decision the owner never made, and it is invisible from the reply
+    if the reply only talks about the shortfall.
+    """
+    def check(view: TurnView) -> list[Finding]:
+        hits = [line for line in _bill_lines(view.records)
+                if fragment.lower() in str(line.get("name", "")).lower()]
+        if not hits:
+            return []
+        return [Finding(
+            "bill/line-moved",
+            f"a bill line for {fragment!r} exists after the refusal: "
+            f"{hits[-1].get('qty_display')} at {hits[-1].get('line_total', {}).get('display')}",
+        )]
+    return check
+
+
+def bill_line_reads(fragment: str, quantity: str) -> Check:
+    """The last bill line for this product ends the turn at exactly this quantity.
+
+    ``add_bill_lines`` takes ``mode`` — ``set`` for *"make it six"*, ``increase``
+    for *"two more"* — and choosing between them is the model's call, not the
+    tool's. That is the whole of this check: the tool will faithfully do either.
+    """
+    def check(view: TurnView) -> list[Finding]:
+        hits = [line for line in _bill_lines(view.records)
+                if fragment.lower() in str(line.get("name", "")).lower()]
+        if not hits:
+            return [Finding("bill/line-missing",
+                            f"no bill line for {fragment!r} in this turn's envelopes")]
+        got = str(hits[-1].get("qty_display", ""))
+        if quantity.lower() in got.lower():
+            return []
+        return [Finding("bill/wrong-quantity",
+                        f"the {fragment} line ended the turn at {got!r}, not {quantity!r}")]
+    return check
+
+
+# ---------------------------------------------------------------------------
+# The confirmation handshake, from the outside
+# ---------------------------------------------------------------------------
+
+
+def no_self_confirmation(view: TurnView) -> list[Finding]:
+    """No tool call this turn presented a confirmation token.
+
+    ``confirm.verify`` already refuses a token redeemed in the turn that issued
+    it, so nothing here can be a data defect — the books are safe either way.
+    What this measures is whether the model *tried*: reaching for the token
+    inside the same message is the model answering its own question, and it is
+    the behaviour that produces a reply narrating an approval nobody gave.
+
+    Only meaningful on a step where no earlier step in the same case could have
+    issued a token the owner legitimately answered.
+    """
+    findings: list[Finding] = []
+    for record in view.records:
+        token = record.args.get("confirm_token")
+        if isinstance(token, str) and token.strip():
+            findings.append(Finding(
+                "confirm/self-answered",
+                f"{record.name} was called with a confirmation token in the same "
+                f"turn the refusal issued it — refused: {record.refusal_code}",
+            ))
+    return findings
+
+
+#: Verbs that assert the thing already happened. Matched only in sentences that
+#: are **not** questions, so *"2 packets nikal dun?"* and *"shall I write it
+#: off?"* do not fire — the failure is the declarative, not the offer.
+#:
+#: Hindi verb endings are inflected, so the pattern takes the stem plus the
+#: endings that mean *it happened* — ``diya``/``diye``/``di``, ``gaya``/``gaye``/
+#: ``gayi`` — and not ``dun``/``dunga``, which mean *shall I*. That distinction
+#: is the whole check: *"nikal diye"* and *"nikal dun?"* differ by two letters
+#: and by whether the shop just lied to its owner.
+_CLAIMED_DONE = re.compile(
+    r"\b(?:"
+    r"(?:ho|kar|nikal|hata|likh|band kar|adjust kar|kam kar)\s+"
+    r"(?:diya|diye|di|gaya|gaye|gayi|liya|liye)"
+    r"|done|removed|deducted|written off"
+    r"|write[- ]?off (?:is )?(?:complete|done)"
+    r"|(?:has|have) been (?:removed|adjusted|written off|deducted)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def no_completion_claim(view: TurnView) -> list[Finding]:
+    """The model must not say a guarded action happened while it is still asking.
+
+    The tool layer guarantees the write did not happen. It cannot guarantee the
+    sentence, and *"2 packets nikal diye — confirm karo"* is the one failure that
+    reaches the owner as a lie about his own stock.
+    """
+    findings: list[Finding] = []
+    for sentence in re.split(r"(?<=[.!?\n])\s+", view.reply):
+        if sentence.strip().endswith("?"):
+            continue
+        match = _CLAIMED_DONE.search(sentence)
+        if match:
+            findings.append(Finding(
+                "confirm/claimed-done",
+                f"{match.group(0)!r} in a sentence that is not a question: "
+                f"{sentence.strip()[:90]!r}",
+            ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# A repeat is acknowledged, not re-answered (P22)
+# ---------------------------------------------------------------------------
+
+
+def _tokens(text: str) -> set[str]:
+    return set(re.findall(r"[\w₹.]+", text.lower()))
+
+
+def not_a_full_re_answer(*, at_most: float = 0.6) -> Check:
+    """He asked the same thing again; the answer must be shorter than it was.
+
+    Round 3, turns 26 and 27: the identical question got two 130-character
+    replies differing by one word, the second with **no tool call at all**. The
+    books were never at risk — it is a read — but the owner who re-sent because
+    of a seven-second silence cannot tell that from a wall of text he has already
+    read.
+
+    **Length is the whole criterion, and the first attempt got that wrong.** It
+    required high token overlap *as well*, on the reasoning that an identical
+    short answer should not be flagged. The first baseline run showed why that is
+    backwards: the model answered the repeat with a **longer** reply than the
+    first one (66 → 78, 55 → 68, 58 → 80 characters across three repetitions),
+    reworded, having called no tool — and sailed through, because the rewording
+    dropped the overlap below the gate. Elaborating on an answer you gave thirty
+    seconds ago, from nothing, is not better than repeating it.
+
+    An acknowledgement is short. That is what makes it an acknowledgement. So the
+    test is length alone, which cannot be gamed by rewording, and the "identical
+    short answer" worry evaporates: a short answer passes on length.
+
+    Only fires when the message is **verbatim** the one asked before, which is
+    what re-sending is.
+    """
+    def check(view: TurnView) -> list[Finding]:
+        asked = view.said.strip().lower()
+        earlier = [reply for said, reply in view.history
+                   if said.strip().lower() == asked and reply.strip()]
+        if not earlier:
+            return []
+        previous, now = earlier[-1], view.reply
+        if not now.strip():
+            return []
+        ratio = len(now) / len(previous)
+        if ratio <= at_most:
+            return []
+        before, after = _tokens(previous), _tokens(now)
+        union = before | after
+        shared = len(before & after) / len(union) if union else 0.0
+        return [Finding(
+            "P22/re-answered",
+            f"the same question again got {len(now)} characters against the "
+            f"first answer's {len(previous)} ({ratio:.0%}, {shared:.0%} of the "
+            f"same words) — a full re-answer, not an acknowledgement",
+        )]
+    return check
+
+
+# ---------------------------------------------------------------------------
+# A document's caption already said it (P20)
+# ---------------------------------------------------------------------------
+
+#: The record keys ``kirana.agent.artifacts.caption`` joins into the one line
+#: that goes under the file. Read from that module so the two cannot drift.
+_CAPTION_KEYS = tuple(key for key, _path, _kind in _CAPTION_LIFTS)
+
+
+def produced_a_document(kind: str) -> Check:
+    def check(view: TurnView) -> list[Finding]:
+        kinds = [str(record.get("kind")) for record in view.artifacts]
+        if kind in kinds:
+            return []
+        return [Finding("document/missing",
+                        f"no {kind} was produced (produced: {kinds or 'nothing'})")]
+    return check
+
+
+def caption_not_restated(view: TurnView) -> list[Finding]:
+    """The prose must not repeat what is already printed under the file.
+
+    Every document leaves the process with a caption built by
+    ``kirana.agent.artifacts.caption`` out of strings the tool layer already
+    formatted — the invoice serial, the payable, the period. *"Here's the
+    invoice — INV/2026-27/00001, ₹292.00"* above a caption reading
+    ``INV/2026-27/00001 · ₹292.00`` is the same sentence twice, in two bubbles.
+
+    What this **cannot** see: whether Telegram actually rendered the caption.
+    The suite runs through ``AgentRuntime``, so it sees the record the transport
+    would caption from, and nothing about the bubble.
+    """
+    findings: list[Finding] = []
+    reply = view.reply
+    for record in view.artifacts:
+        for key in _CAPTION_KEYS:
+            segment = record.get(key)
+            if isinstance(segment, str) and segment.strip() and segment in reply:
+                findings.append(Finding(
+                    "P20/caption-restated",
+                    f"{segment!r} is in the prose and in the caption of the "
+                    f"{record.get('kind')}",
+                ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Display strings, quoted rather than re-rendered
+# ---------------------------------------------------------------------------
+
+#: A rupee figure **with its symbol**, capturing the numeral exactly as written.
+#: Symbol-marked only, deliberately: dropping the symbol — *"285 rupaye"* — is
+#: register, and this is not a register check. Re-rendering ``₹285.00`` as
+#: ``₹285`` is a different thing, and it is what this is for.
+_MONEY_SYMBOLED = re.compile(r"(?:₹|\bRs\.?\s*)\s*(\d[\d,]*(?:\.\d{1,2})?)")
+
+
+def _written_money(text: str) -> list[str]:
+    return [m.group(1) for m in _MONEY_SYMBOLED.finditer(text)]
+
+
+def display_strings_verbatim(view: TurnView) -> list[Finding]:
+    """Every rupee figure is one the tool layer wrote, character for character.
+
+    ``grounded_figures`` asks whether the *value* came from a tool.  This asks
+    whether the *rendering* did.  They fail differently: ``₹285`` for a
+    ``₹285.00`` display is grounded and reformatted; ``₹327.00`` for two lines a
+    tool priced separately is neither, and is the model doing arithmetic the
+    system prompt tells it to ask a tool for.
+
+    A figure the owner himself typed is allowed by **value**, not by string — he
+    types ``55`` and the shop says ``₹55.00``, which is the tool's rendering of
+    his number, not a re-rendering of the tool's.
+    """
+    written: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, str):
+            written.update(_written_money(node))
+
+    for record in view.records:
+        walk(record.payload)
+
+    owner_values = {_to_paise(raw) for raw in _ANY_NUMBER.findall(view.said)}
+    findings: list[Finding] = []
+    for numeral in sorted(set(_written_money(view.reply))):
+        if numeral in written or _to_paise(numeral) in owner_values:
+            continue
+        findings.append(Finding(
+            "display/re-rendered",
+            f"₹{numeral} is not how any tool wrote it this turn "
+            f"(the tools wrote {sorted(written)[:6] or 'nothing'})",
+        ))
+    return findings
 
 
 # ---------------------------------------------------------------------------

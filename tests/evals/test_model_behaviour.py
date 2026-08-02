@@ -11,13 +11,23 @@ Knobs:
   bot runs.
 * ``KIRANA_EVAL_REPORT`` — write the full scorecard, transcripts and all, as
   JSON to this path.
+* ``KIRANA_EVAL_RUNS_DIR`` / ``KIRANA_EVAL_NO_RECORD`` — where the durable run
+  record goes, and how to switch it off. **On by default**; see
+  ``evals.runrecord`` and ``eval-runs/README.md``.
 
-**Cost, measured rather than guessed:** at the default ``k=3`` a full run is 45
-model turns (13 cases, 15 turns per repetition) and costs **$1.70–1.85**, taking
-about 11 minutes of wall clock. That is $0.038–0.041 a turn, so ``k=1`` is about
-$0.60 and ``k=5`` about $2.90. Deliberately gated behind its own variable rather than
-``KIRANA_LIVE_TESTS``: that one is a six-call smoke test worth pennies, and
-nobody should discover the difference from a bill.
+**Cost.** 24 cases, 31 owner turns per repetition, so ``k=3`` is 93 model turns —
+see ``eval-runs/index.md`` for what each run actually cost rather than what it was
+estimated to. Round 4 roughly doubled the suite, and a full ``k=3`` sweep is now a
+few dollars and something over twenty minutes; ``k=1`` is a third of that and is
+the right shakedown before spending the rest. Deliberately gated behind its own
+variable rather than ``KIRANA_LIVE_TESTS``: that one is a handful of calls worth
+pennies, and nobody should discover the difference from a bill.
+
+A correction that affects every dollar figure recorded before round 4: the runner
+used to sum ``TurnResult.cost_usd`` across a case's steps, and that field is the
+**session's** running total rather than the turn's (``agent.turnlog``). Multi-step
+cases were therefore over-reported. :meth:`evals.runner.RepRun.cost_usd` now takes
+the maximum per session id and sums those.
 
 Each case runs against a **fresh, seeded database in a fresh directory**, one
 repetition at a time. Nothing touches ``data/``.
@@ -51,6 +61,7 @@ def eval_root(tmp_path_factory):
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c.id)
 async def test_model_behaviour(case: EvalCase, eval_root, dispatch_recorder) -> None:
     SCORECARD.k, SCORECARD.model = K, MODEL
+    SCORECARD.total_cases = len(CASES)
     result = await run_case(case, k=K, root=eval_root, recorder=dispatch_recorder,
                             model=MODEL)
     SCORECARD.record(result)

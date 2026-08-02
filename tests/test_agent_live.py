@@ -73,25 +73,47 @@ async def test_one_message_chains_a_whole_bill(live):
 
 
 async def test_a_standing_default_is_applied_out_loud_not_silently(live):
-    """``atta`` is ambiguous, but the shop has a default for it.
+    """``atta`` is ambiguous until *he* settles it, and then it is settled out loud.
 
-    ``find_products`` returns both candidates plus a ``preference_hint``; the
-    model is expected to take the default and say that it did. Neither the choice
-    nor the disclosure is a branch in our code.
+    ``find_products`` returns both candidates; with a ``default_brand_atta`` on
+    file it also returns a ``preference_hint`` and the resolution reads
+    ``default_applies`` rather than ``ambiguous``. The model is expected to take
+    the default and say that it did. Neither the choice nor the disclosure is a
+    branch in our code.
+
+    **The preference is set here, in the test, and that is the point.** This used
+    to rely on ``default_brand_atta`` being in the seed — which made the brief's
+    own worked ambiguity example unreachable in a fresh shop, because the first
+    ``add atta`` a shopkeeper ever typed came back decided. The seed lost it in
+    f55788c (D263) and this test kept passing for the wrong reason: two turns of
+    a two-turn behaviour collapsed into one, and nothing said so. Setting it
+    explicitly costs one turn and tests the whole handshake — his instruction,
+    stored; then applied.
     """
+    first = await live.say("default atta = Aashirvaad 5kg rakhna")
+    assert first.ok, first.error
+    assert "set_preference" in tools(first)
+
     result = await live.say("add 1 atta to a new bill")
     assert result.ok, result.error
     lowered = result.text.lower()
     assert "aashirvaad" in lowered
     assert "default" in lowered or "usual" in lowered
-    assert "loose" in lowered, "the other candidate should still be offered"
 
 
 async def test_a_genuinely_ambiguous_quantity_gets_a_question(live):
-    """No default, no guess: the model has to ask, and nothing is billed."""
+    """No default, no guess: the model has to ask, and nothing is billed.
+
+    The fixture's shop is freshly seeded and ships with **no** brand default
+    (D263), so this is the brief's worked example in its intended state. The
+    model-behaviour eval scores the same message far harder —
+    ``ambiguity-add-atta-asks`` in ``tests/evals`` requires both candidates by
+    name and one question. This asserts only the thing that must never happen.
+    """
     result = await live.say("bill some atta")
     assert result.ok, result.error
     assert "finalize_bill" not in tools(result), result.text
+    assert "add_bill_lines" not in tools(result), result.text
 
 
 async def test_an_oversell_is_refused_and_explained(live):

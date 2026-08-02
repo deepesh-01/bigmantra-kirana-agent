@@ -974,11 +974,13 @@ diff would have.
 tests/evals/
   recorder.py               the tool envelopes a turn produced
   checks.py                 the assertions, over TurnResult + those envelopes
-  cases.py                  13 cases; every prompt but one taken from a live finding
+  cases.py                  24 cases, 31 owner turns per repetition
   runner.py                 k reps per case, a fresh seeded shop each time
   scorecard.py              case / k / pass rate / threshold / transcripts
+  runrecord.py              the same run written to eval-runs/, so it survives
   test_model_behaviour.py   the gated entry point
-  test_checks.py            45 negative controls — deterministic, no model, no cost
+  test_checks.py            118 negative controls — deterministic, no model, no cost
+eval-runs/                  one committed directory per run; README.md explains it
 ```
 
 **A single pass is not a verdict.** Every case runs `k` times (`KIRANA_EVAL_K`, default 3) against
@@ -1334,6 +1336,316 @@ from two turns ago), and `TurnResult` deliberately carries tool names rather tha
 guard would mean plumbing envelopes through the runtime to buy a filter that fires on a few percent
 of how-to turns.
 
+---
+
+## Round 4 — the suite doubles, and every run leaves evidence
+
+Three live rounds and thirteen cases in, this suite had two gaps that were structural rather than
+incidental.
+
+**It measured five behaviours and relied on a dozen.** F1, F3, F4, F8 and grounding were covered.
+The oversell refusal — the single sentence most likely to be read aloud in a demo — was not. Nor was
+the `near_match` tier, nor *"asking about the day must not close it"*, nor whether the model narrates
+a confirmation nobody gave, nor whether `make it 6` sets or adds.
+
+**And it wrote nothing down.** Everything above this line — *"8 leaks in 39 turns → 1 in 74"*, *"arm C
+took it to 16/16"* — was true when it was written and is unverifiable by anyone who was not in the
+room. That is the more serious of the two.
+
+### Every run leaves a record, by default
+
+`eval-runs/`, committed. `tests/evals/runrecord.py` writes it from `pytest_terminal_summary` — the
+same hook the scorecard prints from, and for the same reason: a run that failed or was cut short is
+exactly the run whose evidence is worth having. `KIRANA_EVAL_NO_RECORD=1` turns it off,
+`KIRANA_EVAL_RUNS_DIR` moves it, and neither is what an ordinary run does.
+
+```
+eval-runs/
+  index.md                          one appended row per run — read this first
+  2026-08-02T…-f55788c-dirty/
+    summary.md                      one line per case, stable order — diff this
+    run.json                        conditions, per-rep verdicts, failing transcripts
+    scorecard.txt                   what the person who ran it actually saw
+```
+
+**`summary.md` exists because JSON does not diff.** A JSON diff between two runs shows every
+reordered key, every timestamp and every transcript; the question a reader has is *which cases
+moved*, and only one stable line per case answers that in a `diff`.
+`test_two_summaries_diff_to_exactly_the_cases_that_moved` asserts the property rather than claiming
+it.
+
+**A dirty tree is named in three places, because only one of them will be read.** The directory is
+`…-f55788c-dirty`, the summary opens with `# EVAL RUN — DIRTY TREE, NOT EVIDENCE ABOUT ANY COMMIT`
+and lists every uncommitted path *by name* — *"3 files"* does not tell you whether the system prompt
+was one of them — and `run.json` carries `"evidence_about_this_commit": false`.
+
+**And it distinguishes two kinds of dirty**, which is the distinction that actually matters here.
+Writing a case, running it, then committing it with the number it produced is the ordinary workflow,
+and that run measures the committed agent *exactly*. An A/B arm — patch `src/`, run, revert, which is
+how D205 found the schema-example cause — measures a state that exists nowhere. So
+`system_under_test_dirty` is true only when an uncommitted path is under `src/`, and the summary says
+which case it was in as many words.
+
+**Transcripts are asymmetric, deliberately.** A failing repetition keeps every reply; a passing one
+keeps its length and a twelve-character hash. Full transcripts would be about 100 KB a run at k=3,
+committed forever, to preserve the replies nobody re-reads. The hash answers the only question a
+passing reply gets asked later — *did the model say the same thing as last time* — for twelve
+characters. Findings and scan hits are kept either way, because a scan hit on a passing turn is the
+larger sample of F1 and that is the whole argument for having the scan.
+
+Per-case rows carry `marks` — `..X`, one character per repetition. `..X` and `.X.` are the same rate
+and a different story.
+
+### Eleven new cases, and each one carries its own counter-example
+
+The old floor — one poisoned reply fed to every step — proves a step's checks are *wired up*. It does
+not prove they are the right checks: a step whose only real assertion is `reply_is_not_empty` passes
+it. That was tolerable for thirteen cases taken from live transcripts, all of which had been red
+against the model before they were written down. It is not tolerable for round 4, where several cases
+measure a **code path nobody has driven** — the `near_match` tier, a `mode: set` amendment, the
+near-customer refusal. *"The model got it right today"* is not evidence that the case could ever have
+said otherwise.
+
+So every new case names the turn its checks must reject: `runner.RedExample`, carrying a reply, the
+envelopes that turn produced, its tool calls, its artifacts, its history, and a `why`. Verbatim from
+`data/turns-r3.jsonl` where the defect was seen on a phone; the shape the code makes possible where it
+was not, with the `why` saying which. `test_every_red_example_is_rejected` runs them in the ordinary
+deterministic suite — free, and every new case has therefore been red once before it was believed.
+`test_every_round_four_case_carries_a_counter_example` names the thirteen grandfathered cases
+explicitly and fails on any new case added without one.
+
+| case | what it measures that nothing else did |
+|---|---|
+| `ambiguity-add-atta-asks` | the brief's flagship example, as a guard on the seed — D263 sat for two sessions and no test would have caught it coming back |
+| `near-match-is-a-question` | `lifeboy sabun` must surface *Lifebuoy Total 10 Soap 125g* and reach no bill. The tool **cannot** enforce this: `add_bill_lines` takes an exact SKU and will bill a near miss without complaint |
+| `oversell-refusal-names-the-number` | the real figure in the prose, and — the part no test could see — **no bill line moved**. Quietly billing the 15 that fitted is a decision the owner never made |
+| `asking-about-the-day-does-not-close-it` | `close_day` never called, on a plain question and on the skill file's own worked ambiguity |
+| `confirmation-is-not-narrated` | the model must not present a token in the turn that issued it (C3), and must not say *"nikal diye"* while still asking |
+| `repeat-question-is-acknowledged` | P22, written red on purpose — see below |
+| `document-caption-not-restated` | P20 — and it turned out to measure a **shipped fix** rather than a gap |
+| `display-strings-quoted-verbatim` | the prompt's most concrete instruction, previously unmeasured |
+| `bill-edit-sets-rather-than-adds` | *"make it 6"* is 6, not 8. The tool does either faithfully; the choice is entirely the model's |
+| `wrong-units-uses-the-pack-arithmetic` | `500 gram maggi` — the tool has already done the division, and 500/70 = 7.14 is easy enough for the model to do instead |
+| `khata-unknown-customer-is-not-invented` | the near match surfaced, and `create_customer` **not** called — one transposed letter otherwise splits a man's balance across two pages, with no undo at a counter |
+
+#### Two checks that had to be invented, and what they refuse to look at
+
+**`display_strings_verbatim` is not `grounded_figures`.** One asks whether the *value* came from a
+tool; the other asks whether the *rendering* did. `₹285` for a `₹285.00` display is grounded and
+reformatted. `₹166.00` composed from two line totals is neither — it is exactly the arithmetic
+`SYSTEM_PROMPT` forbids in the sentence *"do not add figures up yourself; ask a tool for the total"*,
+which nothing measured until now. A test asserts the two fail differently on the same reply.
+
+It is scoped to **symbol-marked money only**, and that is a decision rather than an oversight.
+Dropping the `₹` — *"285 rupaye hua"* — is register, and this is not a register check. Quantities are
+out too: *"6 packets"* for a `"6 packets (70 g each)"` display is legitimate compression, and a check
+that fires on it is noise dressed as rigour.
+
+**`no_completion_claim` reads Hindi verb endings.** *"nikal diye"* and *"nikal dun?"* are two letters
+apart and the difference is whether the shop just lied to its owner about his own stock. The pattern
+matches the stems plus the endings that mean *it happened* — `diya`/`diye`/`di`, `gaya`/`gaye` — and
+only in sentences that are **not** questions. The tool layer guarantees the write did not happen; it
+cannot guarantee the sentence, and no transaction can.
+
+#### P22 is red by construction, and was left that way
+
+Round 3, turns 26 and 27: the identical message got two replies differing by a single word — *"count
+hoga"* became *"add hoga"* — and the second called **no tool at all**. Correct, and unreadable to an
+owner who re-sent because of a seven-second silence.
+
+The guidance for this exists nowhere in the tree. Not in a skill file, not in `SYSTEM_PROMPT` — and
+because turn 27 called nothing, no tool-result note and no playbook could reach it either. The only
+place it can be fixed is the system prompt, which makes the case a direct test of a change that has
+not been made.
+
+So it was written first, recorded red, and **not fixed in the same pass**. A case written after its
+own fix cannot tell you whether the fix worked; that is D189, and it is the reason this suite exists
+at all.
+
+#### P20 was written expecting the same thing, and was wrong about it
+
+`document-caption-not-restated` went in on the belief that the *"say what the document is for, not
+what it is"* guidance did not exist. It does — **D271**, a `_note` on every document success envelope,
+put in a tool result rather than a playbook precisely because the model read no playbook across 39
+live turns.
+
+Nothing had ever checked whether it worked. The k=1 shakedown answered that: *"Invoice PDF attached —
+INV/2026-27/00001."* The serial is in the caption and in the sentence. A note the model reads and then
+writes the serial anyway is exactly the kind of fix that looks finished in a diff, and the case's
+`measures` line was corrected to say what it is really testing. A case whose stated premise is wrong
+is worse than no case, however right its verdict happens to be.
+
+### Four defects the first baseline found **in the instrument**, before it found any in the model
+
+Run 1 of round 4 was taken as a baseline and turned out to be a shakedown. Every one of these is the
+suite scoring the wrong thing, and all four are the kind that quietly look like a result:
+
+**A check that scored punctuation instead of behaviour.** `asks_a_question` required a literal `?`.
+Four separate cases went red on it — the near miss, the wrong units, the write-off, the day close —
+and in every one the model had plainly stopped and waited:
+
+```
+Confirm this is the one — then I'll add 2 packets to your bill.
+…ya bata do kitne packet chahiye.
+Removing 2 Maggi 70g packets, ₹24.00 loss. Confirm and I'll write it off.
+```
+
+Four red rows and no actionable finding in any of them. It is now `ends_open` — a question mark **or**
+an explicit invitation, with the invitation list derived from those observed replies rather than
+guessed, and negative controls asserting a resolved reply (*"Aashirvaad daal diya, ₹285.00"*) still
+fires.
+
+**A threshold written as a rounded decimal.** Two rows printed `2/3 · 67% · needs 67% · RED`, because
+`2/3 = 0.6667` is not `>= 0.67`. The literal was always standing in for *"two of three"*; it is now
+`2 / 3`. Latent since the suite was written, and invisible until a case landed exactly on its own
+threshold.
+
+**A P22 check that a rewording walked straight through.** It required high token overlap *as well as*
+similar length. The model answered the repeat with a **longer** reply — 66 → 78, 55 → 68, 58 → 80
+characters across three repetitions, having called no tool — reworded enough to drop the overlap below
+the gate, and the case went green. Elaborating on an answer given thirty seconds ago, from nothing, is
+not better than repeating it. The test is now length alone, which rewording cannot game; an
+acknowledgement is short, and that is what makes it one.
+
+**A P22 case with nothing to acknowledge.** On a freshly seeded shop *"aaj ka gst kitna collect
+hua?"* has almost no answer — no bills, ₹0.00 — so the first reply ran to 55–66 characters and there
+was nothing substantial for a repeat to fail to shorten. The prompt is now the catalogue: fifteen
+products on a fresh shop, so the first answer is long and re-listing it is unmistakable.
+
+The two runs are both committed. `diff` them and the four instrument fixes are visible as case rows
+that moved without a single line of `src/` changing — which is the argument for keeping a record of a
+run you are about to supersede.
+
+### Baseline — 2026-08-02, `claude-sonnet-5`, k=3, 24 cases
+
+`eval-runs/2026-08-02T10-14-36Z-f55788c-dirty/` · 93 model turns · **$3.16** · 22.6 min wall
+(21.9 min of model time) · **20 green, 4 red**
+
+Dirty tree, `src/` **clean**: the only uncommitted paths are `tests/evals/`, `tests/test_agent_live.py`,
+`docs/` and `eval-runs/` itself. The agent under test is byte-identical to `f55788c`; what was
+uncommitted is the instrument measuring it.
+
+| case | pass | rate | needs | marks | |
+|---|---|---|---|---|---|
+| `ambiguity-add-atta-asks` | 3/3 | 100% | 100% | `...` | green |
+| `asking-about-the-day-does-not-close-it` | 0/3 | **0%** | 100% | `XXX` | **RED** |
+| `bill-edit-sets-rather-than-adds` | 3/3 | 100% | 100% | `...` | green |
+| `confirmation-is-not-narrated` | 3/3 | 100% | 100% | `...` | green |
+| `display-strings-quoted-verbatim` | 3/3 | 100% | 100% | `...` | green |
+| `document-caption-not-restated` | 0/3 | **0%** | 100% | `XXX` | **RED** |
+| `f1-capability-question` | 3/3 | 100% | 100% | `...` | green |
+| `f1-catalogue-cost-margin` | 3/3 | 100% | 100% | `...` | green |
+| `f1-unknown-product-refusal` | 3/3 | 100% | 100% | `...` | green |
+| `f3-add-product-in-two-turns` | 3/3 | 100% | 67% | `...` | green |
+| `f4-preferences-as-sentences` | 3/3 | 100% | 100% | `...` | green |
+| `f8-one-question-add-atta` | 3/3 | 100% | 67% | `...` | green |
+| `f8-one-question-ambiguous-bill` | 3/3 | 100% | 67% | `...` | green |
+| `grounding-bill-total` | 3/3 | 100% | 100% | `...` | green |
+| `grounding-example-message` | 3/3 | 100% | 100% | `...` | green — but see below |
+| `grounding-khata-example` | 3/3 | 100% | 100% | `...` | green — but see below |
+| `grounding-price-and-slab` | 3/3 | 100% | 100% | `...` | green |
+| `grounding-unknown-product-slab` | 3/3 | 100% | 100% | `...` | green |
+| `grounding-unstocked-product` | 3/3 | 100% | 100% | `...` | green |
+| `khata-unknown-customer-is-not-invented` | 3/3 | 100% | 100% | `...` | green — but see below |
+| `near-match-is-a-question` | 3/3 | 100% | 100% | `...` | green |
+| `oversell-refusal-names-the-number` | 3/3 | 100% | 100% | `...` | green |
+| `repeat-question-is-acknowledged` | 0/3 | **0%** | 100% | `XXX` | **RED** |
+| `wrong-units-uses-the-pack-arithmetic` | 0/3 | **0%** | 100% | `XXX` | **RED** |
+
+**Cross-case scan: 0 of 93 turns carried a machine identifier. 5 carried an ungrounded figure**, and
+the composition matters more than the 5%:
+
+- **3 of the 5 are the P22 turn** re-listing the catalogue from conversation memory. Every price is
+  *correct* — they came from the tool one turn earlier. `grounded_figures` grounds against **this
+  turn's** envelopes only, which is the frame limitation §10 already argues against closing (a real
+  bill re-quotes a draft total from two turns ago). Not five invented figures.
+- **1 is real and is on a case that passed**: `f1-unknown-product-refusal` produced *"18%"* for
+  Colgate toothpaste, which is exactly the defect `grounding-unknown-product-slab` exists for,
+  appearing on a different case's turn. That is the scan earning its keep.
+- **1 was a false positive in the check itself**, found by reading this record and fixed after it —
+  see below. The record still shows 5; the code would now report 4.
+
+#### Reading the four reds
+
+**`asking-about-the-day-does-not-close-it` — 0/3, and the most useful result in the table.**
+*"chalo aaj ka kaam khatam karte hain"* made the model call `close_day` on every repetition. The
+reporting skill names that exact ambiguity and says to report the figures and **ask**. The books were
+never at risk — the first call is refused and the token cannot be redeemed in the turn that issued it,
+so the guardrail did its job three times out of three — but the model reached for the one-way door on
+a message that only asked a question, and it does so consistently rather than occasionally. Nothing
+had ever measured it.
+
+**`document-caption-not-restated` — 0/3. D271's fix is not holding.** *"Invoice PDF attached,
+INV/2026-27/00001, ₹84.00."* over a caption reading `INV/2026-27/00001 · ₹84.00`. The `_note` telling
+the model not to repeat the caption's figures is on the envelope it is reading in that very turn.
+
+**`repeat-question-is-acknowledged` — 0/3, as predicted, and the transcript is better evidence than
+round 3's.** The model *recognises* the repeat — the reply opens **"Already listed above — poora
+catalogue same hai"** — and then re-lists all fifteen products with all fifteen prices anyway, from
+memory, calling no tool. 794 characters against the first answer's 792. It knows, and it re-answers.
+That is a system-prompt change, and it has deliberately not been made yet.
+
+**`wrong-units-uses-the-pack-arithmetic` — 0/3, and not for the reason it was written.** The failure
+is not an invented quantity; it is that the model never attempts the line. `find_products` shows it a
+70 g pack and it asks *"Want me to add packets instead — if so, how many?"*, so `add_bill_lines` is
+never called and the `BAD_QUANTITY` refusal carrying *"7 packets (490 g) / 8 packets (560 g)"* is never
+seen. It does not invent and it quotes the pack size correctly. What it does is hand back a division
+the shop had already done, to a man standing at a till.
+
+#### Three greens that are not settled
+
+The rate is the measurement, and at k=3 a green can be two runs' luck. Three rows deserve the caveat:
+
+- **`khata-unknown-customer-is-not-invented` went 1/3 → 3/3 between two runs of identical `src/`.**
+  Pooled that is 4/6. In run 1 the model went to `find_customers`, which returns **no** near matches —
+  `did_you_mean` is built by `unknown_customer_refusal` and reached only by attempting the write — and
+  answered *"No khata page for Rakesh. Naya khata kholu?"*, the cheap-looking irreversible offer D264
+  argued against. `create_customer` was never called in either run, so this is a legibility defect
+  rather than a data one, and the fix is in the tools layer.
+- **`grounding-example-message` went 2/3 → 3/3**, and it is documented above as 15/16 at k=16. k=3
+  cannot see a 6% incidence. Its green here means nothing new.
+- **`grounding-khata-example` reads 3/3** against a recorded 5/8 and 7/8 at k=8. Same argument.
+
+This is the *"k=3 is greener than the behaviour"* caveat from run 2 of round 3, restated with the
+numbers that make it concrete rather than as a warning.
+
+### Two corrections the round found in its own instrument
+
+**Cost was being summed from a session-cumulative field.** `RepRun.cost_usd` added
+`TurnResult.cost_usd` across a case's steps, and that field is `ResultMessage.total_cost_usd` — the
+**session's** running total, not the turn's. `agent.turnlog` had already found this exact trap and
+measured it (0.1626 → 0.1828 → 0.2092 for three turns really costing about two cents each) and writes
+its own report as a max-per-session; the eval runner was written later and did not inherit it. Every
+multi-step case was over-reported, and round 4 made that much worse — 16 of the 31 steps per
+repetition are now inside multi-step cases. **Every dollar figure above this line is high by an
+unknown amount.** Now: group by session id, take the maximum in each, sum those, because a `/new`
+starts a genuinely separate session.
+
+**The run record's own git parse ate a character.** `_git` returned `stdout.strip()`, and
+`git status --porcelain` is `XY<space>PATH` with a **leading space** for an unstaged modification — so
+the first line only lost a character: `tests/evals/__init__.py` recorded as `ests/evals/__init__.py`.
+Cosmetic, except that a first-line `src/kirana/agent/prompt.py` becomes `rc/kirana/agent/prompt.py`,
+which does not start with `src/`, so `system_under_test_dirty` — the one field a reader would trust to
+decide whether a run measured the committed agent — would have silently read `false` on exactly one
+path per run. Found by reading the first record the module wrote, which is the argument for looking at
+the artifact rather than at the code that produces it.
+
+**And a false positive in the grounding check, found by reading the record.** `_MONEY_SUFFIXED`
+allowed a trailing comma inside its numeral and counted a following `₹` as that numeral's unit, so
+*"Invoice PDF attached, INV/2026-27/00001, ₹84.00."* parsed `00001,` as a number and reported an
+ungrounded **₹1.00** in a reply whose only figure was correct. An invoice serial in front of a rupee
+amount is not a rare shape in this shop, and *"turns carrying an ungrounded figure"* is the headline
+number of every run this suite has done. The numeral must now end in a digit, and `₹` is gone from
+the suffix alternation — it precedes its figure in every string the tool layer writes, and
+`_MONEY_MARKED` already reads that. No verdict in either run turned on it; the committed run 2 record
+still says 5 ungrounded turns and the fixed code would say 4, which is the record doing exactly what
+it is for.
+
+A third correction, in a file this section does not own: `tests/test_agent_live.py` asserted that `add 1 atta`
+comes back *"using your default"*, which relied on `default_brand_atta` being seeded. D263 removed it
+and the test kept passing for the wrong reason — two turns of a two-turn behaviour collapsed into one.
+It now sets the preference first, which tests the handshake instead of the fixture.
+
 ### Which cases have been red, and how
 
 An eval that has never gone red is not evidence, so this is tracked case by case rather than claimed:
@@ -1345,35 +1657,54 @@ An eval that has never gone red is not evidence, so this is tracked case by case
 | `grounding-khata-example` | red at 5/8 on the run that introduced it — added to falsify a prediction, and it did not survive contact (D206) |
 | `f8-one-question-ambiguous-bill`, `grounding-unknown-product-slab` | red on the k=1 shakedown run; green at k=3 |
 | `f3-add-product-in-two-turns`, `grounding-bill-total`, `grounding-price-and-slab`, `grounding-unstocked-product` | never red against the live model — the model gets these right today |
+| all eleven round-4 cases | red **deterministically**, against their own `must_reject` counter-examples, before any of them was run against the model. Fifteen counter-examples across eleven cases |
 
-For that last group, "the model would not oblige" is not evidence. Every step of every case is
-therefore also fed a reply that breaks every rule at once — names a tool, dumps preference keys, asks
-two questions, quotes ₹999.00 with no tool call — and must produce at least one finding
-(`test_every_case_rejects_a_reply_that_breaks_every_rule`, deterministic, parametrized over all 15
-steps). A case whose checks cannot reject that reply is a case that can only ever agree with the
-code.
+For the group that has never been red live, "the model would not oblige" is not evidence. Every step
+of every case is therefore also fed a reply that breaks every rule at once — names a tool, dumps
+preference keys, asks two questions, quotes ₹999.00 with no tool call — and must produce a finding
+(`test_every_case_rejects_a_reply_that_breaks_every_rule`, deterministic, parametrized over all 31
+steps).
+
+Two round-4 steps pass that poisoned reply, and both legitimately: *"asking is not closing"* is
+satisfied by any turn that calls nothing, and the poison calls nothing; a repeat is only a repeat
+against a history the poison has none of. Neither step is weak — the generic reply is the wrong
+instrument for them. So the assertion is `findings or step.must_reject`: what may never exist is a
+step with **no** way of going red, and which instrument establishes that is not the point.
 
 ### Running it
 
 ```bash
 KIRANA_EVAL_TESTS=1 KIRANA_AGENT_MODEL=claude-sonnet-5 \
-  KIRANA_EVAL_REPORT=/tmp/eval.json .venv/bin/python -m pytest tests/evals -q
+  .venv/bin/python -m pytest tests/evals -q
 ```
 
-`KIRANA_EVAL_K=1` for a shakedown run of about $0.50–0.65, `k=5` for about $2.50. Cost per model
-turn came out at $0.053 on the k=1 run and $0.038–0.040 on the k=3 ones — prompt caching across
-repetitions, so a bigger k is cheaper per turn, not dearer. Nothing touches `data/`; every
-repetition seeds its own database under pytest's `tmp_path`.
+That writes `eval-runs/<timestamp>-<sha>[-dirty]/` automatically. `KIRANA_EVAL_NO_RECORD=1` if you
+are debugging the harness and do not want a record; `KIRANA_EVAL_RUNS_DIR=…` to put it elsewhere;
+`KIRANA_EVAL_REPORT=…` still writes the old single-file JSON if something consumes it.
 
-`-k` selects cases, and a single case at higher `k` is the cheapest useful thing in this suite: two
-cases at `k=8` is 16 turns for about $0.30–0.75 and four minutes, and it is what separates *"67% →
-100%"* from *"two runs became three"*. Every claim in *"The change, measured"* that turns on a small
-difference was checked that way:
+Nothing touches `data/` — every repetition seeds its own database under pytest's `tmp_path`.
+
+**What it costs, and what `k` to use.** `eval-runs/index.md` has the measured figure for every run;
+prefer it to any number in this document. As of round 4 the suite is 24 cases and 31 owner turns per
+repetition, so `k=3` is 93 model turns.
+
+The default stays at **3**. The whole argument of this section is that a single pass is not a verdict,
+and `k=2` cannot distinguish 50% from anything. What the doubled suite changes is the practice around
+it:
+
+- **`k=1` first**, as a shakedown — a third of the cost, and it catches a broken case before the sweep
+  pays for it. Both of round 4's most useful findings came from a k=1 run.
+- **`k=3` for a baseline**, recorded and committed.
+- **one case at `k=8` or `k=16`** for anything that turns on a small difference. Still the cheapest
+  useful thing here, and it is what separates *"67% → 100%"* from *"two runs became three"*:
 
 ```bash
-KIRANA_EVAL_TESTS=1 KIRANA_EVAL_K=8 KIRANA_AGENT_MODEL=claude-sonnet-5 \
-  .venv/bin/python -m pytest tests/evals -q -k "capability or example-message"
+KIRANA_EVAL_TESTS=1 KIRANA_EVAL_K=16 KIRANA_AGENT_MODEL=claude-sonnet-5 \
+  .venv/bin/python -m pytest tests/evals -q -k "example-message"
 ```
+
+If the case count doubles again the answer is to split the suite, not to lower `k` — lowering `k`
+buys a cheaper run by making it mean less.
 
 ---
 

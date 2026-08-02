@@ -28,7 +28,16 @@ cannot fail.
 **The checks are unit-tested against known-bad input.** ``test_checks.py`` runs
 in the ordinary deterministic suite and feeds every checker a reply that is
 supposed to fail it. An eval that has never gone red is not evidence, and the
-live model will not oblige on demand.
+live model will not oblige on demand. Every case added after the first thirteen
+also carries its own ``must_reject`` — the defect it exists for, in the shape it
+actually arrived in — so that a case written from a code path nobody has driven
+is red once, deterministically, before it is ever believed.
+
+**Every run leaves a record.** A rate printed to a terminal is gone when the
+window closes, and the claims this suite supports are claims over time. A run
+writes ``eval-runs/<timestamp>-<sha>[-dirty]/`` by default, and those directories
+are committed; a run against a dirty tree says so in its name, in its summary and
+in its JSON, because it is not evidence about any commit. See ``runrecord``.
 
 **Pattern-matching the model's reply inside an assertion is not the forbidden
 router.** The brief's prohibition — "no regex/keyword intent router", an
@@ -46,4 +55,5 @@ Layout
 ``cases``      the scripts: what the owner says, and what must hold afterwards
 ``runner``     k reps per case, fresh shop each time, transcripts kept
 ``scorecard``  case / k / pass rate / first failing transcript, printed at the end
+``runrecord``  the same run written to ``eval-runs/`` so it survives the terminal
 """
