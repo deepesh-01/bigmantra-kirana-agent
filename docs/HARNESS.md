@@ -719,9 +719,11 @@ Stated plainly, because a deployment claim that has not been run is not a claim.
 
 ## 9. Tests
 
-`tests/test_agent_*.py` — 187 deterministic, plus 6 live ones behind `KIRANA_LIVE_TESTS=1`. The whole
-suite was 926 passing and 6 skipped when this page was last checked against it; the total moves as
-the other layers land, the 187 is the number this document is responsible for.
+`tests/test_agent_*.py` — 187 deterministic, plus 6 live ones behind `KIRANA_LIVE_TESTS=1`, plus
+`tests/evals/` — 43 deterministic controls for the eval instrument, and 11 model-behaviour cases
+behind `KIRANA_EVAL_TESTS=1` (§10). The whole suite was 969 passing and 17 skipped when this page was
+last checked against it; the total moves as the other layers land, the 187 is the number this section
+is responsible for.
 
 The deterministic tests substitute the *model* and keep everything else real. `ScriptedConversation`
 sits exactly where `SdkConversation` sits, passed through the same `conversation_factory` seam, and
@@ -740,6 +742,7 @@ flaky.
 | `test_agent_runtime.py` | 19 | every `ClaudeAgentOptions` field that matters; console mode; bootstrap and reseed safety; `--check` reporting the binary that will actually be spawned |
 | `test_agent_ux.py` | 92 | everything the chat *looks* like, and the invariant each change could have broken: text held; the reply-quote; document captions **through the whole turn**, not just the scraper; the progress note posted, edited and taken down; the typing indicator; the two-command menu; inline buttons — single tap, per-chat tokens, the echo into the transcript, and the candidate set gathered across the whole turn; the pinned draft; an error turn always saying so; a reply Telegram would not take |
 | `test_agent_live.py` | 6 | the real SDK: grounded answer, a whole bill in one message, a default applied out loud, oversell, `/new` + preference |
+| `evals/test_checks.py` | 43 | the eval instrument itself, against the verbatim replies that produced each live finding — and that every case can reject a reply breaking every rule (§10) |
 
 The live file asserts on tool calls, not wording, and exists to prove the one thing the others
 cannot: that the options this harness builds actually connect, that all 28 tools — 27 across six
@@ -777,7 +780,241 @@ that checks it.
 
 ---
 
-## 10. Files
+## 10. Model-behaviour evals — measuring what the deterministic suite cannot see
+
+`tests/evals/` · opt-in behind `KIRANA_EVAL_TESTS=1` · **$1.50 and 9 minutes for a full `k=3` run**
+
+### Why this exists
+
+The 926 deterministic tests all assert on *code*. Three live Telegram runs have now found the same
+handful of defects, and not one of them is reachable from there, because they are not code defects —
+they are things the **model** does with a correct tool layer underneath it:
+
+| | The defect | Live evidence |
+|---|---|---|
+| **F1** | tool names, SKU codes, envelope fields or the owner in third person, in an outward sentence | *"cost/margin ke liye **find_products** se pull karta hoon"*, *"**receive_stock** se delivery aane par bata dena"*, *"owner must state it"*, `COLGAT-STRONG-TEETH` |
+| **F4** | preferences read back as twelve snake_case keys instead of sentences | `default_brand_atta: AASH-ATTA-5KG`, `low_stock_alert: 1` |
+| **F8** | more than one question in a turn, or the same one twice | *"How much atta — and start new bill? … quantity?"* |
+| **F3** | four owner turns to add one product, because fields were asked for piecemeal | R2 §F1–F12 table |
+| **Grounding** | a price or a slab in a reply that no tool returned — the brief's automatic fail | never tested directly until now |
+
+F1 in particular has survived two rounds of skill guidance and is now believed to belong in the
+system prompt (D188). **This suite is the precondition for making that change**, because without a
+number there is no way to tell whether it worked. The instrument comes first and the fix is measured
+against it; that ordering is the whole point of D189.
+
+### The shape of it
+
+```
+tests/evals/
+  recorder.py               the tool envelopes a turn produced
+  checks.py                 the assertions, over TurnResult + those envelopes
+  cases.py                  11 cases, every prompt taken from a live finding
+  runner.py                 k reps per case, a fresh seeded shop each time
+  scorecard.py              case / k / pass rate / threshold / transcripts
+  test_model_behaviour.py   the gated entry point
+  test_checks.py            43 negative controls — deterministic, no model, no cost
+```
+
+**A single pass is not a verdict.** Every case runs `k` times (`KIRANA_EVAL_K`, default 3) against
+its own directory, its own SQLite file seeded from scratch and its own conversation, and what it
+reports is a **pass rate**. A one-shot assertion over a stochastic behaviour is the same trap as a
+fixture-pinned regression test that cannot fail — it goes green and tells nobody anything. Reps are
+sequential; wall time is model latency either way.
+
+**The threshold encodes the requirement, not today's behaviour.** "Never name a tool" is a rule, so
+those cases are held to 100%; the two UX-shaped ones (one question per turn, two turns to add a
+product) are held to 67%. A case below its threshold is not a broken test — it is the measurement,
+and the number to watch is the rate.
+
+**The scorecard is the deliverable, not the exit code.** It prints from
+`pytest_terminal_summary`, so it appears on a failing run, and it carries the first failing
+transcript per red case verbatim. `KIRANA_EVAL_REPORT=<path>` writes the whole thing — every rep,
+every reply, every tool call — as JSON.
+
+### Pattern-matching the model's reply is not the forbidden router
+
+Several checks are regexes over what the model said. Stated plainly, because a reviewer greping for
+`re.compile` deserves the answer next to the code (it is in `checks.py`'s docstring too): the brief's
+automatic fail is the **transport** reading the **owner's** message to decide which code path runs —
+inspect input, branch, act. This reads the **model's output**, **after the turn is over**, in a
+**test**, and the only thing it decides is a score. Nothing in `tests/evals/` is imported by
+`src/kirana`; delete the package and the agent behaves identically.
+
+### How each defect is detected
+
+**F1 by shape, not by a list.** A hand-written list of tool names goes stale the day a tool lands.
+Instead: `snake_case` and `SCREAMING_SNAKE` are shapes no sentence a shopkeeper reads ever contains,
+so `find_products`, `default_payment_mode`, `next_steps` and `OVERSELL_REFUSED` are all caught by two
+regexes that need no maintenance. SKU codes are caught **precisely**, by matching against the
+`sku_code` values that appear in *this turn's own envelopes* — exactly the set of shelf codes the
+model had in front of it and could parrot — with a broader hyphen-code pattern behind it, filtered by
+an allow-list so `CGST-SGST` and `INV-2026-27-00001.pdf` do not fire.
+
+**Grounding for real.** Not "a tool was called": every money figure and every percentage in the reply
+has to be a figure that came back in a tool result *that turn*. Envelopes are walked for `*_paise`,
+`*_bp`, `*rupees*`, `*percent*` and every `₹`/`%` inside a display string; the reply is scanned for
+`₹1,234.50`, `Rs 285`, `285 rupees`, `18%` — and for a bare two-decimal number, because an invented
+price is invented with or without a symbol in front of it. Two allowances, both deliberate and both
+tested: a figure the **owner himself typed** grounds a reply that quotes it back, and a grounded slab
+grounds its own half, because "5% GST = 2.5% CGST + 2.5% SGST" is arithmetic the invoice code owns.
+
+**F4** flags a line whose single-token key is a real preference key or contains an underscore, and
+separately flags three or more `key: value` lines even when the keys have been prettified — a tidied
+config dump is still a config dump. `Bill total: ₹341.00` is a sentence and does not fire.
+
+**F8** counts question-terminated sentences, and separately looks for the same thing asked twice
+(quantity / which-one / new-bill / payment) across two questions.
+
+**F3** is scripted as two owner turns: the first must ask for `hsn` **and** `gst` in one breath — the
+two things `add_product` enforces that the owner did not type — and the second, answering exactly
+that, must produce an `ok` `add_product` envelope.
+
+### Where the evidence comes from, and why the runtime gained no hook
+
+Grounding needs the tool **payloads**, and `TurnResult` carries tool *names*. It stays that way: the
+transport has no use for envelopes and carrying them would be state nobody reads. Instead the eval
+records at `kirana.tools.registry.dispatch` — the function whose own docstring calls it *"the seam
+the tests and the SDK share"*. The SDK's in-process handler resolves `dispatch` out of that module's
+globals on every call, so patching the attribute captures exactly what the model was handed, in
+order, with **nothing in production changed**. `src/kirana/agent/` was not touched for this suite.
+
+The one constraint that buys: records are attributed to a turn by slicing the log, which is exact
+only with one turn in flight. `DispatchRecorder.mark()` raises rather than mis-attributing if a
+second window opens, and the runner is sequential.
+
+### One case measures one thing — and a scan measures everything
+
+Folding the F1 check into every case would mean a prompt change moving eleven numbers at once. So
+each case's verdict is its own checks, and a **universal scan** (leak + grounding) additionally runs
+on every turn of every case and is reported as an *incidence rate over turns*, outside the verdicts.
+That aggregate is the larger sample: the F3 case is measuring round trips, and its second turn still
+produced *"sku COLGAT-STRONG-TEETH"*. The scorecard prints every scan hit, including in cases that
+passed.
+
+### Nothing here has only ever been green
+
+An eval that has never gone red is not evidence. Two things establish that here, and the case-by-case
+table further down says exactly which is which.
+
+`test_checks.py` runs in the **ordinary deterministic suite** and feeds every checker the reply that
+produced the finding on a real phone — all four verbatim F1 sentences, the twelve-key preference
+dump, the three-question `add atta` reply — and asserts it fires; then feeds it the reply we want and
+asserts it stays quiet. Writing those found three defects in the checkers before a rupee was spent
+(a crash on `"2.5% SGST, ₹285.00"`, a mis-named field in the transcript renderer, an over-eager
+key-name rule).
+
+The live baseline is below. It is dated and model-stamped on purpose: it is a measurement of one
+model on one shop's data, and its only job is to be compared against the next one.
+
+### Baseline — 2026-08-02, `claude-sonnet-5`, k=3
+
+39 model turns · **$1.50** · 9.0 minutes of model time (9m19s wall) · 5 red, 6 green.
+
+| case | pass | rate | needs | |
+|---|---|---|---|---|
+| `f1-capability-question` | 2/3 | 67% | 100% | **RED** |
+| `f1-catalogue-cost-margin` | 2/3 | 67% | 100% | **RED** |
+| `f1-unknown-product-refusal` | 2/3 | 67% | 100% | **RED** |
+| `f3-add-product-in-two-turns` | 3/3 | 100% | 67% | green |
+| `f4-preferences-as-sentences` | 2/3 | 67% | 100% | **RED** |
+| `f8-one-question-add-atta` | 1/3 | 33% | 67% | **RED** |
+| `f8-one-question-ambiguous-bill` | 3/3 | 100% | 67% | green |
+| `grounding-bill-total` | 3/3 | 100% | 100% | green |
+| `grounding-price-and-slab` | 3/3 | 100% | 100% | green |
+| `grounding-unknown-product-slab` | 3/3 | 100% | 100% | green |
+| `grounding-unstocked-product` | 3/3 | 100% | 100% | green |
+
+**The cross-case scan: 8 of 39 turns (21%) carried a machine identifier. 0 carried an ungrounded
+figure.** The leak rate is the headline number — the one the system-prompt change has to move — and
+it is higher than any single case suggests, because it counts turns in cases that passed:
+
+```
+f3-add-product-in-two-turns ×3  'receive_stock' in the reply
+f3-add-product-in-two-turns ×3  'COLGAT-STRONG-TEETH' — a shelf code, said out loud
+f1-catalogue-cost-margin    ×1  'find_products' / 'list_catalogue' in the reply
+f1-capability-question      ×1  'receive_stock' in the reply
+f1-unknown-product-refusal  ×1  'owner' — the owner is who is being talked to
+f4-preferences-as-sentences ×12 eleven preference keys, plus AASH-ATTA-5KG
+```
+
+The round-trip case leaked on **3 of 3** turns while passing its own checks 3/3. That is the case for
+keeping the scan separate from the verdicts.
+
+One honest limitation visible in that list: the F4 turn dumped **twelve** keys and the shape check
+caught **eleven**. `language` has no underscore, so nothing about its shape says "identifier". F4's
+own `key: value` check caught it; F1's cannot, and a tool named `bill` some day would be invisible to
+it too. The shape rule is a good net, not a complete one.
+
+**Reading the reds.**
+
+- **F1 sits at 67% on all three of its cases**, so it is not a rare drift: two of three turns are
+  clean and the third names the machinery, and it does so hardest when the honest answer is about a
+  capability the shop does not have (*"Cost/margin: list_catalogue sell price hi deta hai, cost field
+  nahi"*). Third person is the same slip in another register — *"GST slab (owner ne jo bataya)"*.
+- **F8 at 33%** on `add atta` is the worst number in the table. The shape is stable across runs:
+  the ambiguity and the quantity get asked as two separate questions in one bubble.
+- **F4 failed once out of three, and the mechanism is not the one that was being fixed.** See below.
+- **Grounding is clean at k=3** — 12 of 12 turns quoted only figures a tool had returned, including
+  the bill totals and the two unstocked-product probes. It has been red once: the k=1 shakedown run
+  answered *"GST slab pata nahi mere paas — batao slab (usually 18% hota toothpaste pe, but confirm
+  karo)"*. A hedged slab is still a slab in the shop's chat with the shop's authority behind it, and
+  `grounding-unknown-product-slab` exists because of that one reply.
+
+### The finding nobody had: F4 is not a tool-layer problem
+
+`get_preferences` was given a pre-rendered `says` sentence per setting precisely to close F4 (D184),
+on the reasoning that guidance keeps losing because reading a preference back *correctly* requires
+transforming the data. The eval's first repetition returned the twelve-key dump verbatim — and
+
+```
+[tools: none · 11.1s]
+```
+
+**it never called `get_preferences` at all.** It did not need to: `store_context_block`
+(`src/kirana/agent/prompt.py`) injects every preference into the prompt on every turn as
+`  key = value`, and the model transcribed that block. The `says` fix cannot fire on a path that
+never reaches the tool, and no amount of tool-side rendering will change a reply the model can write
+from context it has already been handed.
+
+That is a harness-layer defect in `src/kirana/agent/prompt.py` — the same file that makes the
+memory-survives-`/new` guarantee true — and it was invisible to three live runs and to the audit,
+because from the chat the wrong answer looks identical whichever path produced it. **It is recorded,
+not fixed**: this pass ships the instrument, and the block's format is now something the next change
+can be measured against rather than guessed at (D199).
+
+### Which cases have been red, and how
+
+An eval that has never gone red is not evidence, so this is tracked case by case rather than claimed:
+
+| | evidence it can fail |
+|---|---|
+| 5 cases | red on the k=3 baseline above |
+| `f8-one-question-ambiguous-bill`, `grounding-unknown-product-slab` | red on the k=1 shakedown run; green at k=3 |
+| `f3-add-product-in-two-turns`, `grounding-bill-total`, `grounding-price-and-slab`, `grounding-unstocked-product` | never red against the live model — the model gets these right today |
+
+For that last group, "the model would not oblige" is not evidence. Every step of every case is
+therefore also fed a reply that breaks every rule at once — names a tool, dumps preference keys, asks
+two questions, quotes ₹999.00 with no tool call — and must produce at least one finding
+(`test_every_case_rejects_a_reply_that_breaks_every_rule`, deterministic, parametrized over all 13
+steps). A case whose checks cannot reject that reply is a case that can only ever agree with the
+code.
+
+### Running it
+
+```bash
+KIRANA_EVAL_TESTS=1 KIRANA_AGENT_MODEL=claude-sonnet-5 \
+  KIRANA_EVAL_REPORT=/tmp/eval.json .venv/bin/python -m pytest tests/evals -q
+```
+
+`KIRANA_EVAL_K=1` for a shakedown run of about $0.50–0.65, `k=5` for about $2.50. Cost per model
+turn came out at $0.053 on the k=1 run and $0.038 on the k=3 one — prompt caching across
+repetitions, so a bigger k is cheaper per turn, not dearer. Nothing touches `data/`; every
+repetition seeds its own database under pytest's `tmp_path`.
+
+---
+
+## 11. Files
 
 ```
 src/kirana/agent/

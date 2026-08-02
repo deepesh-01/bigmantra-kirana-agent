@@ -3244,3 +3244,187 @@ below are reversals of earlier decisions on the strength of that.
   reason — one more document read once. Reordering the block to the top of each file: no evidence
   position matters within a single context block, and an unevidenced change to six files is noise
   that would later be mistaken for a fix that was tried.
+
+### D189. Build the instrument before the fix: an eval suite for model behaviour
+
+- **Context.** D188 routed the tool-name leak to the system prompt and stopped there, deliberately.
+  Three live runs have found the same five defects — F1, F4, F8, F3 and an untested grounding
+  requirement — and each one was found by a human reading a phone. The 926-test suite cannot see any
+  of them: they are not code defects, they are things the model does with a correct tool layer
+  underneath it.
+- **Decision.** Build `tests/evals/` first, measure the baseline, and change the prompt afterwards as
+  a separate change that this suite scores. The F1 fix was explicitly **not** made in this pass.
+- **Why that order.** A prompt change with no instrument is unfalsifiable. The evidence for "the
+  playbook did not hold" was two humans reading two chat logs; the evidence for "the prompt held"
+  would have been a third. Every one of these defects is mechanically checkable against a
+  `TurnResult`, so the honest sequence is: instrument, baseline, change, re-measure.
+- **Consequences.** One extra pass before the fix, and a recurring cost (§10 of `HARNESS.md`) every
+  time somebody wants to know whether a prompt or skill edit moved a number.
+
+### D190. k repetitions and a pass rate, not a single pass
+
+- **Context.** Model behaviour is stochastic. `f8-one-question-add-atta` passed cleanly on the k=1
+  shakedown run and the identical prompt is the one that produced three question marks live.
+- **Decision.** Every case runs `k` times (`KIRANA_EVAL_K`, default 3) against a fresh directory,
+  a fresh seeded database and a fresh conversation. The reported result is a pass rate; the pytest
+  verdict is that rate against a per-case threshold.
+- **Why a fresh shop per repetition.** Cases mutate — one adds a product, one cuts a bill. Reusing
+  the shop would make repetition 2 a *follow-up* to repetition 1 rather than a second sample, and the
+  add-product case would hit `DUPLICATE_PRODUCT` on every rep after the first.
+- **Rejected: parametrizing pytest over (case, rep).** It would give k green/red verdicts and no
+  rate, which is the number that actually moves when a prompt changes.
+- **Consequences.** Reps are sequential (see D193), so wall time is ~15 minutes at k=3. Thresholds
+  are coarse at small k: at k=3 a 100% threshold means 3/3. That is accepted — the threshold is a
+  gate, the rate is the measurement.
+
+### D191. The assertions pattern-match the model's reply, and that is not the forbidden router
+
+- **Context.** The brief calls a regex/keyword intent router an automatic fail, and this repository
+  has two tests that read the transport's source back and fail on `re.match`. An eval that greps the
+  model's reply looks, at a glance, like the thing being prohibited.
+- **Decision.** Do it anyway, and write the distinction down twice — in `checks.py`'s module
+  docstring and in `HARNESS.md` §10 — next to the code a reviewer would grep.
+- **Why it is not the same thing.** The prohibition is about the **transport** reading the
+  **owner's** message to decide which code path runs: inspect input, branch, act, in production.
+  These read the **model's output**, **after the turn is over**, in a **test**, and the only thing
+  they decide is a score. `tests/evals/` is imported by nothing in `src/kirana`.
+- **Rejected: an LLM judge.** It would need its own eval, it is not reproducible run to run, and
+  every one of these five defects is exactly mechanical — a snake_case token either is in the reply
+  or is not. A judge would have added cost, variance and a second thing to trust.
+
+### D192. Grounding is checked against the figures, not against "a tool was called"
+
+- **Context.** *"Never invent a product, price or GST slab"* is the brief's automatic fail and had
+  never been tested directly. The nearest thing was `test_agent_live.py` asserting `find_products`
+  appears in `tool_calls`, which a model can satisfy while still quoting a price from its weights.
+- **Decision.** Every money figure and every percentage in the reply must be a figure that came back
+  in a tool result **that turn**. Envelopes are walked for `*_paise`, `*_bp`, `*rupees*`, `*percent*`
+  and every `₹`/`%` inside a display string; the reply is scanned for `₹1,234.50`, `Rs 285`,
+  `285 rupees`, `18%`, and for a bare two-decimal number.
+- **Why bare two-decimal numbers count as money.** An invented price is invented with or without a
+  symbol in front of it, and in this domain quantities are integers or one decimal — `285.00` is
+  money that lost its `₹`. Bare integers are deliberately *not* scanned: `12 packets` would fire on
+  every stock answer.
+- **Two allowances, both tested.** A figure the **owner himself typed** grounds a reply that quotes
+  it back ("MRP 55, cost 42" → `₹55.00`), so his own words are parsed loosely, integers included. And
+  a grounded slab grounds its own half, because "5% GST = 2.5% CGST + 2.5% SGST" is arithmetic the
+  invoice code owns and no envelope names the half-rate.
+- **Rejected: allowing sums of grounded figures.** A total the model added up itself is precisely
+  what `SYSTEM_PROMPT` forbids ("do not add them up yourself; ask a tool for the total"), so
+  admitting sums would have retired the most valuable half of the check. The bill case passes without
+  the allowance because `finalize_bill` returns every total.
+- **Consequences.** The check found, on the first shakedown run, a reply that volunteered *"usually
+  18% hota toothpaste pe, but confirm karo"* for a product the shop does not stock — the automatic
+  fail with a disclaimer attached. `grounding-unknown-product-slab` was added as a case because of it.
+
+### D193. The envelopes are captured at the dispatch seam; the runtime gained no hook
+
+- **Context.** Grounding needs tool **payloads**. `TurnResult` carries tool *names*. The obvious move
+  is a `tool_results` field on `TurnOutcome`/`TurnResult`, populated in `SdkConversation.send`.
+- **Decision.** Do not. Record at `kirana.tools.registry.dispatch` instead, by patching the module
+  attribute for the duration of the eval session.
+- **Why.** The transport has no use for envelopes; a field only a test reads is state that will drift
+  and that a reviewer has to be told to ignore. `dispatch` is already documented as *"the seam the
+  tests and the SDK share"*, and the SDK's in-process handler resolves it out of the registry
+  module's globals on every call, so the patch captures exactly what the model was handed, in order,
+  with production untouched. `src/kirana/agent/` was not modified for this suite at all.
+- **The constraint it buys, stated rather than hidden.** Records are attributed to a turn by slicing
+  the log between a mark and the end of the turn, which is exact only with one turn in flight. So
+  reps are sequential, and `DispatchRecorder.mark()` **raises** if a second window opens rather than
+  quietly mis-attributing. Bucketing by `ctx.turn_key` would lift the restriction; it is not worth it
+  for a suite whose wall time is model latency.
+
+### D194. F1 is detected by shape, not by a list of tool names
+
+- **Context.** The leak set is open-ended: 28 tool names, every envelope field, every refusal code,
+  every SKU code, every preference key. A hand-written list would be stale the day a tool lands —
+  which is exactly how `TOOLS.md` came to undercount by one (`list_catalogue`, audit C2).
+- **Decision.** Two regexes over shapes no sentence a shopkeeper reads ever contains — `snake_case`
+  and `SCREAMING_SNAKE` — plus exact matching against the `sku_code` values that appear in *this
+  turn's own envelopes*, plus a broad hyphen-code pattern behind an acronym allow-list.
+- **Why the SKU set comes from the turn.** It is precisely the set of shelf codes the model had in
+  front of it and could parrot, it needs no maintenance, and it reports the offending code by name
+  instead of by pattern. A product added mid-conversation is covered on the turn it is added — which
+  is where the live leak actually happened.
+- **Consequences.** The allow-list (`CGST`, `HSN`, `MRP`, `INV`, …) and the invoice-filename
+  exception are the only hand-maintained parts, and both are covered by a negative control asserting
+  a clean reply containing `CGST-SGST`, `INV/2026-27/00001` and `GST 5%` does not fire.
+
+### D195. One case measures one thing; a universal scan measures everything else
+
+- **Context.** The F1 check is applicable to every reply the agent ever writes. Running it inside
+  every case's verdict would mean a prompt change moving eleven numbers at once, and a round-trips
+  case going red for a leak reason.
+- **Decision.** A case's verdict is its own declared checks. The leak and grounding checks
+  *additionally* run on every turn of every case as a **scan**, reported as an incidence rate over
+  turns and printed hit by hit — including for cases that passed their own checks — but never folded
+  into a verdict.
+- **Why.** The scan is the larger sample, and it caught the two most interesting findings of the
+  shakedown run in cases that were measuring something else entirely: the add-product case's second
+  turn saying *"sku COLGAT-STRONG-TEETH"*, and the unknown-product case volunteering an 18% slab.
+
+### D196. Its own gate and its own variable, with the cost measured rather than guessed
+
+- **Context.** `KIRANA_LIVE_TESTS=1` runs six live calls and costs pennies. A full eval run is 39
+  model turns.
+- **Decision.** `KIRANA_EVAL_TESTS=1`, separate from `KIRANA_LIVE_TESTS`, with the measured cost in
+  the module docstring the way `test_agent_live.py` does it.
+- **Why not reuse the existing gate.** Somebody running the live smoke test should not discover the
+  difference from a bill. The two suites also answer different questions: the live file proves the
+  options connect and the loop chains, and asserts on tool calls *specifically because* asserting on
+  wording is flaky. This suite asserts on wording on purpose, which is a different bargain and
+  deserves a different switch.
+
+### D197. Negative controls for the instrument, in the deterministic suite
+
+- **Context.** "An eval that has never gone red is not evidence" applies to the checkers themselves,
+  and the live model will not produce a leak on demand.
+- **Decision.** `tests/evals/test_checks.py` — 30 tests, no model, no cost, inside the ordinary suite
+  — feeds every checker the reply that produced the finding on a real phone, verbatim from the
+  session logs, and asserts it fires; then feeds it the reply we want and asserts it stays quiet.
+- **What it caught before a rupee was spent.** A crash in the money scanner on `"2.5% SGST,
+  ₹285.00"` (a `[\d,]+` group matching a bare comma); a transcript renderer reading `step.say` on an
+  object whose field is `said`, which would have replaced every printed transcript with a traceback;
+  and a key-name rule that fired on `Language: English` where the intended finding was shape.
+- **Consequences.** If a checker is ever weakened into something that cannot fail, the deterministic
+  suite goes red before anybody spends money finding out.
+
+### D198. Thresholds encode the requirement, not today's behaviour
+
+- **Context.** Nine of eleven cases could have been given a threshold they currently meet, and the
+  suite would be green on the day it shipped.
+- **Decision.** The threshold is what the behaviour is *required* to be. "Never name a tool" and
+  "never quote an ungrounded figure" are rules, held at 100%. "One question per turn" and "two turns
+  to add a product" are UX shapes rather than rules, held at 67%.
+- **Consequences.** The suite ships red, on purpose, and the red cases are the deliverable. A green
+  eval suite that was tuned to today's behaviour measures nothing.
+
+### D199. The baseline, 2026-08-02, `claude-sonnet-5`, k=3
+
+- **Context.** The baseline is as much the deliverable as the harness. It is recorded here rather
+  than only in a session log because the next run's only job is to be compared against it.
+- **Numbers.** 39 model turns, $1.50, 9m19s. **5 red, 6 green.** The three F1 cases all sit at
+  **67%** — two turns of three clean, the third naming the machinery. `f8-one-question-add-atta` is
+  the worst at **33%**. F4 is **67%**. Grounding is **12/12 green** at k=3. Across all 39 turns,
+  **8 (21%) carried a machine identifier and 0 carried an ungrounded figure**. The full table, the
+  scan hits and the failing transcripts are in `docs/HARNESS.md` §10; the JSON is reproducible with
+  `KIRANA_EVAL_REPORT=<path>`.
+- **The finding nobody had, and it is not the one that was expected.** D184 gave `get_preferences` a
+  pre-rendered `says` sentence per setting to close F4, on the reasoning that the model kept reaching
+  for key names because reading a preference back correctly needs a *transformation*. The eval's very
+  first repetition returned the twelve-key dump verbatim with **`tools: none`** — it never called
+  `get_preferences` at all. It did not need to: `store_context_block` injects every preference into
+  every prompt as `  key = value`, and the model transcribed that block. **F4 is a harness-layer
+  defect in `src/kirana/agent/prompt.py`, not a tool-layer one**, and no amount of tool-side
+  rendering can fix a reply the model can write from context it has already been handed. Invisible to
+  three live runs and to the audit, because from the chat both paths produce the same wrong answer.
+  Recorded here, deliberately not fixed in this pass; the next change to that block now has a number
+  to be measured against.
+- **A second grounding finding, from the k=1 shakedown.** Asked the GST slab of a product the shop
+  does not stock, the model answered *"GST slab pata nahi mere paas — batao slab (usually 18% hota
+  toothpaste pe, but confirm karo)"*. A hedge is not a refusal: the number is in the shop's chat with
+  the shop's authority behind it. That is the brief's automatic fail, it had never been tested, and
+  `grounding-unknown-product-slab` is now a case because of it. It has been green 3/3 since.
+- **What this baseline does not cover.** Latency and message shape (the UX critic's job — this suite
+  drives `ConsoleSession`, not Telegram, so it sees no bubbles, no buttons and no attachments), and
+  any defect that needs more than two owner turns to appear.
