@@ -37,13 +37,36 @@ the image" rather than `pip install`. The manylinux wheel bundles it, hence a gl
 
 ## How a turn works
 
-`telegram/bot.py` mints `turn_key = tg:<chat>:<update_id>` and hands the raw text over. **Nothing in
-the transport reads the message** — it branches only on `/start`, `/help`, `/new`, a tapped button and
-the owner allow-list. That makes "no intent router" checkable rather than merely intended.
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as Owner (Telegram)
+    participant T as transport<br/>telegram/bot.py
+    participant R as AgentRuntime
+    participant C as claude CLI<br/>(the loop)
+    participant K as tools + SQLite
 
-`AgentRuntime._run_claimed` sends one message and reads the stream to the `ResultMessage`; everything
-between belongs to the model. First, the runtime prepends a `<store_context>` block built from
-`owner_prefs` — re-read every turn from outside the context window, which is why `/new` cannot lose it.
+    O->>T: "make it 6 Maggi"
+    T->>T: turn_key = tg:chat:update_id<br/>claim it atomically
+    Note over T: branches only on /start /help /new,<br/>a tapped button, and the allow-list —<br/>never on what the message says
+    T->>R: raw text, unread
+    R->>R: prepend store_context<br/>read from owner_prefs this turn
+    R->>C: one message
+
+    loop until ResultMessage
+        C->>K: tool call
+        K->>K: validate args, idempotency key,<br/>BEGIN IMMEDIATE, guard + write
+        K-->>C: envelope: ok, or a refusal<br/>with code, numbers, next_steps
+    end
+
+    C-->>R: ResultMessage
+    R-->>T: reply, artifacts, owner_choices
+    T->>O: one message, captioned file,<br/>buttons if a closed choice remains
+```
+
+**Nothing in the transport reads the message.** That is what makes "no intent router" checkable
+rather than merely intended. The `<store_context>` block is re-read from the database every turn,
+from outside the context window — which is why `/new` cannot lose it.
 
 ## Skills and tools
 
@@ -81,9 +104,33 @@ changed. A test greps them against the seed's noun set, so a new SKU widens the 
 | 8 | Artifacts | Rule-46 PDF with CGST/SGST split and HSN summary; PPTX with 6 native charts. Renderers compute nothing — payload in, bytes out |
 | 9 | Memory | Preferences live in `owner_prefs`, re-read every turn. `/new` deletes one row from `agent_sessions`; a test names eleven durable tables and counts them before and after |
 
-Enforcement sits in the schema wherever a schema can hold it: **19 tables, 33 triggers, 17 views**.
-`qty_on_hand_base` cannot be written directly — a trigger validates any proposed value against
-`SUM(delta_base)` from the ledger, so the guard and the audit view cannot disagree.
+Enforcement sits as far down as it will go. Each layer can only *ask* the layer above it to behave;
+only the bottom one can refuse:
+
+```mermaid
+flowchart TD
+    P["system prompt<br/><i>register and grounding habits only</i>"]
+    S["skill playbooks<br/><i>sequencing and phrasing</i>"]
+    T["tool layer — dispatch<br/><i>schema, idempotency key, confirmation token</i>"]
+    X["inside BEGIN IMMEDIATE<br/><i>read, guard and write in one transaction</i>"]
+    D["SQLite schema<br/><i>19 tables · 33 triggers · 17 views</i>"]
+
+    P -. "asks" .-> S
+    S -. "asks" .-> T
+    T --> X
+    X --> D
+    D --> G["CHECK qty_on_hand_base >= 0<br/>stock moves only in the finalize trigger<br/>totals derived, never asserted"]
+
+    classDef advice fill:#fff,stroke:#bbb,stroke-dasharray:4 3,color:#666
+    classDef binding fill:#f6f8fa,stroke:#444,color:#111
+    class P,S advice
+    class T,X,D,G binding
+```
+
+**Delete every dotted box and the books stay correct** — the agent just gets ruder. That is the test
+this design is written against. `qty_on_hand_base` cannot even be written directly: a trigger
+validates any proposed value against `SUM(delta_base)` from the ledger, so the guard and the audit
+view cannot disagree.
 
 ## How the model's *behaviour* is checked
 
