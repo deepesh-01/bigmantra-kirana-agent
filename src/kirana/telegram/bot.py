@@ -37,7 +37,9 @@ import contextlib
 import html
 import logging
 import secrets
+import time
 from collections import OrderedDict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
@@ -57,6 +59,7 @@ from ..agent.artifacts import caption
 from ..agent.choices import MAX_CHOICES
 from ..agent.config import TelegramConfig
 from ..agent.runtime import AgentRuntime, TurnResult
+from ..agent.turnlog import NULL_RECORDER, NullTurnRecorder
 from ..units import pluralise_pack
 from .format import chunk
 
@@ -233,6 +236,26 @@ def _step_phrase(tool_name: str) -> str:
     return STEP_PHRASES.get(tool_name.removeprefix("mcp__kirana__"), GENERIC_STEP)
 
 
+def _queue_ms(sent_at: Any) -> int | None:
+    """How long the owner's message sat between Telegram and this handler.
+
+    ``Message.date`` is Telegram's own timestamp, at **second** resolution, so
+    this number is coarse and can even come out slightly negative on a clock
+    that is a little ahead. It is recorded anyway, and clamped at zero, because
+    it is the only field that separates "the bot was slow" from "the poll was
+    slow" — and mistaking the second for the first is precisely what happened
+    twice in the last UX round. ``None`` for a tapped button: a callback query
+    has no date of its own.
+    """
+    if not isinstance(sent_at, datetime):
+        return None
+    try:
+        when = sent_at if sent_at.tzinfo else sent_at.replace(tzinfo=UTC)
+        return max(0, int((datetime.now(UTC) - when).total_seconds() * 1000))
+    except (TypeError, ValueError, OverflowError):  # pragma: no cover - a hostile date
+        return None
+
+
 # ---------------------------------------------------------------------------
 # transport bookkeeping
 # ---------------------------------------------------------------------------
@@ -272,12 +295,22 @@ class _ChatTraffic:
 class _ChoiceEntry:
     """One minted token: what it says, whose chat it belongs to, who spent it."""
 
-    __slots__ = ("chat_id", "message_id", "message_text", "sentence", "used_by")
+    __slots__ = ("chat_id", "index", "message_id", "message_text", "sentence",
+                 "turn_key", "used_by")
 
     def __init__(self, sentence: str, chat_id: int, message_id: int | None = None,
-                 message_text: str | None = None) -> None:
+                 message_text: str | None = None, turn_key: str | None = None,
+                 index: int | None = None) -> None:
         self.sentence = sentence
         self.chat_id = chat_id
+        #: The turn that offered this button, and its position in the keyboard.
+        #: Recorded so the turn log can join offered-to-tapped across two turns
+        #: without carrying either label. It is the only way to count "how often
+        #: does the owner actually reach for a button" from a file of records —
+        #: a tap is its own Telegram update and its own turn, several minutes
+        #: after the turn that offered the choice.
+        self.turn_key = turn_key
+        self.index = index
         #: The reply the keyboard was drawn onto, and its text. Held so a tap
         #: can be written into the transcript by editing that message rather
         #: than by adding a bubble — see :meth:`KiranaBot._echo_choice`.
@@ -349,10 +382,11 @@ class _ChoiceRegistry:
         self._capacity = capacity
 
     def add(self, sentence: str, *, chat_id: int, message_id: int | None = None,
-            message_text: str | None = None) -> str:
+            message_text: str | None = None, turn_key: str | None = None,
+            index: int | None = None) -> str:
         token = secrets.token_urlsafe(9)
         self._entries[token] = _ChoiceEntry(sentence, int(chat_id), message_id,
-                                            message_text)
+                                            message_text, turn_key, index)
         while len(self._entries) > self._capacity:
             self._entries.popitem(last=False)
         return token
@@ -404,12 +438,18 @@ class TelegramSink:
 
     def __init__(self, bot: Any, chat_id: int, message_id: int | None = None,
                  traffic: _ChatTraffic | None = None,
-                 activity: _Activity | None = None) -> None:
+                 activity: _Activity | None = None,
+                 recorder: NullTurnRecorder = NULL_RECORDER) -> None:
         self._bot = bot
         self._chat_id = chat_id
         self._message_id = message_id
         self._traffic = traffic
         self._activity = activity
+        #: The turn record. Told at the moment a send *returns*, which is the
+        #: earliest instant the owner's phone could have shown anything — as
+        #: opposed to the moment this process decided to speak, which is what a
+        #: log written one layer up would have measured.
+        self._recorder = recorder
         self._quoted = False
         self.tools: list[str] = []
         self.last_message_id: int | None = None
@@ -443,10 +483,13 @@ class TelegramSink:
                     reply_to_message_id=reply_to,
                     allow_sending_without_reply=True,
                 )
-            except TelegramError:
+            except TelegramError as exc:
                 log.exception("chat %s: could not send a reply chunk", self._chat_id)
+                self._recorder.note_sent(ok=False)
+                self._recorder.note_telegram_error(exc, where="reply")
                 continue
             self.delivered += 1
+            self._recorder.note_sent(ok=True, quoted=reply_to is not None)
             if reply_to is not None:
                 self._quoted = True  # only the first piece quotes the owner
             self.last_message_id = getattr(sent, "message_id", None)
@@ -484,14 +527,23 @@ class _Activity:
     #: promptly, and decoupled from how often a typing action is actually sent.
     TICK_S = 0.5
 
-    def __init__(self, bot: Any, chat_id: int, config: TelegramConfig) -> None:
+    def __init__(self, bot: Any, chat_id: int, config: TelegramConfig,
+                 recorder: NullTurnRecorder = NULL_RECORDER) -> None:
         self._bot = bot
         self._chat_id = chat_id
         self._config = config
+        self._recorder = recorder
         self._task: asyncio.Task | None = None
         self._phrase = GENERIC_STEP
         self._shown: str | None = None
         self._note_id: int | None = None
+        #: How many distinct phrases the note showed, and whether taking it down
+        #: worked. Both are recorded because the second live run's most visible
+        #: regression was a note left standing above the answer — a defect that
+        #: is invisible in any log of what the *model* did.
+        self._steps = 0
+        self._appeared = False
+        self._deleted = False
 
     def note_tool(self, tool_name: str) -> None:
         """Record the step. Synchronous, so it never adds latency to the turn."""
@@ -508,11 +560,16 @@ class _Activity:
             else:
                 await self._bot.edit_message_text(
                     chat_id=self._chat_id, message_id=self._note_id, text=phrase)
-        except TelegramError:
+        except TelegramError as exc:
             log.debug("chat %s: could not update the progress note", self._chat_id,
                       exc_info=True)
+            self._recorder.note_telegram_error(exc, where="progress")
             return
         self._shown = phrase
+        if not self._appeared:
+            self._recorder.note_progress_shown()
+        self._appeared = True
+        self._steps += 1
 
     async def _run(self) -> None:
         elapsed = 0.0
@@ -542,9 +599,12 @@ class _Activity:
             return
         try:
             await self._bot.delete_message(chat_id=self._chat_id, message_id=note_id)
-        except TelegramError:
+        except TelegramError as exc:
             log.debug("chat %s: could not delete the progress note", self._chat_id,
                       exc_info=True)
+            self._recorder.note_telegram_error(exc, where="progress_delete")
+            return
+        self._deleted = True
 
     async def __aenter__(self) -> Self:
         self._task = asyncio.create_task(self._run())
@@ -556,6 +616,8 @@ class _Activity:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
         await self._clear()
+        self._recorder.note_progress_note(shown=self._appeared, steps=self._steps,
+                                          deleted=self._deleted)
 
 
 class KiranaBot:
@@ -654,6 +716,8 @@ class KiranaBot:
             text=text,
             update_id=update.update_id,
             reply_to_message_id=message.message_id,
+            trigger="message",
+            sent_at=message.date,
         )
 
     async def on_choice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -703,19 +767,48 @@ class KiranaBot:
             # about a tap that changed nothing.
             log.info("chat %s: second tap on a spent button, update %s",
                      chat.id, update.update_id)
+            self._log_dead_tap(chat.id, update.update_id, owner_id, claim)
             return
         if not claim:
+            # A tap that ran nothing is still a tap, and it is a UX defect
+            # rather than a non-event: the owner reached for a button and got a
+            # sentence asking him to type it instead. Recorded as its own turn
+            # record so "offered versus tapped" can be counted honestly.
+            self._log_dead_tap(chat.id, update.update_id, owner_id, claim)
             with contextlib.suppress(TelegramError):
                 await context.bot.send_message(chat.id, STALE_BUTTON)
             return
 
+        entry = claim.entry
         await self._turn(
             context.bot, chat.id,
             owner_id=owner_id or str(chat.id),
             text=claim.sentence or "",
             update_id=update.update_id,
             reply_to_message_id=None,
+            trigger="callback",
+            tap=(entry.turn_key if entry else None,
+                 entry.index if entry else None,
+                 claim.sentence),
         )
+
+    def _log_dead_tap(self, chat_id: int, update_id: int, owner_id: str | None,
+                      claim: _Claim) -> None:
+        """A tap that started no turn — stale token, or a second tap on a spent one.
+
+        Written as a record of its own so the report's offered-versus-tapped
+        line is not quietly flattering: without this, a button the owner tapped
+        after ``/new`` looks in the file exactly like a button he ignored.
+        """
+        recorder = self.runtime.recorder(
+            turn_key=f"tg:{chat_id}:{update_id}", chat_id=str(chat_id),
+            owner_id=owner_id or str(chat_id), update_id=update_id,
+            source="telegram", trigger="callback")
+        entry = claim.entry
+        recorder.note_tap(from_turn=entry.turn_key if entry else None,
+                          index=entry.index if entry else None,
+                          label=claim.sentence, reason=claim.reason)
+        recorder.emit()
 
     async def _echo_choice(self, bot: Any, chat_id: int, claim: _Claim) -> bool:
         """Put the tapped sentence in the chat, where a typed one would have been.
@@ -767,48 +860,70 @@ class KiranaBot:
         return False
 
     async def _turn(self, bot: Any, chat_id: int, *, owner_id: str, text: str,
-                    update_id: int, reply_to_message_id: int | None) -> TurnResult:
+                    update_id: int, reply_to_message_id: int | None,
+                    trigger: str = "message",
+                    sent_at: Any = None,
+                    tap: tuple[str | None, int | None, str | None] | None = None,
+                    ) -> TurnResult:
         """One turn, from either kind of update. No inspection of ``text``."""
         # The idempotency scope for the whole turn. Minted here because
         # update_id is a transport fact; consumed by every mutating tool call
         # through ToolContext.turn_key.
         turn_key = f"tg:{chat_id}:{update_id}"
         traffic = self.traffic(chat_id)
+        # Opened here and emitted at the end of this method, so one record spans
+        # the model loop *and* everything that happens to the chat afterwards —
+        # the artifact upload, the keyboard, the silence repair. Those all run
+        # after `run_turn` has returned, which is why the runtime cannot own it.
+        recorder = self.runtime.recorder(
+            turn_key=turn_key, chat_id=str(chat_id), owner_id=owner_id,
+            update_id=update_id, source="telegram", trigger=trigger)
+        if tap is not None:
+            from_turn, index, label = tap
+            recorder.note_tap(from_turn=from_turn, index=index, label=label, reason="ok")
+        recorder.note_queue_ms(_queue_ms(sent_at))
 
-        async with _Activity(bot, chat_id, self.config) as activity:
-            sink = TelegramSink(bot, chat_id, message_id=reply_to_message_id,
-                                traffic=traffic, activity=activity)
-            result = await self.runtime.run_turn(
-                chat_id=chat_id,
-                owner_id=owner_id,
-                text=text,
-                turn_key=turn_key,
-                source="telegram",
-                update_id=update_id,
-                sink=sink,
-            )
+        try:
+            async with _Activity(bot, chat_id, self.config, recorder) as activity:
+                sink = TelegramSink(bot, chat_id, message_id=reply_to_message_id,
+                                    traffic=traffic, activity=activity,
+                                    recorder=recorder)
+                result = await self.runtime.run_turn(
+                    chat_id=chat_id,
+                    owner_id=owner_id,
+                    text=text,
+                    turn_key=turn_key,
+                    source="telegram",
+                    update_id=update_id,
+                    sink=sink,
+                    recorder=recorder,
+                )
 
-        if result.deduped:
-            # Telegram redelivered a message. Two shapes, and they are not the
-            # same: one we already answered (say nothing — the owner has the
-            # original reply, and a second would be a lie about work that did not
-            # happen twice), and one whose turn died with the process that was
-            # running it. The runtime has already put a sentence about the second
-            # through the sink; either way there is nothing more to attach.
-            log.info("chat %s: no reply generated for %s (%s)",
-                     chat_id, turn_key, result.dedupe_reason)
+            if result.deduped:
+                # Telegram redelivered a message. Two shapes, and they are not
+                # the same: one we already answered (say nothing — the owner has
+                # the original reply, and a second would be a lie about work that
+                # did not happen twice), and one whose turn died with the process
+                # that was running it. The runtime has already put a sentence
+                # about the second through the sink; either way there is nothing
+                # more to attach.
+                log.info("chat %s: no reply generated for %s (%s)",
+                         chat_id, turn_key, result.dedupe_reason)
+                return result
+
+            await self._repair_silence(bot, chat_id, sink, recorder)
+            await self._send_artifacts(bot, chat_id, result, recorder)
+            await self._offer_choices(bot, chat_id, result, sink, recorder)
+            await self._update_pinned_draft(bot, chat_id, result, traffic)
             return result
-
-        await self._repair_silence(bot, chat_id, sink)
-        await self._send_artifacts(bot, chat_id, result)
-        await self._offer_choices(bot, chat_id, result, sink)
-        await self._update_pinned_draft(bot, chat_id, result, traffic)
-        return result
+        finally:
+            recorder.emit()
 
     # -- what leaves the process ------------------------------------------
 
     @staticmethod
-    async def _repair_silence(bot: Any, chat_id: int, sink: TelegramSink) -> None:
+    async def _repair_silence(bot: Any, chat_id: int, sink: TelegramSink,
+                              recorder: NullTurnRecorder = NULL_RECORDER) -> None:
         """Say something when the reply itself could not be sent.
 
         Counted rather than inferred, and deliberately quiet in the two cases
@@ -820,11 +935,14 @@ class KiranaBot:
             return
         log.error("chat %s: %d of %d reply piece(s) never left the process",
                   chat_id, sink.lost, sink.attempted)
-        note = PART_UNDELIVERED if sink.delivered else NOTHING_DELIVERED
+        partial = bool(sink.delivered)
+        note = PART_UNDELIVERED if partial else NOTHING_DELIVERED
+        recorder.note_repair("part_undelivered" if partial else "nothing_delivered")
         with contextlib.suppress(TelegramError):
             await bot.send_message(chat_id, note)
 
-    async def _send_artifacts(self, bot: Any, chat_id: int, result: TurnResult) -> None:
+    async def _send_artifacts(self, bot: Any, chat_id: int, result: TurnResult,
+                              recorder: NullTurnRecorder = NULL_RECORDER) -> None:
         """Put the generated files in the chat, after the reply that announces them.
 
         **The measured gap.** The second live run timed *"Invoice
@@ -865,6 +983,12 @@ class KiranaBot:
         records = {str(record.get("path")): record for record in result.artifacts}
         for path in AgentRuntime.artifact_paths(result):
             record = records.get(str(path), {})
+            text = caption(record)
+            # From the read through to the send returning. This is the number
+            # behind F7 — the owner was told a file was attached and then waited
+            # 3.7 s for it — and it was measured by a human with a stopwatch
+            # twice. It is now in the file.
+            started = time.monotonic()
             try:
                 # Read off the event loop: a deck with charts is a few hundred
                 # kilobytes, and blocking the loop stalls every other chat.
@@ -881,18 +1005,27 @@ class KiranaBot:
                 # kirana.agent.artifacts.caption.
                 await bot.send_document(chat_id=chat_id, document=payload,
                                         filename=path.name,
-                                        caption=caption(record))
-            except (TelegramError, OSError):
+                                        caption=text)
+            except (TelegramError, OSError) as exc:
                 log.exception("chat %s: could not send %s", chat_id, path)
+                recorder.note_artifact(kind=record.get("kind"), size=record.get("bytes"),
+                                       caption=bool(text), ok=False,
+                                       upload_ms=int((time.monotonic() - started) * 1000))
+                recorder.note_telegram_error(exc, where="artifact")
                 with contextlib.suppress(TelegramError):
                     await bot.send_message(
                         chat_id,
                         f"The file {html.escape(path.name)} was generated but Telegram "
                         "would not take it. It is saved on the shop's disk.",
                     )
+            else:
+                recorder.note_artifact(kind=record.get("kind"), size=record.get("bytes"),
+                                       caption=bool(text), ok=True,
+                                       upload_ms=int((time.monotonic() - started) * 1000))
 
     async def _offer_choices(self, bot: Any, chat_id: int, result: TurnResult,
-                             sink: TelegramSink) -> None:
+                             sink: TelegramSink,
+                             recorder: NullTurnRecorder = NULL_RECORDER) -> None:
         """Attach the candidates of an unresolved ambiguity as buttons.
 
         Attached to the reply that has **already been sent**, with
@@ -925,15 +1058,19 @@ class KiranaBot:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton(label, callback_data=self._choices.add(
                 label, chat_id=chat_id, message_id=sink.last_message_id,
-                message_text=sink.last_text))]
-            for label in labels
+                message_text=sink.last_text, turn_key=result.turn_key, index=index))]
+            for index, label in enumerate(labels)
         ])
         try:
             await bot.edit_message_reply_markup(
                 chat_id=chat_id, message_id=sink.last_message_id, reply_markup=keyboard)
-        except TelegramError:
+        except TelegramError as exc:
             # The composer still works and the question is still in the reply.
             log.debug("chat %s: could not attach choice buttons", chat_id, exc_info=True)
+            recorder.note_telegram_error(exc, where="choices")
+            recorder.note_choices(offered=len(labels), attached=False)
+            return
+        recorder.note_choices(offered=len(labels), attached=True)
 
     async def _update_pinned_draft(self, bot: Any, chat_id: int, result: TurnResult,
                                    traffic: _ChatTraffic) -> None:

@@ -8,6 +8,7 @@ being driven live by someone who did not build it.
     python -m kirana                 # long-poll Telegram
     python -m kirana --console       # same agent, terminal
     python -m kirana --check         # bootstrap and report, then exit
+    python -m kirana --turnlog-report data/turns.jsonl   # read a turn log
 """
 
 from __future__ import annotations
@@ -84,6 +85,8 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
                         help="drive the same agent from stdin instead of Telegram")
     parser.add_argument("--check", action="store_true",
                         help="migrate/seed and print what is configured, then exit")
+    parser.add_argument("--turnlog-report", metavar="FILE",
+                        help="print a scorecard for a KIRANA_TURNLOG file and exit")
     parser.add_argument("--no-seed", action="store_true",
                         help="do not seed even if the catalogue is empty")
     parser.add_argument("--db", help="override KIRANA_DB_PATH")
@@ -95,6 +98,21 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse(argv)
     load_dotenv_if_present()
     _configure_logging(args.log_level)
+
+    if args.turnlog_report:
+        # Deliberately before the bootstrap: reading a log is not running a
+        # shop, and it must work on a machine with no database, no token and no
+        # API key — including the reviewer's.
+        from pathlib import Path
+
+        from .agent.turnreport import render
+
+        path = Path(args.turnlog_report).expanduser()
+        if not path.is_file():
+            print(f"no such turn log: {path}", file=sys.stderr)
+            return 2
+        print(render(path))
+        return 0
 
     if args.db:
         os.environ["KIRANA_DB_PATH"] = args.db
@@ -133,6 +151,26 @@ def main(argv: list[str] | None = None) -> int:
                    else f"after {agent_config.narrate_after_s:g}s")
         print(f"narrate     {narrate}"
               f"   progress note after {telegram_config.progress_after_s:g}s")
+        # The two observability layers, because both are off by default and the
+        # commonest failure mode of a diagnostic run is discovering afterwards
+        # that nothing was recording. See docs/HARNESS.md §12.
+        turnlog = agent_config.turnlog
+        print(f"turn log    {turnlog.path or 'off'}"
+              + ("   WITH MESSAGE TEXT" if turnlog.include_text else ""))
+        otel = {k: v for k, v in agent_config.env.items()
+                if k.startswith(("OTEL_", "CLAUDE_CODE_ENABLE_TEL",
+                                 "CLAUDE_CODE_ENHANCED", "CLAUDE_CODE_OTEL"))}
+        if not agent_config.otel_on:
+            print("cli otel    off")
+        else:
+            exporters = ",".join(
+                f"{signal}={otel.get('OTEL_' + signal.upper() + '_EXPORTER', '-')}"
+                for signal in ("traces", "metrics", "logs"))
+            print(f"cli otel    on   {exporters}   "
+                  f"-> {otel.get('OTEL_EXPORTER_OTLP_ENDPOINT', '(no endpoint set)')}")
+            print(f"            service={otel.get('OTEL_SERVICE_NAME')}  "
+                  f"diag_stderr={'on' if agent_config.otel_diag else 'off'}  "
+                  f"prompts={'ON' if otel.get('OTEL_LOG_USER_PROMPTS') else 'off'}")
         return 0
 
     from .agent.runtime import AgentRuntime

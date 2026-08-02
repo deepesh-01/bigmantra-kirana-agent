@@ -148,20 +148,40 @@ async def test_console_uses_the_same_turn_path(runtime_factory):
         await turn.say(out["data"]["results"][0]["candidates"][0]["name"])
 
     runtime, recorder = runtime_factory(script)
-    session = ConsoleSession(runtime, chat_id="c1", owner_id="7", verbose=False)
+    # The run id is pinned so the assertions can name a key. In production it is
+    # random per process — see `ConsoleSession` for the collision that caused.
+    session = ConsoleSession(runtime, chat_id="c1", owner_id="7", verbose=False,
+                             run_id="r1")
 
     first = await session.say("how much sugar")
     assert first.text == "Sugar (loose)"
-    assert first.turn_key == "console:c1:1"
+    assert first.turn_key == "console:c1:r1:1"
     assert "<store_context" in recorder.prompts[-1]
 
     second = await session.say("and again")
-    assert second.turn_key == "console:c1:2"
+    assert second.turn_key == "console:c1:r1:2"
 
     # Replaying a turn key goes down the same dedupe path Telegram does.
-    replay = await session.say("how much sugar", turn_key="console:c1:1")
+    replay = await session.say("how much sugar", turn_key="console:c1:r1:1")
     assert replay.deduped
     assert len(recorder.prompts) == 2
+
+
+async def test_two_console_runs_against_one_database_do_not_dedupe_each_other():
+    """The collision the run id closes, in the shape it actually happened.
+
+    Found while verifying the turn log against a copy of the live database: the
+    second process's first message matched ``console:console:1`` in
+    ``transport_updates`` and was dropped as a redelivery, so the owner's opening
+    sentence was answered with nothing.
+    """
+    first = ConsoleSession(None, chat_id="console")  # type: ignore[arg-type]
+    second = ConsoleSession(None, chat_id="console")  # type: ignore[arg-type]
+    assert first.run_id != second.run_id
+    assert first.next_turn_key() != second.next_turn_key()
+    # …and a run is still deterministic within itself, so a deliberate replay
+    # can name a key.
+    assert first.next_turn_key().endswith(":2")
 
 
 async def test_console_new_clears_only_the_conversation(runtime_factory):

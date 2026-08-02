@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -120,10 +121,14 @@ class FakeBot:
 
 class FakeMessage:
     def __init__(self, text: str, message_id: int, *,
-                 reject_parse_mode: bool = False) -> None:
+                 reject_parse_mode: bool = False,
+                 date: datetime | None = None) -> None:
         self.text = text
         self.caption = None
         self.message_id = message_id
+        #: Telegram's own timestamp on the message. Real ones always carry one;
+        #: the turn log reads it to separate poll latency from bot latency.
+        self.date = date or datetime.now(UTC)
         self.replies: list[str] = []
         self.reply_kwargs: list[dict[str, Any]] = []
         #: Simulates Telegram refusing a formatted send — the only way the
@@ -182,16 +187,27 @@ class FakeContext:
 class RecordingRuntime:
     """Stands in for ``AgentRuntime``. Records the turn, replies through the sink."""
 
-    def __init__(self, reply: str = "Done.", **result_fields: Any) -> None:
+    def __init__(self, reply: str = "Done.", *, turnlog: Any = None,
+                 **result_fields: Any) -> None:
+        from kirana.agent.turnlog import TurnLog
+
         self.calls: list[dict[str, Any]] = []
         self.reply = reply
         self.result_fields = result_fields
+        #: A disabled log by default, so every existing transport test runs the
+        #: no-op recorder path — which is the path production takes unless
+        #: KIRANA_TURNLOG is set, and therefore the one that must not break.
+        self.turnlog = turnlog if turnlog is not None else TurnLog()
+
+    def recorder(self, **identity: Any):
+        return self.turnlog.recorder(**identity)
 
     async def run_turn(self, **kwargs: Any):
         from kirana.agent.runtime import TurnResult
 
         self.calls.append(kwargs)
         sink = kwargs["sink"]
+        recorder = kwargs.get("recorder")
         if self.reply:
             await sink.on_text(self.reply)
         result = TurnResult(chat_id=str(kwargs["chat_id"]),
@@ -202,6 +218,12 @@ class RecordingRuntime:
                             model_spoke=bool(self.reply))
         for key, value in self.result_fields.items():
             setattr(result, key, value)
+        if recorder is not None:
+            # Mirrors the real runtime's `finally`. Without it a record from a
+            # transport test would have no claim and no outcome, and the report
+            # would count the turn as never having run.
+            recorder.note_claim("new", fresh=not result.deduped, replay=result.replay)
+            recorder.note_result(result)
         return result
 
     async def reset_chat(self, chat_id: Any) -> bool:  # pragma: no cover
@@ -1395,7 +1417,7 @@ class ErrorConversation:
     def session_id(self) -> str | None:
         return "s1"
 
-    async def send(self, text: str, sink: Any):
+    async def send(self, text: str, sink: Any, recorder: Any = None):
         from kirana.agent.conversation import TurnOutcome
 
         outcome = TurnOutcome(session_id="s1", is_error=True, subtype=self.subtype,

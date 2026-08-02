@@ -31,7 +31,7 @@ import pytest
 from kirana.agent.artifacts import artifact_records, dedupe_records
 from kirana.agent.choices import ChoiceTracker, draft_summary
 from kirana.agent.config import AgentConfig
-from kirana.agent.conversation import TurnOutcome, TurnSink
+from kirana.agent.conversation import ToolCall, TurnOutcome, TurnSink
 from kirana.agent.runtime import AgentRuntime
 from kirana.agent.store import TransportStore
 from kirana.migrate import migrate
@@ -121,10 +121,16 @@ class ScriptedConversation:
     def session_id(self) -> str | None:
         return self._session_id
 
-    async def send(self, text: str, sink: TurnSink) -> TurnOutcome:
+    async def send(self, text: str, sink: TurnSink, recorder: Any = None) -> TurnOutcome:
         self.recorder.prompts.append(text)
         turn = Turn(self.ctx, sink, text, list(self.history))
         self.recorder.turns.append(turn)
+        # The live list, handed over before the first call, exactly as
+        # `SdkConversation.send` does it — so the turn log's tool trace is
+        # exercised by every harness test rather than only by a live run.
+        calls: list[ToolCall] = []
+        if recorder is not None:
+            recorder.attach_calls(calls)
 
         await self.script(turn)
 
@@ -132,6 +138,22 @@ class ScriptedConversation:
         self.history.extend(turn.texts)
         for name, _args in turn.calls:
             await sink.on_tool(name)
+        # Built from the real envelopes the script's tool calls returned, so
+        # `ok` and the refusal `code` are the production values and not a
+        # fixture's idea of them.
+        for index, (name, _args) in enumerate(turn.calls):
+            payload = turn.results[index] if index < len(turn.results) else {}
+            refusal = payload.get("refusal") if isinstance(payload, dict) else None
+            calls.append(ToolCall(
+                name=name,
+                started_ms=index,
+                duration_ms=1,
+                ok=bool(payload.get("ok")) if isinstance(payload, dict) else None,
+                code=(str(refusal.get("code")) if isinstance(refusal, dict)
+                      and refusal.get("code") else None),
+                replayed=bool(payload.get("replayed")) if isinstance(payload, dict)
+                else False,
+            ))
 
         draft = None
         # Result by result, then deduplicated once — the same two steps, in the
@@ -153,6 +175,7 @@ class ScriptedConversation:
         return TurnOutcome(
             texts=list(turn.texts),
             tool_calls=[name for name, _ in turn.calls],
+            calls=calls,
             # Scraped from the real tool envelopes by the same functions the SDK
             # path uses, so an artifact only reaches the transport if a tool
             # really reported one — and a choice only if a lookup really came
@@ -180,8 +203,11 @@ def build_db(path: Path) -> None:
 
 
 def build_runtime(tmp_path: Path, script: Script,
-                  recorder: Recorder | None = None) -> tuple[AgentRuntime, Recorder]:
+                  recorder: Recorder | None = None,
+                  turnlog: Any = None) -> tuple[AgentRuntime, Recorder]:
     """A runtime wired to a scripted model and a fresh, seeded database."""
+    from kirana.agent.config import TurnLogConfig
+
     db = tmp_path / "kirana.db"
     if not db.exists():
         build_db(db)
@@ -191,6 +217,7 @@ def build_runtime(tmp_path: Path, script: Script,
         artifacts_dir=tmp_path / "artifacts",
         cwd=tmp_path / "agent-cwd",
         turn_timeout_s=30.0,
+        turnlog=turnlog or TurnLogConfig(),
     )
 
     def factory(chat_id: str, ctx: ToolContext, resume: str | None):

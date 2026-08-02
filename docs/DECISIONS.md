@@ -4051,3 +4051,179 @@ deliberate non-fix. `1034` deterministic tests, `ruff check src/` clean, evals u
   audits found their most serious issue in documentation that claimed something the code did not do.
   A one-sentence patch would have left the section describing two guards as one, and the second guard
   making the first look redundant — which is how the next reader deletes it.
+
+### D231. Observability is two layers, because the CLI's telemetry stops at the model loop
+
+- **Context.** Three live UX rounds were diagnosed from screenshots and a human's stopwatch, and
+  twice the critic reported a stalled bot when what it had actually measured was Telegram Web's
+  message-list virtualisation. It caught itself only by cross-checking the server log.
+- **The decisive fact.** The Agent SDK emits **no telemetry of its own** — the `claude` CLI it spawns
+  does, configured entirely by environment variables passed through `ClaudeAgentOptions.env`
+  (https://code.claude.com/docs/en/agent-sdk/observability). But the CLI knows nothing about
+  Telegram, and Telegram is where every defect of the last two rounds lived.
+- **Decision.** Layer 1 is ours: one JSON object per turn, written at the *transport* boundary so it
+  spans the model loop and everything that happens to the chat afterwards. Layer 2 is the CLI's OTel,
+  reached by environment plumbing only.
+- **Rejected: one layer.** Only the CLI's spans — cheaper, and blind to a progress note left standing,
+  an uncaptioned PDF, a keyboard on the harness's own apology and a tap that left no transcript trace.
+  Only our log — no per-LLM-request breakdown, and re-implementing one would be re-implementing the
+  loop the SDK was chosen for.
+
+### D232. No `structlog`, and no OTel SDK either — the log is `json` and stdlib `logging`
+
+- **Decision.** One JSON object per turn appended to a JSONL file. `json.dumps`, a `threading.Lock`,
+  and the `logging` already in use.
+- **Why.** A dependency in a take-home has to earn itself, and this one does not: the whole writer is
+  forty lines, and the thing that makes the log useful is *which fields it has*, which no library
+  supplies. Same reasoning refuses an OTel SDK for layer 2 — the CLI is already an exporter, and
+  adding a second one in Python would export the wrapper rather than the agent.
+
+### D233. The record is created by the transport, not by the runtime
+
+- **Context.** A turn's facts are split. Claim, tools, model time and cost are the runtime's; sends,
+  the progress note, the upload, the keyboard and the silence repair are the transport's — and the
+  last four all happen *after* `run_turn` has returned.
+- **Decision.** `AgentRuntime.recorder()` mints a record; the Telegram handler and the console session
+  each open one, pass it into `run_turn`, and emit it in a `finally`. `run_turn` emits it itself only
+  when nobody handed one in, so there is exactly one `emit` per turn on every path, and `emit` is
+  idempotent besides.
+- **Rejected: two records per turn**, one from each layer, joined on `turn_key` at read time. It makes
+  every question in the report a join, and the two halves disagree the moment one of them is missing.
+
+### D234. `console` as an OTel exporter is overridden in code, not warned about in a comment
+
+- **Context.** The console exporter writes telemetry to stdout. Stdout is the SDK's message channel,
+  so it corrupts the transport rather than merely adding noise.
+- **The part that decides the implementation.** The SDK merges `options.env` **on top of** the
+  inherited environment. A variable exported in the operator's shell therefore already reaches the
+  CLI, so *declining to set it* changes nothing. The only thing that works is writing `none` — the
+  OpenTelemetry-standard "no exporter" value — into the dict that is merged on top.
+- **Decision.** `telemetry_env()` replaces any of the three exporter variables whose value is
+  `console` and logs at ERROR. A test asserts the string cannot appear in the returned environment.
+- **Rejected: raise at startup.** A typo in an env var would then take the bot down, and a bot that is
+  down when BigMantra tests it fails the deliverable regardless of how principled the refusal was.
+
+### D235. Message text is opt-in and defaults off, on both layers
+
+- **Decision.** A default record carries codes, counts, durations and booleans — no owner message, no
+  model reply, no button label, no artifact caption. `KIRANA_TURNLOG_TEXT=1` adds the owner's message
+  and the reply. `OTEL_LOG_USER_PROMPTS` / `OTEL_LOG_TOOL_DETAILS` pass through but are never set by
+  us.
+- **Why the same line as the CLI's.** Structure diagnoses every defect the three live rounds produced;
+  prose is the shop's business data, and a log of it on disk is a decision somebody should have to
+  make deliberately.
+- **Detail that matters.** What is recorded under the flag is what the owner *typed*, not the composed
+  prompt — the prompt has his whole preference block prepended, so logging it would make the flag far
+  more revealing than its name says.
+
+### D236. The turn log carries no rupee figure, and the artifact caption is a boolean
+
+- **Decision.** Nothing in `turnlog.py` adds, rounds or formats money. `chat.artifacts[].caption` is
+  `true`/`false` rather than the caption string, even though the caption is already a join of display
+  strings the tool layer authored.
+- **Why.** The diagnostic is *whether a file arrived with a caption* — that was the bare-filename
+  defect and half of F7 — and the string itself would drag `₹465.00` into a file that must never be a
+  second source of truth for a total. A test asserts a default-mode record contains no `₹` anywhere,
+  run over a turn whose reply was full of them.
+
+### D237. `total_cost_usd` and `duration_api_ms` are per **session**; the report sums cost by session
+
+- **Context.** Measured on five real console turns, 2026-08-02. Within one session
+  `total_cost_usd` went 0.1626 → 0.1828 → 0.2092 for turns that cost about two cents each, and
+  `duration_api_ms` went 21 834 → 25 949 → 32 277 on turns lasting 22.0 s, 4.8 s and 6.7 s. Both reset
+  when `/new` started a new session. `duration_ms` and `usage` *are* per turn.
+- **Decision.** Those two go in a `session` block under `cost_usd` and `api_cumulative_ms`, out of the
+  `ms` block a reader is entitled to assume is about this turn. `api_cumulative_ms` is dropped from
+  the report's latency table entirely. Total cost is the **maximum per session id, summed across
+  sessions**.
+- **What it cost to find.** The first implementation added the cost column up, which over-reported a
+  five-turn run by roughly 3×. It looked completely plausible. This is the exact failure the "verify
+  against reality, not against itself" instruction exists for.
+- **Knock-on.** The console's per-turn line and the runtime's INFO log were both printing the session
+  total as if it were the turn's. Both now say `session`.
+- **Not derived.** A per-turn cost could be had by subtracting consecutive records, and it is
+  deliberately *not* computed in the record: that would be arithmetic on money inside the log (D236).
+  The report does the only sum anybody needs.
+
+### D238. Tool calls are correlated in the conversation layer, by `tool_use_id`
+
+- **Decision.** `SdkConversation.send` pairs each `ToolUseBlock` with the `ToolResultBlock` carrying
+  its `tool_use_id`, producing a `ToolCall` with `started_ms`, `duration_ms`, `ok` and the refusal
+  `code`. `TurnOutcome.tool_calls` (names only) stays, because a dozen call sites read it.
+- **Rejected: patch `registry.dispatch`,** which is what the eval suite's recorder does. It sees the
+  tool's own execution and not the model's view of it, it cannot attribute calls across concurrent
+  chats, and it reaches into `src/kirana/tools/` from the harness.
+- **Honest about what is measured.** The duration includes the CLI's IPC. That is deliberately the
+  outer number — what a slow turn costs the owner includes the pipe — and it is documented as such.
+- **Two null states are kept distinct.** `ms: null` means the call never returned (the turn was cut
+  off while it was running); `ok: null` means the result was not a tool envelope at all, i.e. the tool
+  raised rather than refused.
+
+### D239. The call list is handed to the recorder by reference, before the first call
+
+- **Context.** A turn that times out or is cancelled never produces a `TurnOutcome`, and that turn is
+  the most interesting one in the file.
+- **Decision.** `recorder.attach_calls(outcome.calls)` takes a reference to the live list at the top
+  of `send`, so a record written after a cancellation still carries every call that had happened.
+- **Rejected: a callback per call.** More machinery, and the recorder would then need its own
+  bookkeeping to close a call out — duplicating the correlation that already exists one layer down.
+
+### D240. Send timing is recorded inside the sink, at the moment the send returns
+
+- **Decision.** `TelegramSink.on_text` and `ConsoleSink.on_text` tell the recorder. Not
+  `_MutableSink`, which is one layer up and knows only that text was *offered*.
+- **Why.** Those differ by an API round trip, and the round trip is on the owner's side of the wait.
+  It also means a send Telegram refused is counted as a failure rather than as a message, which is
+  what makes `outcome.silent` mean something.
+- **Consequence worth stating.** The console sink had to be wired too. Without it every console turn
+  would have been written down as having said nothing, and the console is how the log is verified
+  before a live round — a verification instrument that lies about silence would be worse than none.
+
+### D241. `outcome.silent` is a first-class field
+
+- **Decision.** `silent` = the turn ran the model and zero messages were delivered. A deduped turn is
+  not silent; it is deliberately quiet, and the report separates the two.
+- **Why it is worth a field rather than a query.** It is the exact state the UX critic could not
+  distinguish from Telegram Web hiding a bubble. Making it a boolean in the file means round 3 can be
+  argued with `grep` instead of with a screenshot.
+
+### D242. Offered-versus-tapped is joined on ids, and a dead tap gets its own record
+
+- **Context.** A tap is its own Telegram update and its own turn, sometimes minutes after the turn
+  that offered the choice. Counting "does the owner reach for a button" needs the two joined.
+- **Decision.** `_ChoiceEntry` carries the offering `turn_key` and the button's index; the tap's
+  record carries them back as `chat.tap.from_turn` and `chat.tap.index`. The label itself is not
+  recorded — only its length — because two labels interpolate a customer's name.
+- **And.** A tap on a token that no longer resolves (stale, or one `/new` threw away) writes a record
+  of its own even though it starts no turn. Without it, a button the owner *did* reach for looks in
+  the file exactly like one he ignored, and the report's offered-versus-tapped line would flatter.
+
+### D243. A no-op recorder object, not a flag checked at forty call sites
+
+- **Decision.** `TurnLog.recorder()` returns a shared `NULL_RECORDER` when logging is off. Its methods
+  are empty. Everything downstream calls the same methods unconditionally.
+- **Why.** The call sites are spread across the runtime, the conversation, two sinks and six transport
+  methods. One forgotten `if self._log:` there would be an `AttributeError` in the middle of a
+  shopkeeper's bill, and *only* on the path where logging is off — which is production. A test
+  asserts by name that the no-op answers every `note_*` the real recorder has.
+
+### D244. An unwritable log disables itself after saying so once
+
+- **Decision.** The first `OSError` on write is logged with a traceback and sets a `_broken` flag; no
+  further writes are attempted for the life of the process.
+- **Why not retry.** A full disk or a read-only volume does not heal within a turn, and the
+  alternative is every turn paying for a failed write and forty identical tracebacks burying whatever
+  the operator was actually reading. Tested by pointing `KIRANA_TURNLOG` at a directory and asserting
+  both that the turns still answer and that the complaint appears exactly once.
+
+### D245. The console's turn key gained a run id, after the log found a real collision
+
+- **Context.** Found while verifying the turn log against a copy of the live database, which is
+  exactly what an instrument is for. The console's key was `console:<chat_id>:<n>` with `n` restarting
+  at 1 in every process, so a second console session against the same database matched
+  `console:console:1` in `transport_updates` and dropped the owner's opening sentence as a
+  redelivery — answered with nothing but a `[dedupe]` line on stderr.
+- **Decision.** `console:<chat_id>:<run>:<n>`, where `<run>` is eight random hex per `ConsoleSession`.
+  A *deliberate* replay is unaffected, because that path passes the key in explicitly.
+- **Scope.** Console only. Telegram keys are `tg:<chat_id>:<update_id>` and were never affected —
+  which is why three live rounds never saw it.

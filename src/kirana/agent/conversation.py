@@ -26,9 +26,60 @@ from typing import Any, Protocol
 from .artifacts import artifact_records, dedupe_records
 from .choices import ChoiceTracker, draft_summary
 
-__all__ = ["Conversation", "SdkConversation", "TurnOutcome", "TurnSink"]
+__all__ = ["Conversation", "SdkConversation", "ToolCall", "TurnOutcome", "TurnSink"]
 
 log = logging.getLogger(__name__)
+
+
+@dataclass
+class ToolCall:
+    """One tool call as the *model* experienced it, result included.
+
+    ``TurnOutcome.tool_calls`` has only ever carried names, which answers "what
+    did it do" and not "how long did it take" or "did it come back a no". Both of
+    those were reconstructed by hand from the server log in every UX round so
+    far, and the second one — the refusal **code** — is the single most useful
+    fact about a turn that went sideways.
+
+    ``duration_ms`` is measured between the ``tool_use`` block arriving on the
+    stream and its matching ``tool_result`` arriving. That is tool execution plus
+    the CLI's own IPC, not a stopwatch inside the tool, and it is deliberately
+    the outer number: what a slow turn costs the owner includes the pipe.
+
+    A call with ``duration_ms is None`` never came back — the turn timed out or
+    was cancelled while it was running. That is a real state and it is left
+    visible rather than defaulted to zero.
+    """
+
+    name: str
+    #: Milliseconds from the start of the turn to this call being issued.
+    started_ms: int
+    duration_ms: int | None = None
+    #: ``True``/``False`` from the envelope's ``ok``; ``None`` when no envelope
+    #: could be read, which means the tool raised rather than refused.
+    ok: bool | None = None
+    #: ``refusal.code`` — the code, never the message.
+    code: str | None = None
+    #: The envelope said this was the stored result of an earlier identical call.
+    replayed: bool = False
+
+
+def _call_outcome(payloads: list[Any]) -> tuple[bool | None, str | None, bool]:
+    """``(ok, refusal code, replayed)`` from the envelopes in one tool result.
+
+    A tool returns exactly one envelope, so the first decodable dict wins.
+    Anything else — a raised exception rendered as prose, an empty block —
+    yields ``(None, None, False)``, which reads in the log as "came back, but
+    not as an envelope" and is distinguishable from both a success and a refusal.
+    """
+    for payload in payloads:
+        if not isinstance(payload, dict) or "ok" not in payload:
+            continue
+        refusal = payload.get("refusal")
+        code = refusal.get("code") if isinstance(refusal, dict) else None
+        return bool(payload.get("ok")), (str(code) if code else None), \
+            bool(payload.get("replayed"))
+    return None, None, False
 
 
 def _decode(item: Any) -> Any:
@@ -83,6 +134,11 @@ class TurnOutcome:
     #: like a complete one — see :class:`~kirana.agent.runtime.AgentRuntime`.
     result_text: str | None = None
     tool_calls: list[str] = field(default_factory=list)
+    #: The same calls with their timing and their result. Kept alongside
+    #: ``tool_calls`` rather than replacing it because a dozen call sites and
+    #: tests read the plain list of names, and because the two answer different
+    #: questions — see :class:`ToolCall`.
+    calls: list[ToolCall] = field(default_factory=list)
     #: Artifact records scraped out of the tool results. See
     #: :mod:`kirana.agent.artifacts` for why they come from there.
     artifacts: list[dict[str, Any]] = field(default_factory=list)
@@ -97,6 +153,13 @@ class TurnOutcome:
     num_turns: int = 0
     cost_usd: float | None = None
     duration_ms: int | None = None
+    #: ``ResultMessage.duration_api_ms`` — how much of ``duration_ms`` was spent
+    #: waiting on the Anthropic API rather than running tools. The difference
+    #: between the two is the part of a slow turn this repository can fix.
+    duration_api_ms: int | None = None
+    #: ``ResultMessage.usage`` verbatim. Read for token counts by the turn log;
+    #: nothing else in the harness looks at it.
+    usage: dict[str, Any] | None = None
     is_error: bool = False
     stop_reason: str | None = None
     subtype: str | None = None
@@ -143,7 +206,8 @@ class Conversation(Protocol):
     @property
     def session_id(self) -> str | None: ...
 
-    async def send(self, text: str, sink: TurnSink) -> TurnOutcome: ...
+    async def send(self, text: str, sink: TurnSink,
+                   recorder: Any = None) -> TurnOutcome: ...
 
     async def close(self) -> None: ...
 
@@ -202,7 +266,8 @@ class SdkConversation:
         self._client = client
         return client
 
-    async def send(self, text: str, sink: TurnSink) -> TurnOutcome:
+    async def send(self, text: str, sink: TurnSink,
+                   recorder: Any = None) -> TurnOutcome:
         from claude_agent_sdk import (
             AssistantMessage,
             RateLimitEvent,
@@ -222,6 +287,15 @@ class SdkConversation:
         #: :class:`~kirana.agent.choices.ChoiceTracker` for why the last result
         #: alone was the wrong place to look.
         tracker = ChoiceTracker()
+        #: ``tool_use_id`` → the record it will complete. The id is the only
+        #: thing tying a result back to its call: results arrive in their own
+        #: messages and a turn can have several calls open at once.
+        open_calls: dict[str, ToolCall] = {}
+        # Handed over *before* the first call, and by reference. The recorder
+        # reads it at the end — including at the end of a turn that timed out,
+        # where no `TurnOutcome` is ever produced. See `TurnRecorder.attach_calls`.
+        if recorder is not None:
+            recorder.attach_calls(outcome.calls)
 
         async def flush() -> None:
             if not pending:
@@ -263,13 +337,23 @@ class SdkConversation:
                         if slow_enough_to_narrate():
                             await flush()
                         outcome.tool_calls.append(block.name)
+                        call = ToolCall(name=block.name,
+                                        started_ms=int((time.monotonic() - started) * 1000))
+                        outcome.calls.append(call)
+                        open_calls[block.id] = call
                         await sink.on_tool(block.name)
             elif isinstance(message, UserMessage):
                 # Tool results come back through the stream as user content.
                 # Any artifact record in one is a file the transport should send.
                 for block in message.content if isinstance(message.content, list) else []:
                     if isinstance(block, ToolResultBlock):
-                        for payload in _payloads_in_block(block):
+                        payloads = _payloads_in_block(block)
+                        call = open_calls.pop(block.tool_use_id, None)
+                        if call is not None:
+                            call.duration_ms = (
+                                int((time.monotonic() - started) * 1000) - call.started_ms)
+                            call.ok, call.code, call.replayed = _call_outcome(payloads)
+                        for payload in payloads:
                             outcome.artifacts.extend(artifact_records(payload))
                             draft = draft_summary(payload)
                             if draft is not None:
@@ -281,6 +365,9 @@ class SdkConversation:
                 outcome.num_turns = message.num_turns
                 outcome.cost_usd = message.total_cost_usd
                 outcome.duration_ms = message.duration_ms
+                outcome.duration_api_ms = getattr(message, "duration_api_ms", None)
+                usage = getattr(message, "usage", None)
+                outcome.usage = dict(usage) if isinstance(usage, dict) else None
                 outcome.is_error = bool(message.is_error)
                 outcome.stop_reason = message.stop_reason
                 outcome.subtype = message.subtype

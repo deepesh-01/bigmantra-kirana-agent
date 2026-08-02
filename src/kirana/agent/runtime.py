@@ -54,6 +54,7 @@ from .config import BLOCKED_BUILTINS, AgentConfig
 from .conversation import Conversation, NullSink, SdkConversation, TurnOutcome, TurnSink
 from .prompt import build_system_prompt, store_context_block
 from .store import TransportStore
+from .turnlog import NULL_RECORDER, NullTurnRecorder, TurnLog
 
 __all__ = ["AgentRuntime", "ChatRuntime", "TurnResult"]
 
@@ -134,6 +135,9 @@ class TurnResult:
     texts: list[str] = field(default_factory=list)
     artifacts: list[dict] = field(default_factory=list)
     tool_calls: list[str] = field(default_factory=list)
+    #: The same calls with duration and outcome. See
+    #: :class:`~kirana.agent.conversation.ToolCall`.
+    calls: list[Any] = field(default_factory=list)
     #: Candidate names, when the turn ended on an unresolved ambiguity. The
     #: transport may offer them as buttons; nothing here decides anything from
     #: them. See :mod:`kirana.agent.choices`.
@@ -230,6 +234,9 @@ class AgentRuntime:
     ) -> None:
         self.config = config or AgentConfig.from_env()
         self.store = store or TransportStore(self.config.db_path)
+        #: Layer 1 of the observability. A no-op unless ``KIRANA_TURNLOG`` is
+        #: set; see :mod:`kirana.agent.turnlog`.
+        self.turnlog = TurnLog(self.config.turnlog)
         # Overridden by the tests with a scripted conversation, so the transport,
         # the dedupe and the preference injection are exercised against the real
         # tool layer without a model call. Nothing else substitutes it.
@@ -276,11 +283,34 @@ class AgentRuntime:
                 cwd=str(self.config.cwd) if self.config.cwd else None,
                 cli_path=self.config.cli_path,
                 env=dict(self.config.env),
-                stderr=lambda line: log.debug("cli[%s]: %s", chat_id, line.rstrip()),
+                stderr=self._cli_stderr(chat_id),
             )
 
         return SdkConversation(options_factory, resume=resume, label=f"chat {chat_id}",
                                narrate_after_s=self.config.narrate_after_s)
+
+    def _cli_stderr(self, chat_id: str) -> Any:
+        """Where the CLI subprocess's stderr goes, and at what level.
+
+        DEBUG normally — it is a firehose of the CLI's own bookkeeping. But
+        ``CLAUDE_CODE_OTEL_DIAG_STDERR=1`` is the *only* way to see an
+        OpenTelemetry exporter failing, since the CLI drops telemetry silently
+        otherwise, and it arrives on exactly this stream. An operator who asked
+        for exporter diagnostics and then had them logged below the default
+        level would conclude the collector was fine and the harness was broken.
+        So the level follows the flag. Nothing here reads the line.
+        """
+        level = logging.INFO if self.config.otel_diag else logging.DEBUG
+        return lambda line: log.log(level, "cli[%s]: %s", chat_id, line.rstrip())
+
+    def recorder(self, **identity: Any) -> NullTurnRecorder:
+        """A turn record for the transport to fill in and emit. See the turn log.
+
+        Lives here rather than on the transport because the console session needs
+        the identical thing, and because the runtime is the one object both
+        entry points already hold.
+        """
+        return self.turnlog.recorder(instance=self.store.instance, **identity)
 
     async def chat(self, chat_id: str, owner_id: str) -> ChatRuntime:
         chat_id = str(chat_id)
@@ -314,13 +344,50 @@ class AgentRuntime:
         source: str = "telegram",
         update_id: int | None = None,
         sink: TurnSink | None = None,
+        recorder: NullTurnRecorder | None = None,
     ) -> TurnResult:
         chat_id, owner_id = str(chat_id), str(owner_id)
         sink = sink or NullSink()
         result = TurnResult(chat_id=chat_id, owner_id=owner_id, turn_key=turn_key)
 
+        # A caller that made its own recorder — the Telegram transport, which
+        # goes on adding to it after this method returns — emits it itself.
+        # Anybody who did not gets one here and has it written on the way out,
+        # so there is exactly one `emit` per turn on every path.
+        owned = recorder is None
+        if recorder is None:
+            recorder = self.recorder(turn_key=turn_key, chat_id=chat_id,
+                                     owner_id=owner_id, update_id=update_id,
+                                     source=source, trigger=source)
+        if recorder.enabled:
+            recorder.note_owner_text(text)
+        try:
+            return await self._guarded_turn(
+                result, sink, recorder,
+                chat_id=chat_id, owner_id=owner_id, text=text, turn_key=turn_key,
+                source=source, update_id=update_id,
+            )
+        finally:
+            recorder.note_result(result)
+            if owned:
+                recorder.emit()
+
+    async def _guarded_turn(
+        self,
+        result: TurnResult,
+        sink: TurnSink,
+        recorder: NullTurnRecorder,
+        *,
+        chat_id: str,
+        owner_id: str,
+        text: str,
+        turn_key: str,
+        source: str,
+        update_id: int | None,
+    ) -> TurnResult:
         claim = self.store.claim(turn_key, source=source, chat_id=chat_id,
                                  owner_id=owner_id, update_id=update_id)
+        recorder.note_claim(claim.reason, fresh=bool(claim), replay=claim.replay)
         if not claim:
             result.deduped = True
             result.dedupe_reason = claim.reason
@@ -352,7 +419,7 @@ class AgentRuntime:
             chat_sink = _MutableSink(sink, runtime)
             try:
                 await self._run_claimed(
-                    runtime, result, chat_sink,
+                    runtime, result, chat_sink, recorder,
                     owner_id=owner_id, text=text, turn_key=turn_key,
                     epoch=epoch, replay=claim.replay,
                 )
@@ -382,6 +449,7 @@ class AgentRuntime:
         runtime: ChatRuntime,
         result: TurnResult,
         sink: TurnSink,
+        recorder: NullTurnRecorder = NULL_RECORDER,
         *,
         owner_id: str,
         text: str,
@@ -402,7 +470,7 @@ class AgentRuntime:
         try:
             with turn_scope(turn_key, replay=replay):
                 outcome = await asyncio.wait_for(
-                    runtime.conversation.send(prompt, sink),
+                    runtime.conversation.send(prompt, sink, recorder),
                     timeout=self.config.turn_timeout_s,
                 )
         except TimeoutError:
@@ -425,6 +493,7 @@ class AgentRuntime:
             return result
 
         self._absorb(result, outcome)
+        recorder.note_outcome(outcome)
         # Conditional on the epoch this turn started under. If `/new` ran while
         # the model was thinking, this write is refused inside the transaction
         # that would have performed it, so the row `/new` deleted stays deleted.
@@ -460,7 +529,10 @@ class AgentRuntime:
             await self._say(sink, result, NOTHING_TO_REPORT)
 
         log.info(
-            "chat %s: turn %s ok — %d model turns, %d tool calls %s, %.1fs, $%s%s",
+            # `cost_usd` is the session's running total, not this turn's — see
+            # `TurnRecorder`. Labelled rather than quietly printed as "$x".
+            "chat %s: turn %s ok — %d model turns, %d tool calls %s, %.1fs, "
+            "$%s session-to-date%s",
             chat_id, turn_key, outcome.num_turns, len(outcome.tool_calls),
             sorted(set(outcome.tool_calls)),
             (outcome.duration_ms or 0) / 1000.0, outcome.cost_usd,
@@ -538,6 +610,7 @@ class AgentRuntime:
         result.model_spoke = any(text.strip() for text in outcome.texts)
         result.texts.extend(outcome.texts)
         result.tool_calls = outcome.tool_calls
+        result.calls = outcome.calls
         result.artifacts = outcome.artifacts
         result.choices = outcome.choices
         result.draft = outcome.draft

@@ -1290,6 +1290,8 @@ src/kirana/agent/
                    the turn's unresolved choice set, and the open draft bill
   runtime.py       one turn, from claim to reply
   console.py       the same runtime from a terminal; the tests drive this
+  turnlog.py       one JSON object per turn — the structured log, §12
+  turnreport.py    a file of those → a scorecard; `--turnlog-report`
 src/kirana/telegram/
   bot.py           handlers, allow-list, typing indicator, documents
   format.py        message splitting and markdown stripping
@@ -1302,3 +1304,328 @@ src/kirana/
   migrations/0004_transport_liveness.sql claimed_by, chat_resets
 Dockerfile · docker-compose.yml · fly.toml · .dockerignore
 ```
+
+---
+
+## 12. Observability — two layers, and only one of them is ours
+
+### Why two
+
+Three live UX rounds were diagnosed from screenshots and a human's stopwatch.
+Twice the critic reported a stalled bot and was wrong: what it had measured was
+Telegram Web's message-list virtualisation hiding a bubble, and it only caught
+itself by cross-checking the server log. That is a bad way to argue about
+latency, and it is the reason round 3 produces evidence a person can `grep`.
+
+The decisive fact about *this* harness is that **the Agent SDK emits no telemetry
+of its own — the `claude` CLI it spawns does**, configured entirely by
+environment variables ([Observability with
+OpenTelemetry](https://code.claude.com/docs/en/agent-sdk/observability), read
+2026-08-02). So one layer is free and one has to be written:
+
+| | what it sees | who writes it |
+|---|---|---|
+| **Layer 1 — the turn log** | the whole turn including everything Telegram did: sends, the progress note, buttons, uploads, silences | this repository, `src/kirana/agent/turnlog.py` |
+| **Layer 2 — the CLI's OTel** | inside the model loop: `claude_code.interaction`, `llm_request`, `tool` spans; token and cost metrics | the CLI, we pass env through |
+
+Layer 2 cannot see the defects the last two rounds were actually about. A
+progress note left standing above the answer, a PDF that landed 3.7 s after the
+sentence announcing it, a keyboard attached to the harness's own apology, a tap
+that left no trace in the transcript — none of those are events in the model
+loop. They are facts about what left this process and in what order.
+
+Neither layer adds a dependency. Layer 1 is `json` plus the `logging` already in
+use; **`structlog` was considered and rejected** — one JSON object per turn does
+not need a library, and a take-home dependency has to earn itself.
+
+---
+
+### Layer 1 — the structured turn log
+
+Off unless configured:
+
+```bash
+KIRANA_TURNLOG=data/turns.jsonl      # a JSONL file, appended to. unset = off
+KIRANA_TURNLOG_TEXT=0                # 1 also records the owner's message and the reply
+```
+
+`python -m kirana --check` prints both, because the commonest way to waste a
+diagnostic round is to discover afterwards that nothing was recording.
+
+**One record per turn**, written once, at the end — by the Telegram handler
+rather than by the runtime, because the upload, the keyboard and the silence
+repair all happen *after* `run_turn` has returned. One real record, from a
+console run on 2026-08-02:
+
+```json
+{
+  "v": 1, "ts": "2026-08-02T07:50:59.077Z",
+  "turn_key": "console:console:e444dbf1:3", "chat_id": "console",
+  "owner_id": "console-owner", "update_id": null,
+  "source": "console", "trigger": "console", "instance": "192.168.1.30:76288:b89c908c",
+  "ms": { "queue": null, "claim": 0, "progress": null,
+          "first_send": 12973, "last_send": 12973, "total": 12978, "model": 12963 },
+  "claim": { "ms": 0, "reason": "new", "fresh": true, "replay": false },
+  "outcome": { "ok": true, "error": null, "deduped": false, "dedupe_reason": null,
+               "replay": false, "superseded": false, "model_spoke": true,
+               "num_turns": 4, "subtype": "success", "stop_reason": "end_turn",
+               "permission_denials": 0, "silent": false },
+  "tools": { "n": 3, "calls": [
+        { "name": "find_products",  "at": 2490, "ms": 18, "ok": true },
+        { "name": "open_bill",      "at": 6710, "ms": 12, "ok": true },
+        { "name": "add_bill_lines", "at": 9678, "ms": 21, "ok": true } ],
+      "refusals": [], "unreturned": 0 },
+  "chat": { "sent": 1, "failed": 0, "quoted": false,
+            "progress_note": { "shown": false, "steps": 0, "deleted": false },
+            "choices": null, "tap": null, "artifacts": [],
+            "repairs": [], "telegram_errors": [] },
+  "cost": { "input": 8, "output": 369, "cache_read": 77557, "cache_creation": 3806 },
+  "session": { "id": "234e8b7a-…", "cost_usd": 0.1156, "api_cumulative_ms": 32665 }
+}
+```
+
+Reading the interesting parts:
+
+* **`ms`** — every figure is measured from the handler taking the update, and
+  every send figure from the moment the send *returned* inside this process. None
+  of it can be a browser rendering artefact, which is the whole point.
+  `queue` is Telegram's own `Message.date` to handler entry — second-resolution,
+  clamped at zero, `null` for a tapped button — and it is the field that
+  separates "the bot was slow" from "the poll was slow".
+  `progress` is when the progress note first appeared; the report derives
+  *"handler → anything on screen"* as the earlier of `progress` and `first_send`,
+  which is the latency a shopkeeper actually experiences.
+* **`tools.calls`** — ordered, with `at` (offset into the turn) and `ms`
+  (duration), and for each one `ok` plus a refusal **code**. `ms: null` means the
+  call never came back, i.e. the turn was cut off while it was running. `ok: null`
+  means the result was not a tool envelope at all — the tool raised rather than
+  refused. Above, the 2.5 s before the first call and the 4.2 s between calls are
+  model thinking time, and that is exactly the gap the owner is staring at.
+* **`outcome.silent`** — the turn ran the model and the owner received nothing.
+  This is the field the log exists for: it is the state the critic could not
+  distinguish from Telegram Web hiding a message.
+* **`chat`** — counts and booleans only. `progress_note.deleted` is the
+  second-round regression; `artifacts[].caption` is a boolean because the caption
+  itself carries a rupee figure; `telegram_errors` are `where:ExceptionType`,
+  never a Telegram error message, because those quote the text they refused.
+
+**Four rules it is built to**, each of them enforced rather than intended:
+
+1. **Logging never breaks a turn.** Every `note_*` is wrapped by `_guard`, which
+   swallows and logs. An unwritable path is complained about once and then the
+   log switches *itself* off, rather than costing every turn a failed write.
+   Tested by pointing `KIRANA_TURNLOG` at a directory and asserting the turns
+   still answer.
+2. **Message text is opt-in.** The default record has no prose in it at all —
+   not the owner's words, not the model's, not a button label, not an artifact
+   caption. `KIRANA_TURNLOG_TEXT=1` adds the owner's message and the reply, for a
+   diagnostic run against a disposable shop. Same line the CLI draws with
+   `OTEL_LOG_USER_PROMPTS`. What the owner *typed* is recorded, not the composed
+   prompt — logging that would put his whole preference set into every record.
+3. **Not a second source of truth for money.** Nothing here adds, rounds or
+   formats a figure. A test asserts a default-mode record contains no `₹`
+   anywhere, over a turn whose reply was full of them.
+4. **Off unless configured.** With `KIRANA_TURNLOG` unset the recorder is a
+   shared no-op object whose methods are empty. A test asserts the no-op answers
+   every call the real one does, because a missing method there would be an
+   `AttributeError` in the middle of a shopkeeper's bill and *only* when logging
+   was off.
+
+#### Two `ResultMessage` fields that are per **session**, not per turn
+
+Found by reading five real console turns, not by reading the SDK, and it changed
+the design:
+
+| turn | `duration_ms` | `duration_api_ms` | `total_cost_usd` |
+|---|---|---|---|
+| 2 | 21 983 | 21 834 | 0.1626 |
+| 3 | 4 849 | **25 949** | **0.1828** |
+| 4 | 6 651 | **32 277** | **0.2092** |
+| 5 *(after `/new`)* | 12 301 | 12 196 | 0.0491 |
+
+`duration_api_ms` and `total_cost_usd` climb monotonically across a session and
+reset when `/new` starts a new one. `duration_ms` and `usage` are genuinely per
+turn. So those two live in a `session` block under names that say what they are,
+and the report sums cost as **the maximum per session id**, not by adding the
+column up — which would have over-reported that five-turn run by roughly 3×.
+The console's own per-turn line and the runtime's INFO log were both printing the
+session total as if it were the turn's; both now say `session`.
+
+---
+
+### The report
+
+One command, and it needs no database, no token and no API key — a reviewer can
+run it on the log alone:
+
+```bash
+python -m kirana --turnlog-report data/turns.jsonl
+```
+
+Real output, from the six-turn console run above:
+
+```
+==============================================================================
+TURN LOG SCORECARD   6 records   2026-08-02T07:50:24.219Z → 2026-08-02T07:51:18.247Z
+==============================================================================
+6 turns ran the model · 0 redelivered and dropped · 0 dead taps
+
+LATENCY (ms)                          p50      p90      max
+------------------------------------------------------------------------------
+  telegram queue → handler                  —        —        —
+  handler → anything on screen         12,973   21,324   21,324
+  handler → first message sent         12,973   21,324   21,324
+  handler → last message sent          12,973   21,324   21,324
+  handler → turn complete              12,978   21,332   21,332
+  model time (ResultMessage)           10,568   19,902   19,902
+
+TOOL CALLS
+------------------------------------------------------------------------------
+  open_bill           2   p50     29ms   p90     29ms
+  set_preference      1   p50     56ms   p90     56ms
+  …
+  ---------------     7   1.2 per turn that ran
+
+REFUSAL CODES
+------------------------------------------------------------------------------
+  none — no tool said no in this file
+
+WHAT THE OWNER SAW
+------------------------------------------------------------------------------
+  messages delivered              6   (1.0 per turn)
+  turns that ended silent         0
+  send failures                   0
+  replies that quoted the owner   0 of 6
+  progress note appeared          0 of 6
+  progress note left standing     0
+  files sent                      0 of 0
+  files sent without a caption    0
+  choices offered                 0 across 0 turn(s)
+  choices tapped                  0   (0 tapped after it had died)
+
+TURNS THAT FAILED
+------------------------------------------------------------------------------
+  none
+
+------------------------------------------------------------------------------
+$0.2293 over 6 turns in 2 session(s) · 26 in / 2,969 out / 246,794 cache-read
+==============================================================================
+```
+
+Notes on reading it. Percentiles are **nearest-rank**, no interpolation and no
+numpy: a live round is forty turns and interpolating between the 36th and the
+37th invents a latency nobody experienced. "Turns that ran the model" is decided
+on `claim.fresh` and nothing else, so a redelivery and a tap on a dead button are
+both out of the denominator. A half-written last line is expected — the bot may
+still be running — so it is reported under `SKIPPED LINES` and skipped, never
+fatal. If `cache_read` is zero across the whole file the report says so
+explicitly: broken prompt caching costs more than everything else here saves.
+
+**Offered versus tapped is joinable across turns without any label.** A tap is
+its own Telegram update and its own turn, minutes after the turn that offered the
+choice, so the choice registry carries the offering `turn_key` and the button's
+index and the tap's record carries them back as `chat.tap.from_turn` and
+`chat.tap.index`. A tap on a button that no longer resolves — stale token, or one
+`/new` threw away — is written down as its own record too, because otherwise a
+button the owner *did* reach for looks in the file exactly like one he ignored.
+
+---
+
+### Layer 2 — the CLI's OpenTelemetry, which is environment and one guard
+
+Off unless `CLAUDE_CODE_ENABLE_TELEMETRY=1`. Set that plus at least one exporter
+and the variables in `OTEL_PASSTHROUGH` (`src/kirana/agent/config.py`) are handed
+to the CLI subprocess through `ClaudeAgentOptions.env`. Traces additionally need
+`CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1`; the spans are `claude_code.interaction`
+for a turn, with `claude_code.llm_request` and `claude_code.tool` as children.
+
+The SDK merges `options.env` **on top of** the inherited environment, so a
+variable exported in the shell already reaches the CLI without any code at all.
+What the code is for is three things inheritance does not give:
+
+* **The `console` exporter is overridden, not warned about.** The console
+  exporter writes telemetry to stdout, and stdout is the SDK's message channel —
+  it corrupts the transport rather than merely adding noise. Because the variable
+  is *inherited*, declining to set it would change nothing; the only thing that
+  works is writing `none` into the dict that is merged on top. Any of the three
+  exporter variables set to `console` is replaced and logged at ERROR. Two tests
+  hold it, including one that asserts the string `console` cannot appear in the
+  returned environment at all.
+* **Traces silently do nothing without the beta flag.** If a trace exporter is
+  configured and `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA` is not set, it is set and
+  said out loud — the alternative is an operator watching an empty collector and
+  concluding the harness is broken.
+* **`CLAUDE_CODE_OTEL_DIAG_STDERR=1` needs somewhere to be seen.** The CLI drops
+  telemetry silently on export failure, and that flag is the only way to see it;
+  it arrives on the subprocess's stderr, which this harness logs at DEBUG. So the
+  level follows the flag — DEBUG normally, INFO when diagnostics were asked for.
+  Nothing reads the line.
+
+All three were confirmed on a live turn run with a deliberately hostile
+configuration (`OTEL_METRICS_EXPORTER=console`, `OTEL_LOGS_EXPORTER=console`, and
+a trace endpoint with nothing listening on it). The turn answered normally, and
+the log said:
+
+```
+ERROR kirana.agent.config   OTEL_METRICS_EXPORTER=console was refused. …Overridden to 'none'…
+ERROR kirana.agent.config   OTEL_LOGS_EXPORTER=console was refused. …
+INFO  kirana.agent.config   OTEL_TRACES_EXPORTER=otlp needs CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1; setting it
+INFO  kirana.agent.runtime  cli[console]: [3P telemetry] OTEL diag error: {"errors":"Error: connect ECONNREFUSED ::1:6006…
+```
+
+That last line is the whole argument for the level-following-the-flag rule: at
+DEBUG it would not have been printed, and the operator's conclusion would have
+been that the harness was not emitting spans.
+
+A local collector, for a laptop. **Arize Phoenix** is the lowest-friction OTLP
+target and is deliberately **not** in `pyproject.toml` — it is a tool you run
+next to the bot, not a dependency of it:
+
+```bash
+pipx run arize-phoenix serve            # OTLP/HTTP on :6006
+
+CLAUDE_CODE_ENABLE_TELEMETRY=1 \
+CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 \
+CLAUDE_CODE_OTEL_DIAG_STDERR=1 \
+OTEL_TRACES_EXPORTER=otlp OTEL_METRICS_EXPORTER=otlp OTEL_LOGS_EXPORTER=otlp \
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:6006 \
+OTEL_TRACES_EXPORT_INTERVAL=1000 OTEL_LOGS_EXPORT_INTERVAL=1000 \
+OTEL_METRIC_EXPORT_INTERVAL=1000 \
+KIRANA_TURNLOG=data/turns.jsonl \
+  python -m kirana
+```
+
+The short export intervals matter here: metrics default to 60 s and traces and
+logs to 5 s, and a two-minute demo can end before anything is flushed.
+`OTEL_SERVICE_NAME` defaults to `kirana-agent` rather than the CLI's own
+`claude-code`, so a collector shared with anything else can tell them apart.
+`OTEL_LOG_USER_PROMPTS` and `OTEL_LOG_TOOL_DETAILS` pass through when set and are
+off by default — the same discipline as `KIRANA_TURNLOG_TEXT`, on the same
+grounds.
+
+`python -m kirana --check` prints the whole state:
+
+```
+turn log    data/turns.jsonl
+cli otel    on   traces=otlp,metrics=otlp,logs=otlp   -> http://localhost:6006
+            service=kirana-agent  diag_stderr=on  prompts=off
+```
+
+---
+
+### What this still cannot see
+
+* **Anything on the owner's phone.** Delivery is measured at the moment
+  Telegram's API accepted the message. Push latency, a phone on a train, and the
+  Telegram Web virtualisation that misled two rounds are all past that boundary.
+  The turn log makes them *distinguishable* from a slow bot; it does not measure
+  them.
+* **`queue` is second-resolution** and comes from a clock we do not own, so it is
+  clamped at zero and is a rough figure. A tap carries no date at all.
+* **Which button the owner looked at and did not press.** Offered-versus-tapped
+  is countable; hesitation is not.
+* **Tool duration includes the CLI's pipe.** It is measured between the
+  `tool_use` block arriving and its result arriving, which is deliberately the
+  outer number — what a slow turn costs the owner includes the IPC — but it is
+  not a stopwatch inside the tool.

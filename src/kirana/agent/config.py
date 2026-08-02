@@ -14,10 +14,14 @@ from pathlib import Path
 from ..db import DEFAULT_DB_PATH
 
 __all__ = [
+    "CONSOLE_EXPORTER_REFUSED",
+    "OTEL_PASSTHROUGH",
     "AgentConfig",
     "TelegramConfig",
+    "TurnLogConfig",
     "load_dotenv_if_present",
     "resolve_cli_path",
+    "telemetry_env",
 ]
 
 log = logging.getLogger(__name__)
@@ -95,6 +99,151 @@ def _bool(*names: str, default: bool) -> bool:
 
 
 @dataclass(frozen=True)
+class TurnLogConfig:
+    """Where the structured turn log goes, and whether it carries message text.
+
+    Off unless ``KIRANA_TURNLOG`` names a file. That is deliberate: a normal run
+    of this bot should cost nothing for an instrument nobody is reading, and a
+    log that is always on is a log that is never looked at.
+    """
+
+    #: JSONL file, appended to. ``None`` — the default — means no log at all.
+    path: Path | None = None
+
+    #: Whether the owner's message and the model's reply go into the record.
+    #: **Default off.** Structure — codes, counts, durations — diagnoses every
+    #: defect the last three live rounds produced, and none of it is the shop's
+    #: business data. Turning this on is a decision to keep a transcript of a
+    #: real shop's chat on disk, so it is a separate switch with a separate name
+    #: and it is documented as being for a disposable shop. Same discipline the
+    #: CLI's own ``OTEL_LOG_USER_PROMPTS`` uses.
+    include_text: bool = False
+
+    @property
+    def enabled(self) -> bool:
+        return self.path is not None
+
+    @classmethod
+    def from_env(cls) -> TurnLogConfig:
+        raw = (os.environ.get("KIRANA_TURNLOG") or "").strip()
+        return cls(
+            path=Path(raw).expanduser() if raw else None,
+            include_text=_bool("KIRANA_TURNLOG_TEXT", default=False),
+        )
+
+
+# ---------------------------------------------------------------------------
+# layer 2 — the CLI's own OpenTelemetry, which is environment and nothing else
+# ---------------------------------------------------------------------------
+
+#: The Agent SDK emits no telemetry of its own; the ``claude`` CLI it spawns
+#: does, and it is configured entirely by environment variables. The SDK merges
+#: ``ClaudeAgentOptions.env`` **on top of** the inherited environment, so on this
+#: harness a variable exported in the shell already reaches the CLI without any
+#: code. What this list is for is the two things inheritance does not give:
+#:
+#: 1. a single place a reader can see which variables are in play, and a
+#:    ``--check`` line that says whether telemetry is on and where it points;
+#: 2. the console-exporter guard below, which needs to *override* an inherited
+#:    value rather than merely decline to set one.
+#:
+#: Names are taken from https://code.claude.com/docs/en/agent-sdk/observability
+#: (read 2026-08-02). Note ``OTEL_METRIC_EXPORT_INTERVAL`` is singular and
+#: ``OTEL_LOGS_EXPORT_INTERVAL``/``OTEL_TRACES_EXPORT_INTERVAL`` are plural —
+#: that is the CLI's spelling, not a typo here.
+OTEL_PASSTHROUGH: tuple[str, ...] = (
+    "CLAUDE_CODE_ENABLE_TELEMETRY",
+    "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
+    "CLAUDE_CODE_OTEL_DIAG_STDERR",
+    "OTEL_TRACES_EXPORTER",
+    "OTEL_METRICS_EXPORTER",
+    "OTEL_LOGS_EXPORTER",
+    "OTEL_EXPORTER_OTLP_PROTOCOL",
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    "OTEL_METRIC_EXPORT_INTERVAL",
+    "OTEL_LOGS_EXPORT_INTERVAL",
+    "OTEL_TRACES_EXPORT_INTERVAL",
+    "OTEL_SERVICE_NAME",
+    "OTEL_RESOURCE_ATTRIBUTES",
+    "OTEL_METRICS_INCLUDE_SESSION_ID",
+    # Content, all opt-in, all off unless the operator sets them. Listed so they
+    # pass through when deliberately enabled and so the reader can see that the
+    # default is structure-only on both layers.
+    "OTEL_LOG_USER_PROMPTS",
+    "OTEL_LOG_TOOL_DETAILS",
+)
+
+#: Per-signal exporter switches. Each one is a place ``console`` can appear.
+_EXPORTER_VARS = ("OTEL_TRACES_EXPORTER", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER")
+
+CONSOLE_EXPORTER_REFUSED = (
+    "%s=console was refused. The console exporter writes telemetry to stdout, and "
+    "stdout is the Agent SDK's message channel — it would corrupt the transport, not "
+    "just add noise. Overridden to 'none' for the CLI subprocess. Point "
+    "OTEL_EXPORTER_OTLP_ENDPOINT at a local collector instead (docs/HARNESS.md §12)."
+)
+
+#: What a refused exporter is set to. ``none`` is the OpenTelemetry-standard
+#: value for "no exporter for this signal", so the CLI's own configuration
+#: reader handles it rather than us hoping an empty string is ignored.
+_NO_EXPORTER = "none"
+
+
+def telemetry_env(source: dict[str, str] | None = None) -> dict[str, str]:
+    """The OTel variables to hand the CLI, with ``console`` made impossible.
+
+    Returns ``{}`` when telemetry is not enabled, so the normal case adds nothing
+    to the subprocess environment.
+
+    Three things happen here that a comment could not do:
+
+    * **``console`` is overridden, not warned about.** The variable may have been
+      inherited from the operator's shell, in which case declining to set it
+      changes nothing — the CLI would still see it. ``env`` is merged on top of
+      the inherited environment, so writing ``none`` into the returned dict is
+      the only thing that actually stops it.
+    * **Traces without the beta flag are silently no traces.** If an exporter is
+      configured for traces and ``CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`` is unset,
+      it is set here and said out loud, because the alternative is an operator
+      watching an empty Phoenix and concluding the harness is broken.
+    * **A service name is defaulted.** The CLI reports ``claude-code`` otherwise,
+      which is indistinguishable from every other Claude Code on the collector.
+    """
+    env = dict(os.environ if source is None else source)
+    if not _truthy(env.get("CLAUDE_CODE_ENABLE_TELEMETRY")):
+        return {}
+
+    out: dict[str, str] = {}
+    for name in OTEL_PASSTHROUGH:
+        value = env.get(name)
+        if value:
+            out[name] = value
+
+    for name in _EXPORTER_VARS:
+        if (out.get(name) or "").strip().lower() == "console":
+            log.error(CONSOLE_EXPORTER_REFUSED, name)
+            out[name] = _NO_EXPORTER
+
+    traces = (out.get("OTEL_TRACES_EXPORTER") or "").strip().lower()
+    if traces and traces != _NO_EXPORTER and not _truthy(
+            out.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA")):
+        log.info("OTEL_TRACES_EXPORTER=%s needs CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1; "
+                 "setting it for the CLI subprocess", traces)
+        out["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"] = "1"
+
+    out.setdefault("OTEL_SERVICE_NAME", "kirana-agent")
+    return out
+
+
+def _truthy(raw: str | None) -> bool:
+    return (raw or "").strip().lower() in _TRUE
+
+
+@dataclass(frozen=True)
 class AgentConfig:
     """How the model is driven."""
 
@@ -150,8 +299,27 @@ class AgentConfig:
     cli_path: str | None = None
 
     #: Extra environment for the CLI subprocess — this is how ``ANTHROPIC_API_KEY``
-    #: and ``CLAUDE_CONFIG_DIR`` reach it in a deploy.
+    #: and ``CLAUDE_CONFIG_DIR`` reach it in a deploy, and how the OpenTelemetry
+    #: variables reach it when telemetry is switched on. See :func:`telemetry_env`.
     env: dict[str, str] = field(default_factory=dict)
+
+    #: Layer 1 of the observability: our own structured turn log.
+    turnlog: TurnLogConfig = field(default_factory=TurnLogConfig)
+
+    @property
+    def otel_on(self) -> bool:
+        """Whether anything in :attr:`env` turns the CLI's telemetry on."""
+        return _truthy(self.env.get("CLAUDE_CODE_ENABLE_TELEMETRY"))
+
+    @property
+    def otel_diag(self) -> bool:
+        """Whether the CLI was asked to print exporter errors to stderr.
+
+        Read by the runtime, which otherwise logs the subprocess's stderr at
+        DEBUG — where a diagnostic the operator explicitly asked for would be
+        invisible on a normal INFO run.
+        """
+        return _truthy(self.env.get("CLAUDE_CODE_OTEL_DIAG_STDERR"))
 
     @classmethod
     def from_env(cls) -> AgentConfig:
@@ -170,6 +338,9 @@ class AgentConfig:
             value = os.environ.get(key)
             if value:
                 env[key] = value
+        # Layer 2. Empty unless CLAUDE_CODE_ENABLE_TELEMETRY is set, and never
+        # containing `console` for any signal whatever the operator exported.
+        env.update(telemetry_env())
 
         return cls(
             db_path=db,
@@ -181,6 +352,7 @@ class AgentConfig:
             cwd=cwd,
             cli_path=os.environ.get("KIRANA_CLAUDE_CLI_PATH") or None,
             env=env,
+            turnlog=TurnLogConfig.from_env(),
         )
 
 
