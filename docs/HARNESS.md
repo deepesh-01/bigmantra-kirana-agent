@@ -203,7 +203,46 @@ and rejected outright (D172).
 | `KIRANA_TYPING_INTERVAL_S` | `4` | Seconds between typing indicators. Inside Telegram's ~5 s decay — do not raise it past 5. Never lapsed once across 75 live turns, including a 20.8 s one. |
 | `KIRANA_PROGRESS_AFTER_S` | `5` | When the progress note appears. Was 12 s, which at a measured p50 of 5.3 s fired on almost nothing. The note is edited as the step changes and **deleted when the turn ends**. D129, D170. |
 | `KIRANA_INLINE_CHOICES` | **on** | Inline buttons under a reply that ended on an unresolved choice. Shipped off, driven for 41 live turns, then on once the two things blocking it were closed — a tap now leaves a trace in the transcript, and the candidate set comes from the whole turn rather than its last tool result. D131, D168, D169, D171. |
-| `KIRANA_PIN_DRAFT` | off | Pin the running draft bill to the top of the chat and edit it in place. Measured and **rejected** — it pins ₹0.00 drafts, hijacks the chat-list preview, adds two bubbles per bill and survives `/new`. Kept runnable so the measurement can be repeated. D133, D172. |
+| `KIRANA_PIN_DRAFT` | off | Pin the running draft bill to the top of the chat and edit it in place. Measured and **rejected** — it pins ₹0.00 drafts, hijacks the chat-list preview and adds two bubbles per bill. Kept runnable so the measurement can be repeated; `/new` now takes the pin down, which was the sixth count against it. D133, D172, D228. |
+
+### The chat's shape, and the one finding left open on purpose
+
+Two live rounds produced twelve findings. Most are closed; two were reported twice and are worth
+naming here, because how they were handled is a claim about the harness rather than about wording.
+
+**`/new` draws a boundary now (F10).** The reset notice used to be an ordinary bubble sitting
+directly under the previous conversation's PDF, and nothing on screen said everything above it was
+gone. That is the §6 recording's own moment. Telegram's unread-messages divider is exactly the right
+thing and bots cannot emit one, pinning the notice carries every cost the running-draft pin was
+rejected for, and a full-width rule of box characters wraps into a broken second line as soon as the
+bubble is narrower than the rule. So the notice is a **short labelled rule** — `─── NEW CHAT ───` —
+in bold, over a blockquote whose coloured left bar is unlike anything else in the chat, and its first
+words are *"Everything above this line…"*. It is the only `parse_mode` send in the transport: a
+module constant with no interpolation, so `format.plain`'s reason for keeping model text plain does
+not reach it, and a refused formatted send falls back to the same words unformatted rather than
+leaving `/new` silent after it has already cleared the conversation. D227.
+
+**A file no longer arrives into a dead chat (F7), and the ordering is still open.** The reply is
+streamed out of `run_turn`; the `_Activity` block has closed by the time the document is uploaded, so
+the measured 3.7 s between *"Invoice … PDF attached, ₹465.00."* and the file were seconds in which
+the chat looked finished. An `upload_document` action now covers each upload. That is the half of F7
+that is a bug. The other half — "two bubbles, one thought" — has two candidate fixes, *send the file
+first* and *let the caption carry the reply*, and both trade one confusion for another in ways only a
+live run can weigh. Guessing would make the finding **look** fixed, which is worse than leaving it
+open, so it is written down in `_send_artifacts` and handed to the next UX round. D229.
+
+**A keyboard renders whole or not at all.** `agent/choices.py` used to filter candidate labels — keep
+the ones that fit, drop the rest — which on a three-way ambiguity with one long catalogue name put
+**two buttons under prose listing three options**. That is not a smaller choice, it is a choice with
+one of the things the owner was just asked about silently missing, and the omission is invisible
+precisely because the buttons look complete. The tool layer already got this right for the sets it
+authors (`envelope._clean_choices` drops a malformed set whole) and could not fix it from there:
+candidates are catalogue rows, and emitting them as `owner_choices` would make them an *authored*
+set when the whole point of an ambiguous lookup is that the tool refused to choose. So the rule is
+applied where the labels are derived instead — over-length, blank, control characters, or two rows
+that render identically, and the whole set goes. The fallback is the composer, which always works.
+Unreachable on the seeded catalogue (longest name 41 characters against a 48 limit) and reachable the
+day a shop adds a longer one. D182, D226.
 
 ---
 
@@ -317,14 +356,25 @@ Reads are untouched, so the model can still find out what happened and tell the 
 **One more hole, closed twice.** `registry.dispatch` accepts an explicit `idempotency_key` for
 callers that are not the harness, and used to prefer it over the derived one. No tool schema
 advertises the property — there is a test asserting that — but *not advertised* is not *not
-accepted*, and the in-process MCP path does no JSON-Schema validation, so a model that guessed the
-name could supply three keys and receive the same stock three times.
+accepted*, and at the time nothing on the in-process MCP path checked a schema at all, so a model
+that guessed the name could supply three keys and receive the same stock three times.
 
 The rule is now **inside a turn, the only keys honoured are the ones that turn's scope issued**, and
 it is enforced at two independent points: `dispatch` refuses an explicit key when a scope exists for
 `ctx.turn_key`, before the transaction opens; and `run_idempotent` refuses a key no live scope
 issued, in case anything ever reaches it by another route. Outside a turn nothing changes, so the
 legitimate explicit-key path — a scheduled job, a CLI — still works.
+
+The general version of that hole has since been closed as well, and the two fixes have to be
+described together or the second one reads as making the first redundant. `kirana.tools.validate`
+now runs inside `dispatch` and enforces three things the schemas already declared — `enum`,
+integer `minimum`, and `additionalProperties: false` — so the SDK's in-process path is no longer
+schema-blind, and a guessed `idempotency_key` would be an unknown property. It never gets that far:
+`dispatch` pops the argument *before* the schema check, on purpose. "You passed an unknown field" is
+the wrong sentence for this one — what the model has to be told is that replay protection belongs to
+the transport and the call was not run — and popping it first also keeps an invented key out of the
+argument fingerprint on the paths that go on to refuse. Two guards, two different sentences, and the
+specific one deliberately fires first. See `docs/TOOLS.md`, "The schema is a constraint, not advice".
 
 ### What can honestly be guaranteed
 
@@ -401,6 +451,11 @@ column rather than a row in one of the others.
 `AgentRuntime.reset_chat` disconnects the live SDK client and runs `DELETE FROM agent_sessions WHERE
 chat_id = ?`. Every other table is unreachable from that method. `test_new_touches_no_durable_table`
 counts rows in eleven durable tables before and after and asserts they are identical.
+
+The transport's own half of the same command clears three things that are *its* memory of the ended
+conversation, not the model's: the inline-choice tokens minted for that chat, the pinned draft if the
+pin is on, and — this is the point of the boundary described in §3 — the owner's belief that anything
+above the line still applies. All three are bookkeeping over ids, and none of them reads a message.
 
 ### `/new` while a turn is still running
 
@@ -740,7 +795,7 @@ flaky.
 | `test_agent_billing.py` | 5 | a bill across five messages with an edit; a draft surviving a restart; oversell refusal as a usable sentence; two runtimes racing one shelf |
 | `test_agent_transport.py` | 43 | allow-list; stranger never reaches the model; 4096-character splitting; markdown stripping; **prompt hygiene**; no-intent-router source checks; artifact discovery; crash / timeout / retry |
 | `test_agent_runtime.py` | 19 | every `ClaudeAgentOptions` field that matters; console mode; bootstrap and reseed safety; `--check` reporting the binary that will actually be spawned |
-| `test_agent_ux.py` | 92 | everything the chat *looks* like, and the invariant each change could have broken: text held; the reply-quote; document captions **through the whole turn**, not just the scraper; the progress note posted, edited and taken down; the typing indicator; the two-command menu; inline buttons — single tap, per-chat tokens, the echo into the transcript, and the candidate set gathered across the whole turn; the pinned draft; an error turn always saying so; a reply Telegram would not take |
+| `test_agent_ux.py` | 103 | everything the chat *looks* like, and the invariant each change could have broken: text held; the reply-quote; document captions **through the whole turn**, not just the scraper, and an upload action so the chat is not dead while a file goes up; the progress note posted, edited and taken down; the typing indicator; the two-command menu; inline buttons — single tap, per-chat tokens, the echo into the transcript, the candidate set gathered across the whole turn, and **a set that renders whole or not at all**; the `/new` boundary and its unformatted fallback; the pinned draft, taken down by `/new`; an error turn always saying so; a reply Telegram would not take |
 | `test_agent_live.py` | 6 | the real SDK: grounded answer, a whole bill in one message, a default applied out loud, oversell, `/new` + preference |
 | `evals/test_checks.py` | 43 | the eval instrument itself, against the verbatim replies that produced each live finding — and that every case can reject a reply breaking every rule (§10) |
 
@@ -768,6 +823,11 @@ before being run against the new one:
   bypassed, a keyboard lands on *"Done — but I have nothing to report back, which is odd."*;
 - with `__aexit__` not clearing, the progress note survives the turn; with `owner_choices(last)`
   restored, the two-way atta ambiguity gets no buttons; with `pluralise_pack` stubbed, `"1 lines"`.
+- with the filtering `_group_in` restored (D226), the three-way over-length case returns two labels
+  where three were asked about, and the newline and blank-authored cases return their sets intact.
+  **The duplicate-name case had to be rewritten because of this exercise**: with only two rows it
+  returned `[]` against the old code as well — de-duplication left one label and one is not a choice
+  — so it asserted nothing about the change. It uses three rows now, and the old code returns two.
 
 **A test that is easier on the code than production is the same failure in a different shape.** The
 scripted fixture used to scrape the turn's artifacts in one call where `SdkConversation` made two;

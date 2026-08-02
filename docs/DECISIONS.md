@@ -3925,3 +3925,129 @@ one carries the number it moved. `docs/HARNESS.md` §10 has the before/after tab
   higher-k runs in this pass found exactly that. *"13/13 green"* means "nothing left that k=3 can
   see", which is why the two grounding cases are recorded as red at the k that can see them.
 - **Eval spend for the pass: $3.67** across five runs — 16 + 8 + 16 + 24 + 45 = 109 model turns.
+
+---
+
+## Harness/transport, sixth pass (2026-08-02) — the four open items before the third live run
+
+Four small items, and the interesting thing about them is that two are fixes and two are a fix and a
+deliberate non-fix. `1034` deterministic tests, `ruff check src/` clean, evals untouched.
+
+### D226. A derived choice set renders whole or not at all — never a subset
+
+- **Context.** `agent/choices.py::_group_in` kept every candidate label under `MAX_LABEL_CHARS` (48)
+  and discarded the rest. On a two-way ambiguity that reached the right answer for the wrong reason —
+  drop one label and one is left, and one is not a choice. On a **three**-way ambiguity with one long
+  catalogue name it rendered **two buttons under prose listing three options**.
+- **Decision.** Any label that fails takes the whole set with it: over-length, blank, a tab or a
+  newline, or a duplicate of another label in the same set. `_all_or_nothing` replaces the filter.
+  The `owner_choices` branch of `_walk` now *strips* rather than *filters*, so a blank authored entry
+  reaches the same rule instead of being silently dropped one level earlier.
+- **Why.** The prose above the keyboard is the model's and it lists what the tool found. Two buttons
+  under three options is not a smaller choice, it is a choice with one of the things the owner was
+  just asked about missing — and missing invisibly, because a complete-looking keyboard is exactly
+  what stops him scrolling up. `envelope._clean_choices` reached this conclusion for authored sets
+  ("a mangled button is worse than no button") and D182 explains why the tool layer could not apply
+  it here: emitting candidates as `owner_choices` would make them an authored set when the whole
+  point of an ambiguous lookup is that the tool did not choose, and would also make `choices.py` see
+  two groups where there is one question, which its own rule turns into no buttons at all. The rule
+  is right in both places; applying it to *derived* labels is the deriving layer's job.
+- **Alternatives rejected.** *Truncate with an ellipsis* — a truncated label is unreadable on a phone
+  and, worse, is replayed verbatim as the owner's words on a tap, so he would be made to say a
+  half-name. *Raise the cap* — moves the boundary, does not remove it, and Telegram's own truncation
+  is the real limit. *De-duplicate identical names* — that is the same partial set by another route,
+  since two rows rendering identically are two distinct SKUs.
+- **Consequences.** Still unreachable on the seeded catalogue (longest name 41 characters). The
+  fallback when a set is dropped is the composer, which always works and is what the owner would use
+  with the feature off. Also picked up the control-character check from `_clean_choices`, on the same
+  reasoning: a product name is a row a shopkeeper typed, not author-controlled text, and a newline in
+  a button label would put a multi-line message into his mouth on a tap.
+- **Cost.** Two labels can no longer be shown when a third is unusable. That is the intended trade.
+
+### D227. `/new` gets a visual boundary, and it is the only formatted message in the transport
+
+- **Context.** F10, reported in round 1 and again in round 2: *"New chat. I have forgotten what we
+  were talking about."* was an ordinary bubble sitting directly under the previous conversation's
+  PDF, and nothing in the chat said everything above it was gone. This is the §6 recording's own
+  moment — set a preference, `/new`, show it survived — so the reviewer is watching this exact frame.
+- **Decision.** A short labelled rule in bold, `─── NEW CHAT ───`, over a `<blockquote>` opening with
+  *"Everything above this line belongs to a conversation I have forgotten."* Sent with
+  `parse_mode=HTML`, with a plain-text fallback carrying the same words if Telegram refuses it.
+- **Why this shape.** Telegram's own unread-messages divider is exactly right and bots cannot emit
+  one. A **full-width rule** of box characters wraps into a broken second line the moment the bubble
+  is narrower than the rule — and the bubble's width is set by the longest line in it, which is
+  prose, so on a phone the rule is always the thing that wraps. A short *labelled* rule reads as a
+  divider at any width because it is a heading with a rule on it rather than a rule that has to span
+  something. Bold and blockquote are the two decorations Telegram renders natively, and since every
+  other bubble this bot sends is plain text (D-era `format.plain`), one formatted bubble is
+  categorically unlike its surroundings — which is the property F10 was asking for.
+- **Alternatives rejected.** *Pin the notice* — a bar across the top of the chat is the strongest
+  boundary available and carries every cost the running-draft pin was rejected for in D172: it
+  hijacks the chat-list preview, emits a service message, and survives the next `/new`. *Delete the
+  messages above* — a shop's chat is its audit trail. *Reword only* — round 2's verdict on the round-1
+  wording change was "not fixed", which is the evidence that wording is not the lever. *Emoji* — a
+  single emoji renders large in Telegram, but mixing it with the sentence that has to be read kills
+  the effect, and the register is wrong for a shop ledger.
+- **Why `parse_mode` here does not reopen what `format.plain` prevents.** That rule is about
+  **model-authored** text, where a stray `_` in a SKU code makes a formatted send fail. This is a
+  module constant with no interpolation: it is either always valid or never. A test asserts the tags
+  are the two that are used and that they balance, a second asserts it is the only `parse_mode=` in
+  the transport, and a third asserts the two constants say the same words.
+- **Consequences.** `/new` can now fail in a way it could not before — a 400 on the formatted send —
+  which is why it falls back rather than raising. Silence at this moment would be the worst possible
+  outcome, because the conversation *has already been cleared* by the time the notice is sent.
+
+### D228. `/new` takes down a pinned draft
+
+- **Context.** Round 2 observed the reset line sitting directly under a still-pinned *"Draft bill · 2
+  lines · ₹6,118.00"*, and "it survives `/new`" was one of the six counts the pin was rejected on.
+- **Decision.** `new()` calls `_unpin_draft` for the chat. No-op when the pin is off, which is the
+  default.
+- **Why.** It is the same class of thing as forgetting the choice tokens, which `/new` already did:
+  transport bookkeeping over message ids, reading no content. And it is the one pin defect that
+  directly contradicts D227 — a bar reading "Draft bill · ₹6,118.00" above a notice saying everything
+  above this line is forgotten says the opposite of what the notice says.
+- **Consequences.** The pin's rejection stands on the other five counts. This removes the one that
+  would have undermined the boundary if anyone ever switched it on.
+
+### D229. F7's dead air is closed; F7's ordering is deliberately left open
+
+- **Context.** Round 2 measured *"Invoice INV/2026-27/00001 PDF attached, ₹465.00."* arriving **3.7 s
+  before** the file, and *"Deck attached"* 1.5 s before the deck. Two bubbles, one thought.
+- **What was fixed.** The reply is streamed out of `run_turn`, and the `_Activity` block has already
+  closed by the time `_send_artifacts` runs — so during the upload there is no typing indicator, no
+  progress note, and nothing at all. The chat looks *finished* while a file is in flight. An
+  `upload_document` chat action is now sent immediately before each upload, which is Telegram's own
+  affordance for this and renders *"sending a file…"* where "typing…" was. One per file, so a turn
+  producing an invoice and a deck re-arms it.
+- **What was deliberately not fixed, and why.** "Two bubbles, one thought" has two candidate fixes and
+  both trade one confusion for another:
+  - *Send the file first.* The gap does not shrink, it inverts — the prose now waits on the upload —
+    and a bare PDF arriving before any explanation is its own kind of confusing.
+  - *Let the caption carry the reply.* Genuinely one message, and it only applies when the turn made
+    exactly one file and the reply fits Telegram's 1024-character caption limit. So the shape of an
+    answer would depend on its length, which is the kind of inconsistency a shopkeeper notices
+    without being able to name, and it would drop or have to merge the tool-authored caption.
+- **Why leaving it open is the decision rather than the absence of one.** Documents now carry
+  captions (the C1/B1 fix), so the file can state its own invoice number and total — which changes
+  the answer and means the round-2 measurement no longer describes the current behaviour. A guess
+  here would make F7 *look* fixed in the next report, and a finding that looks fixed stops being
+  looked at. The UX critic runs next and can watch both orderings on a phone. The reasoning is
+  written into `_send_artifacts`'s docstring so it is found by whoever changes that function.
+
+### D230. The HARNESS.md claim that the MCP path does no schema validation was corrected in place
+
+- **Context.** `docs/HARNESS.md` said *"the in-process MCP path does no JSON-Schema validation, so a
+  model that guessed the argument name would…"*. Since `kirana.tools.validate` shipped, `dispatch`
+  enforces `enum`, integer `minimum` and `additionalProperties`. The tools architect corrected the
+  identical sentence in `TOOLS.md` and in `idempotency.py` and left this one because the file is
+  harness-owned.
+- **Decision.** Past tense for the historical hole (*"at the time nothing on the in-process MCP path
+  checked a schema at all"*), plus a new paragraph stating what is true now — including the part that
+  reads as a contradiction unless it is said out loud: `dispatch` pops `idempotency_key` **before**
+  the schema check, so the specific guard fires first and the model is told that replay protection
+  belongs to the transport rather than "you passed an unknown field".
+- **Why the surrounding section was re-read rather than the sentence patched.** Both adversarial
+  audits found their most serious issue in documentation that claimed something the code did not do.
+  A one-sentence patch would have left the section describing two guards as one, and the second guard
+  making the first look redundant — which is how the next reader deletes it.

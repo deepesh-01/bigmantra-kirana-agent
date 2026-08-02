@@ -78,6 +78,11 @@ Full rationale in `docs/TOOLS.md`; the shape of the decision:
   `next_steps`. The model reads them and they become the shopkeeper's reply, so
   *"only 50 packets (70 g each) in stock, and the line asks for 100000 packets"* is the product, not
   an error string.
+- **Reading is separated from searching.** `find_products` takes names and refuses an empty list;
+  `list_catalogue` pages the shelf. Merging them into one tool with an `all: true` flag would have
+  made that refusal unreachable, so a model that forgot to pass names would get the whole catalogue
+  instead of being told to ask. The listing pages at 20 with a hard cap of 50 and no "everything"
+  argument, because a kirana with 15 SKUs today has 400 later.
 
 **Skills are playbooks; tools are capabilities.** A skill file says how to recover from a refusal
 and how to phrase a question. It deliberately contains **no catalogue facts** — an earlier draft

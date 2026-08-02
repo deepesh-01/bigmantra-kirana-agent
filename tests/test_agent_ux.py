@@ -31,7 +31,12 @@ from agent_fixtures import runtime_factory
 from telegram.error import TelegramError
 
 from kirana.agent.artifacts import CAPTION_SEPARATOR, artifact_records, caption
-from kirana.agent.choices import MAX_CHOICES, draft_summary, owner_choices
+from kirana.agent.choices import (
+    MAX_CHOICES,
+    MAX_LABEL_CHARS,
+    draft_summary,
+    owner_choices,
+)
 from kirana.agent.config import AgentConfig, TelegramConfig
 from kirana.agent.conversation import SdkConversation
 
@@ -114,23 +119,35 @@ class FakeBot:
 
 
 class FakeMessage:
-    def __init__(self, text: str, message_id: int) -> None:
+    def __init__(self, text: str, message_id: int, *,
+                 reject_parse_mode: bool = False) -> None:
         self.text = text
         self.caption = None
         self.message_id = message_id
         self.replies: list[str] = []
+        self.reply_kwargs: list[dict[str, Any]] = []
+        #: Simulates Telegram refusing a formatted send — the only way the
+        #: `/new` notice can fail differently from a plain one.
+        self._reject_parse_mode = reject_parse_mode
 
-    async def reply_text(self, text: str, **_: Any) -> None:
+    async def reply_text(self, text: str, **kw: Any) -> None:
+        if self._reject_parse_mode and kw.get("parse_mode"):
+            from telegram.error import BadRequest
+
+            raise BadRequest("can't parse entities")
         self.replies.append(text)
+        self.reply_kwargs.append(kw)
 
 
 class FakeUpdate:
     def __init__(self, update_id: int, chat_id: int = 5, user_id: int = 7,
-                 text: str = "hello", message_id: int | None = None) -> None:
+                 text: str = "hello", message_id: int | None = None,
+                 reject_parse_mode: bool = False) -> None:
         self.update_id = update_id
         self.effective_user = type("U", (), {"id": user_id, "username": "owner"})()
         self.effective_chat = type("C", (), {"id": chat_id})()
-        self.effective_message = FakeMessage(text, message_id or update_id)
+        self.effective_message = FakeMessage(text, message_id or update_id,
+                                             reject_parse_mode=reject_parse_mode)
         self.callback_query = None
 
 
@@ -565,6 +582,37 @@ async def test_two_documents_in_one_turn_keep_their_own_captions(tmp_path):
     captions = {doc["filename"]: doc["caption"] for doc in fake.documents}
     assert captions[pdf.name] == "INV/2026-27/00001 · ₹493.00"
     assert captions[pptx.name] == "2026-07-27 to 2026-08-02 · ₹4,120.00"
+    # F7/D229: one upload action per file, so the second one re-arms it.
+    assert fake.actions.count("upload_document") == 2
+
+
+async def test_the_chat_does_not_go_dead_while_a_file_uploads(tmp_path):
+    """F7, the half of it that is a bug rather than a judgement call.
+
+    Measured live: the reply saying *"Invoice … PDF attached, ₹465.00."* landed
+    **3.7 s before** the file. `_Activity` has already exited by then — typing
+    stops when `run_turn` returns — so for those seconds the chat looks
+    finished while an upload is in flight. Telegram's own affordance for this
+    renders *"sending a file…"* where "typing…" was.
+
+    What this does **not** assert is the ordering. Whether the file should lead
+    and the prose follow, or the prose become the caption, is left for the UX
+    critic to watch rather than guessed at here — see `_send_artifacts`.
+    """
+    from kirana.agent.runtime import TurnResult
+
+    pdf = tmp_path / "INV-2026-27-00001.pdf"
+    pdf.write_bytes(b"%PDF-1.4 x")
+    records = artifact_records([invoice_envelope()])
+    records[0]["path"] = str(pdf)
+
+    bot, _ = make_bot()
+    fake = FakeBot()
+    await bot._send_artifacts(fake, 5, TurnResult(
+        chat_id="5", owner_id="7", turn_key="tg:5:1", artifacts=records))
+
+    assert fake.actions == ["upload_document"]
+    assert len(fake.documents) == 1
 
 
 async def test_a_caption_survives_the_whole_turn_and_not_only_the_scraper():
@@ -925,12 +973,74 @@ def test_more_than_three_candidates_is_a_menu_and_is_refused():
     assert MAX_CHOICES == 3
 
 
-def test_a_label_that_would_be_truncated_is_dropped():
+def test_a_label_that_would_be_truncated_takes_the_whole_set_with_it():
+    """D226. The bug is the three-way case, and it needs three candidates to show.
+
+    Two candidates hid it: drop one over-length label and one is left, and one
+    is not a choice, so the old filtering code reached the right answer for the
+    wrong reason. With three, filtering rendered **two buttons under prose
+    listing three options** — a choice with one of the things the owner was just
+    asked about silently missing.
+    """
     long_name = "A" * 80
-    payload = {"resolution": "ambiguous",
-               "candidates": [{"name": long_name}, {"name": "Short one"}]}
-    # One usable label left is not a choice.
+    two = {"resolution": "ambiguous",
+           "candidates": [{"name": long_name}, {"name": "Short one"}]}
+    assert owner_choices(two) == []
+
+    three = {"resolution": "ambiguous", "candidates": [
+        {"sku_code": "A", "name": "Aashirvaad Atta 5kg"},
+        {"sku_code": "B", "name": "Chakki Atta (loose)"},
+        {"sku_code": "C", "name": "A" * 60},
+    ]}
+    assert owner_choices(three) == []
+
+
+def test_a_label_with_a_newline_in_it_takes_the_whole_set_with_it():
+    """On a tap the label is replayed as the owner's words. Never multi-line."""
+    payload = {"resolution": "ambiguous", "candidates": [
+        {"name": "Aashirvaad Atta 5kg"},
+        {"name": "Chakki Atta\n(loose)"},
+        {"name": "Pillsbury Atta 5kg"},
+    ]}
     assert owner_choices(payload) == []
+
+
+def test_two_candidates_with_the_same_name_offer_no_buttons():
+    """De-duplicating would drop a candidate: the same partial set by another route.
+
+    Three rows, not two. With two, the old de-duplicating code also returned
+    ``[]`` — one label is not a choice — so a two-row case **could not fail**
+    against it and would assert nothing about the change.
+    """
+    payload = {"resolution": "ambiguous", "candidates": [
+        {"sku_code": "OLD-ATTA", "name": "Chakki Atta (loose)"},
+        {"sku_code": "NEW-ATTA", "name": "Chakki Atta (loose)"},
+        {"sku_code": "AASH-ATTA-5KG", "name": "Aashirvaad Atta 5kg"},
+    ]}
+    assert owner_choices(payload) == []
+
+
+def test_an_authored_set_with_a_blank_option_offers_no_buttons():
+    """The same rule on the other shape: stripped, never filtered."""
+    payload = {"ok": False, "refusal": {
+        "code": "INSUFFICIENT_STOCK",
+        "owner_choices": ["Bill 98 kg instead", "   ", "Leave it off the bill"]}}
+    assert owner_choices(payload) == []
+
+
+def test_the_all_or_nothing_rule_matches_the_tool_layer_it_was_taken_from():
+    """D182: the rule is the tool layer's; only the labels it applies to differ.
+
+    Pinned as a test because the two limits are different numbers on purpose and
+    the harness one being *looser* reads like a mistake until you know why: the
+    tool layer bounds a sentence its author can shorten, the harness bounds a
+    catalogue row's name that nobody here may edit. What must not diverge is the
+    behaviour when a label fails — whole set, both sides.
+    """
+    from kirana.tools.envelope import MAX_CHOICE_LABEL_CHARS, MAX_OWNER_CHOICES
+
+    assert MAX_LABEL_CHARS > MAX_CHOICE_LABEL_CHARS
+    assert MAX_CHOICES == MAX_OWNER_CHOICES
 
 
 def test_no_button_label_is_ever_a_capability_name():
@@ -1998,3 +2108,107 @@ def test_the_poller_subscribes_to_callback_queries():
 
     assert "callback_query" in ALLOWED_UPDATES
     assert "message" in ALLOWED_UPDATES
+
+
+# ===========================================================================
+# F10 — `/new` draws a boundary (reported in round 1, again in round 2)
+# ===========================================================================
+
+
+async def test_the_new_notice_is_formatted_and_names_the_boundary():
+    """D227. The §6 recording's own moment, and it read as an ordinary bubble.
+
+    Two things are asserted and they are different. The *formatting* is what
+    makes it unlike every other bubble in the chat at a glance — every other
+    message this transport sends is plain text on purpose. The *sentence* is
+    what makes it unambiguous once read: "everything above this line" is the
+    thing the round-1 report said was missing from the chat entirely.
+    """
+    from kirana.telegram.bot import NEW_CHAT_HTML
+
+    bot, _ = make_bot(TelegramConfig(token="x", owner_ids=frozenset({"7"})),
+                      RecordingRuntime())
+    update = FakeUpdate(1, text="/new")
+    await bot.new(update, FakeContext(FakeBot()))
+
+    assert update.effective_message.replies == [NEW_CHAT_HTML]
+    assert update.effective_message.reply_kwargs[0]["parse_mode"] == "HTML"
+    assert "above this line" in NEW_CHAT_HTML
+    assert "NEW CHAT" in NEW_CHAT_HTML
+
+
+def test_the_new_notice_is_the_only_formatted_string_in_the_transport():
+    """Everything else is plain, which is the whole reason this one reads.
+
+    `format.plain` strips emphasis from **model** text because a stray ``_`` in
+    a SKU code makes a `parse_mode` send unsendable. That reasoning does not
+    reach a module constant with no interpolation — but if a second `parse_mode`
+    ever appears, on a path that *does* carry model text, this test is where the
+    argument gets re-made rather than assumed.
+    """
+    from kirana.telegram import bot as bot_module
+
+    source = inspect.getsource(bot_module)
+    assert source.count("parse_mode=") == 1
+
+
+def test_the_new_notice_uses_only_tags_telegram_renders_and_they_balance():
+    """A constant is either always valid or never. This is the "never" check."""
+    from kirana.telegram.bot import NEW_CHAT_HTML
+
+    # Telegram's supported set is small and closed; these are the two used.
+    for tag in ("b", "blockquote"):
+        assert NEW_CHAT_HTML.count(f"<{tag}>") == NEW_CHAT_HTML.count(f"</{tag}>") == 1
+    # No bare `<` or `&` that Telegram would try to read as markup.
+    for stray in ("<i", "<a ", "<code", "&"):
+        assert stray not in NEW_CHAT_HTML
+
+
+async def test_new_is_never_silent_if_telegram_refuses_the_formatting():
+    """The conversation is already cleared by then, so silence would be a lie.
+
+    The fallback carries the same words with the decoration taken off — not a
+    different, apologetic sentence, because nothing the owner asked for failed.
+    """
+    from kirana.telegram.bot import NEW_CHAT
+
+    runtime = RecordingRuntime()
+    bot, _ = make_bot(TelegramConfig(token="x", owner_ids=frozenset({"7"})), runtime)
+    update = FakeUpdate(1, text="/new", reject_parse_mode=True)
+    await bot.new(update, FakeContext(FakeBot()))
+
+    assert update.effective_message.replies == [NEW_CHAT]
+    assert "above this line" in NEW_CHAT
+    assert "<" not in NEW_CHAT
+
+
+def test_both_new_notices_say_the_same_thing():
+    """Drift between them would be invisible until the day the fallback fires."""
+    from kirana.telegram.bot import NEW_CHAT, NEW_CHAT_HTML
+
+    stripped = (NEW_CHAT_HTML.replace("<b>", "").replace("</b>", "")
+                .replace("<blockquote>", "").replace("</blockquote>", ""))
+    assert stripped == NEW_CHAT
+
+
+async def test_new_takes_down_a_pinned_draft():
+    """R2: the reset line sat directly under a still-pinned "Draft bill · ₹6,118.00".
+
+    The pin ships off, so this does not reproduce by default — but "it survives
+    `/new`" was one of the six counts it was rejected on, and it is the one that
+    contradicts the boundary. Transport bookkeeping over message ids; no content
+    is read, and it is a no-op when nothing is pinned.
+    """
+    config = TelegramConfig(token="x", owner_ids=frozenset({"7"}), pin_draft=True,
+                            typing_interval_s=30.0, progress_after_s=999.0)
+    bot, _ = make_bot(config, RecordingRuntime(
+        reply="Two lines on the bill.",
+        draft={"bill_id": "9", "closed": False, "customer": None,
+               "line_count": 2, "payable_display": "₹6,118.00"}))
+    fake = FakeBot()
+    await bot.message(FakeUpdate(1, text="2 kilo rice"), FakeContext(fake))
+    assert len(fake.pins) == 1
+
+    await bot.new(FakeUpdate(2, text="/new"), FakeContext(fake))
+    assert len(fake.unpins) == 1
+    assert bot.traffic(5).pinned_message_id is None

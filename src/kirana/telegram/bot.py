@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any, Self
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ChatAction
+from telegram.constants import ChatAction, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
@@ -74,9 +74,55 @@ WELCOME = (
     "preferences are not touched by it."
 )
 
+#: The reset notice, and the **only** message in this bot that is not plain text.
+#:
+#: The UX review reported twice that ``/new`` has no visual boundary: the notice
+#: was an ordinary bubble sitting directly under the previous conversation's
+#: PDF, and nothing on screen said that everything above it was gone. This is the
+#: §6 recording's own moment — set a preference, ``/new``, show it survived — so
+#: the boundary has to be legible at a glance on a phone, not read.
+#:
+#: What Telegram actually offers, and what was rejected:
+#:
+#: * Its own unread-messages divider is a full-width rule with centred text and
+#:   is exactly right. Bots cannot emit one.
+#: * **Pinning** the notice would put a bar across the top of the chat — and
+#:   hijack the chat-list preview, add a service message, and survive the next
+#:   ``/new``. The running-draft pin was measured and rejected on those grounds
+#:   (D172); the same costs apply here.
+#: * A **full-width rule of box characters** wraps into a broken second line as
+#:   soon as the bubble is narrower than the rule, and the bubble's width is set
+#:   by the longest line in it, which is prose. So the rule is *short and
+#:   labelled* — ``─── NEW CHAT ───`` reads as a divider at any width, because it
+#:   is a heading with a rule on it rather than a rule that must span something.
+#: * **HTML** gives the two decorations Telegram renders natively: bold, and a
+#:   blockquote's coloured vertical bar down the left. Every other bubble in this
+#:   chat is plain text (see :mod:`kirana.telegram.format`), so a bold heading
+#:   over a quoted block is *categorically* unlike anything around it.
+#:
+#: Using ``parse_mode`` here does not reopen what ``format.plain`` exists to
+#: prevent. That rule is about **model-authored** text, where a stray ``_`` in a
+#: SKU code becomes an unsendable message. This string is a module constant with
+#: no interpolation: it is either always valid or never, and a test asserts the
+#: tags are the two that are used and that they balance. ``new()`` still falls
+#: back to :data:`NEW_CHAT` if Telegram refuses the formatted send, because
+#: silence at this moment is the one outcome worse than a plain bubble.
+NEW_CHAT_HTML = (
+    "<b>─── NEW CHAT ───</b>\n"
+    "<blockquote>Everything above this line belongs to a conversation I have "
+    "forgotten.\n\nYour stock, khata, bills and standing preferences are all "
+    "still there — those live in the shop's books, not in the conversation."
+    "</blockquote>"
+)
+
+#: The same words with the decoration taken off, for the fallback path. Kept as
+#: its own constant rather than derived by stripping tags, because a regex over
+#: the formatted string is one more thing that can go wrong on the path whose
+#: entire job is to work when the other one did not.
 NEW_CHAT = (
-    "New chat. I have forgotten what we were talking about.\n"
-    "Stock, khata, bills and your standing preferences are all still there — "
+    "─── NEW CHAT ───\n"
+    "Everything above this line belongs to a conversation I have forgotten.\n\n"
+    "Your stock, khata, bills and standing preferences are all still there — "
     "those live in the shop's books, not in the conversation."
 )
 
@@ -558,17 +604,34 @@ class KiranaBot:
             return
         await update.effective_message.reply_text(WELCOME)
 
-    async def new(self, update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
+    async def new(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         allowed, _owner = await self._authorised(update)
         if not allowed or update.effective_chat is None:
             return
-        await self.runtime.reset_chat(update.effective_chat.id)
+        chat_id = update.effective_chat.id
+        await self.runtime.reset_chat(chat_id)
         # The transport's own half of "forget the conversation". A keyboard from
         # the ended conversation is part of it: `reset_chat` clears the model's
         # session, and this clears the buttons that were drawn into it.
-        self._choices.forget_chat(update.effective_chat.id)
+        self._choices.forget_chat(chat_id)
+        # And so is a pinned draft. "It survives `/new`" was one of the six
+        # counts the pin was rejected on, and it is the one that contradicts the
+        # boundary this command is supposed to draw: a bar reading "Draft bill ·
+        # 2 lines · ₹6,118.00" sitting above the reset notice says the opposite
+        # of what the notice says. No-op when the pin is off, which is default.
+        await self._unpin_draft(context.bot, chat_id, self.traffic(chat_id))
         if update.effective_message is not None:
-            await update.effective_message.reply_text(NEW_CHAT)
+            try:
+                await update.effective_message.reply_text(
+                    NEW_CHAT_HTML, parse_mode=ParseMode.HTML)
+            except TelegramError:
+                # Never leave `/new` silent. The conversation *has* been cleared
+                # by this point, so an owner who saw nothing would be told
+                # nothing about a reset that already happened.
+                log.warning("chat %s: /new notice fell back to plain text", chat_id,
+                            exc_info=True)
+                with contextlib.suppress(TelegramError):
+                    await update.effective_message.reply_text(NEW_CHAT)
 
     # -- everything else ---------------------------------------------------
 
@@ -762,6 +825,40 @@ class KiranaBot:
             await bot.send_message(chat_id, note)
 
     async def _send_artifacts(self, bot: Any, chat_id: int, result: TurnResult) -> None:
+        """Put the generated files in the chat, after the reply that announces them.
+
+        **The measured gap.** The second live run timed *"Invoice
+        INV/2026-27/00001 PDF attached, ₹465.00."* landing **3.7 s before** the
+        file, and *"Deck attached"* 1.5 s before the deck (F7). The cause is
+        here: the reply is streamed out of ``run_turn``, the ``_Activity`` block
+        has already closed by the time this runs, and the upload takes seconds
+        during which the chat looks **finished**. The owner is told a file is
+        attached and then nothing happens.
+
+        So an ``upload_document`` action is sent before each file. That is
+        Telegram's own affordance for exactly this — the client renders
+        *"sending a file…"* where "typing…" was — and it costs one API call. It
+        does not close F7; it removes the part of F7 that is a bug rather than a
+        judgement call, namely that the chat goes dead between the two.
+
+        **What is deliberately left open.** F7's actual complaint is "two
+        bubbles, one thought", and the two candidate fixes both have a real cost
+        that only a live run can weigh:
+
+        * *Send the file first.* The gap does not shrink, it inverts — the prose
+          now waits on the upload — and a bare PDF arriving before any
+          explanation is its own kind of confusing.
+        * *Let the caption do the talking*, sending the model's reply as the
+          document's caption so there is literally one message. Genuinely one
+          bubble, and it applies only when the turn made exactly one file and
+          the reply is under Telegram's 1024-character caption limit — so the
+          shape of an answer would change depending on how long it is, which is
+          the sort of inconsistency a shopkeeper notices without being able to
+          name.
+
+        Guessing between those and shipping it would make F7 *look* fixed. The
+        UX critic can watch both and say. D229.
+        """
         # Keyed by path rather than zipped by position: ``artifact_paths`` drops
         # records whose file is missing, and a positional pairing would then put
         # the deck's caption under the invoice.
@@ -772,6 +869,12 @@ class KiranaBot:
                 # Read off the event loop: a deck with charts is a few hundred
                 # kilobytes, and blocking the loop stalls every other chat.
                 payload = await asyncio.to_thread(Path(path).read_bytes)
+                # Sent after the read and immediately before the upload, because
+                # the upload is where the seconds go and a chat action lapses
+                # after about five of them. One per file, so a turn that makes
+                # an invoice and a deck re-arms it for the second.
+                with contextlib.suppress(TelegramError):
+                    await bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
                 # The caption is a join of strings the tool layer already
                 # rendered — an invoice serial, a money `display`, a period
                 # label. Nothing here computes, rounds or formats a figure; see

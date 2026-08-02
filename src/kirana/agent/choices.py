@@ -55,6 +55,7 @@ from typing import Any
 __all__ = [
     "AMBIGUOUS_CODES",
     "MAX_CHOICES",
+    "MAX_LABEL_CHARS",
     "ChoiceTracker",
     "draft_summary",
     "owner_choices",
@@ -74,6 +75,12 @@ MAX_CHOICES = 3
 
 #: The longest label worth putting on a button. Telegram truncates around here
 #: on a narrow phone, and a truncated label is worse than no button.
+#:
+#: Higher than the tool layer's ``MAX_CHOICE_LABEL_CHARS`` (35), and deliberately
+#: so: that one bounds a *sentence* an author wrote and can shorten, this one
+#: bounds a catalogue row's name, which the shop owns and nobody here may edit.
+#: An authored set therefore never meets this limit — it was already checked
+#: against a stricter one — so this number only ever governs derived labels.
 MAX_LABEL_CHARS = 48
 
 
@@ -103,6 +110,10 @@ def owner_choices(payload: Any) -> list[str]:
 
     Returned as plain strings. Each one is a catalogue name, which is both what
     the model was told to quote and what the owner would have typed.
+
+    **Every candidate, or none.** A set is never returned with a label missing —
+    see :func:`_all_or_nothing`. The prose above the keyboard lists what the tool
+    found, so a subset is a keyboard that looks complete and is not.
     """
     group = _group_in(payload)
     return group.labels if group is not None else []
@@ -161,14 +172,56 @@ def _group_in(payload: Any) -> _Group | None:
     _walk(payload, groups, 0)
     if len(groups) != 1:
         return None
-    labels: list[str] = []
-    for label in groups[0].labels:
-        if label and label not in labels and len(label) <= MAX_LABEL_CHARS:
-            labels.append(label)
-    # Fewer than two is not a choice, and more than the cap is a menu.
-    if len(labels) < 2 or len(labels) > MAX_CHOICES:
+    labels = _all_or_nothing(groups[0].labels)
+    if labels is None:
         return None
     return _Group(labels, groups[0].keys)
+
+
+def _all_or_nothing(labels: list[str]) -> list[str] | None:
+    """Every label in the set, or no set at all. **Never a subset.**
+
+    This used to filter — keep the labels that fit, drop the rest — and that is
+    a different and much worse thing than it looks. The prose above the keyboard
+    is the model's, and it lists what the *tool* found: three attas, three
+    Rameshes. Rendering two buttons under it does not offer the owner a smaller
+    choice, it offers him a choice with one of the things he was just asked
+    about silently missing, and the missing one is invisible precisely because
+    the buttons look complete. Tapping is then the wrong answer and there is
+    nothing on screen saying so.
+
+    ``src/kirana/tools/envelope.py::_clean_choices`` reached the same conclusion
+    for the sets a *tool* authors: a mangled label removes the whole set and the
+    owner is left with the composer, which always works. That rule could not be
+    applied from there to these labels — an ambiguity's candidates are catalogue
+    rows, and passing them through ``owner_choices`` would make them an authored
+    set when the entire point is that the tool refused to choose (D182). So it
+    is applied here, to the labels this module derives, on the same reasoning.
+
+    The composer is the fallback in every case, and it is not a degraded one:
+    the owner types the name, exactly as he would have with the feature off.
+    """
+    seen: list[str] = []
+    for label in labels:
+        if not label or len(label) > MAX_LABEL_CHARS:
+            return None
+        # A tab or a newline inside a label renders squashed on a phone, and on
+        # a tap the whole string is replayed through `run_turn` as the owner's
+        # own words — a multi-line message he never typed. Checked here for the
+        # same reason `_clean_choices` checks it there: a product name is not
+        # author-controlled, and this one comes from a row a shopkeeper typed.
+        if any(ch.isspace() and ch != " " for ch in label):
+            return None
+        # Two distinct rows that render identically are two buttons the owner
+        # cannot tell apart, and de-duplicating them would drop a candidate —
+        # the same partial set by another route.
+        if label in seen:
+            return None
+        seen.append(label)
+    # Fewer than two is not a choice, and more than the cap is a menu.
+    if len(seen) < 2 or len(seen) > MAX_CHOICES:
+        return None
+    return seen
 
 
 def _walk(node: Any, out: list[_Group], depth: int) -> None:
@@ -203,7 +256,10 @@ def _walk(node: Any, out: list[_Group], depth: int) -> None:
     # `src/kirana/tools/envelope.py`. Nothing is decided here.
     labels = node.get("owner_choices")
     if isinstance(labels, list) and all(isinstance(item, str) for item in labels):
-        clean = [item.strip() for item in labels if item.strip()]
+        # Stripped, not filtered. An empty entry survives to `_all_or_nothing`
+        # and takes the whole set with it, because dropping it here would be the
+        # partial set this module now refuses to render — see D182 and D226.
+        clean = [item.strip() for item in labels]
         if clean:
             # No identifiers: these labels are sentences the tool wrote, not
             # rows, so nothing downstream can "use" one. The set stands until

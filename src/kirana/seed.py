@@ -539,7 +539,7 @@ def seed(conn: sqlite3.Connection | None = None, *, path: str | None = None,
                     product.reorder_level_base,
                 ),
             )
-            counts["products"] += cursor.rowcount if cursor.rowcount > 0 else 0
+            counts["products"] += max(0, cursor.rowcount)
 
             row = conn.execute(
                 "SELECT id FROM products WHERE sku_code = ?", (product.sku_code,)
