@@ -1059,11 +1059,17 @@ def test_git_state_reads_this_repository():
     state = git_state(Path(__file__).resolve().parents[2])
     assert len(state.sha) == 40, state
     assert state.label == (f"{state.short}-dirty" if state.dirty else state.short)
+    repo = Path(__file__).resolve().parents[2]
     for path in state.dirty_paths:
-        assert path.startswith(("src/", "tests/", "docs/", "eval-runs/",
-                                "session-logs/", ".claude/", "data/")), (
-            f"{path!r} does not look like a repository path — the status parse "
-            f"has eaten a character again")
+        # The defect this guards against is a status parse that eats the first
+        # character of a path (`rc/kirana/...`). Asserting the path *exists*
+        # says exactly that, where the prefix allow-list it replaced only said
+        # it in the directories somebody had thought of — it went red the first
+        # time a top-level file like `.env.example` was edited, which is a
+        # perfectly ordinary thing to do and not a parse failure at all.
+        assert (repo / path).exists(), (
+            f"{path!r} is not a path in this checkout — the status parse has "
+            f"eaten a character again")
 
 
 def test_porcelain_status_keeps_the_first_path_intact():

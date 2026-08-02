@@ -15,7 +15,7 @@ from pathlib import Path
 
 from agent_fixtures import runtime_factory
 
-from kirana.agent.config import BLOCKED_BUILTINS, AgentConfig
+from kirana.agent.config import BLOCKED_BUILTINS, DEFAULT_MODEL, AgentConfig
 from kirana.agent.console import ConsoleSession
 from kirana.agent.runtime import AgentRuntime
 from kirana.agent.store import TransportStore
@@ -89,6 +89,24 @@ def test_model_and_max_turns_come_from_config(tmp_path):
     options = build_options(tmp_path, model="claude-sonnet-4-5", max_turns=9)
     assert options.model == "claude-sonnet-4-5"
     assert options.max_turns == 9
+
+
+def test_an_unset_model_variable_lands_on_the_model_the_evals_measured(monkeypatch):
+    """`AgentConfig()` and `AgentConfig.from_env()` must name the same model.
+
+    They did not. The dataclass default was pinned while ``from_env`` still read
+    ``os.environ.get(...) or None``, so a deployment without the variable set
+    would have driven the CLI's own default — and the eval suite measured a
+    100-point swing on ``document-caption-not-restated`` between two models
+    against byte-identical ``src/``. A rate in ``docs/HARNESS.md`` §10 only
+    means something if the shipped bot is the bot that was measured.
+    """
+    monkeypatch.delenv("KIRANA_AGENT_MODEL", raising=False)
+    assert AgentConfig.from_env().model == DEFAULT_MODEL
+    assert AgentConfig().model == DEFAULT_MODEL
+
+    monkeypatch.setenv("KIRANA_AGENT_MODEL", "claude-opus-5")
+    assert AgentConfig.from_env().model == "claude-opus-5"
 
 
 def test_resume_is_threaded_into_the_options(tmp_path):

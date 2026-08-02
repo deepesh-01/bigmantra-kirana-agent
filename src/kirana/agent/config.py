@@ -15,6 +15,7 @@ from ..db import DEFAULT_DB_PATH
 
 __all__ = [
     "CONSOLE_EXPORTER_REFUSED",
+    "DEFAULT_MODEL",
     "OTEL_PASSTHROUGH",
     "AgentConfig",
     "TelegramConfig",
@@ -25,6 +26,13 @@ __all__ = [
 ]
 
 log = logging.getLogger(__name__)
+
+#: The model the shop runs on, named in one place so the dataclass default and
+#: the environment fallback cannot drift apart. Every rate in
+#: ``docs/HARNESS.md`` §10 was measured against this string; change it and the
+#: numbers describe a bot that no longer exists. ``KIRANA_AGENT_MODEL``
+#: overrides it for a deliberate comparison.
+DEFAULT_MODEL = "claude-sonnet-5"
 
 #: Built-in Claude Code tools are switched off wholesale (``tools=[]``). This
 #: list is the belt to that pair of braces: even if a future SDK re-introduces a
@@ -268,9 +276,19 @@ class AgentConfig:
     db_path: Path = Path(DEFAULT_DB_PATH)
     artifacts_dir: Path = Path("data/artifacts")
 
-    #: ``None`` lets the CLI pick its default model, which is the right
-    #: behaviour when a model alias is retired between now and review.
-    model: str | None = None
+    #: Pinned, not left to the CLI's default, because every rate in
+    #: ``docs/HARNESS.md`` §10 is a rate **for a named model** and the eval
+    #: suite proved that is not cosmetic: ``document-caption-not-restated``
+    #: read 8/8 on the CLI default and 0/8 on ``claude-sonnet-5`` against
+    #: byte-identical ``src/``. Leaving this ``None`` meant a reviewer could
+    #: deploy the repository and talk to a bot whose behaviour was never the
+    #: one we measured.
+    #:
+    #: The cost is real and is the reason it was ``None`` before: an alias
+    #: retired between now and review stops resolving. That failure is loud
+    #: and one environment variable fixes it, which is the better trade than
+    #: numbers that quietly describe a different bot.
+    model: str | None = DEFAULT_MODEL
     max_turns: int = 24
 
     #: Wall-clock ceiling for one owner message. A turn that chains a dozen tool
@@ -363,7 +381,11 @@ class AgentConfig:
         return cls(
             db_path=db,
             artifacts_dir=artifacts,
-            model=os.environ.get("KIRANA_AGENT_MODEL") or None,
+            # `or DEFAULT_MODEL`, not `or None`: an unset variable must land on
+            # the same model the dataclass names, or `AgentConfig()` and
+            # `AgentConfig.from_env()` would drive different bots and only one
+            # of them would be the one the evals measured.
+            model=os.environ.get("KIRANA_AGENT_MODEL") or DEFAULT_MODEL,
             max_turns=_int("KIRANA_AGENT_MAX_TURNS", "KIRANA_MAX_TURNS", default=24),
             turn_timeout_s=float(_int("KIRANA_TURN_TIMEOUT_S", default=240)),
             narrate_after_s=float(_int("KIRANA_NARRATE_AFTER_S", default=-1)),
