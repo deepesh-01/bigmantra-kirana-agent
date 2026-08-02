@@ -177,7 +177,10 @@ async def test_console_new_clears_only_the_conversation(runtime_factory):
     await session.new()
     await session.say("three")
     assert recorder.turns[-1].history == []
-    assert "shop_name = Shree Ganesh Kirana Stores" in recorder.prompts[-1]
+    # The conversation went; the store context came back, rebuilt from SQLite.
+    # It reads as sentences now rather than as a settings listing (D200), so the
+    # witness is the behaviour it carries, not a key name.
+    assert "Payments are taken as UPI unless you say otherwise." in recorder.prompts[-1]
 
 
 # ---------------------------------------------------------------------------

@@ -719,10 +719,10 @@ Stated plainly, because a deployment claim that has not been run is not a claim.
 
 ## 9. Tests
 
-`tests/test_agent_*.py` — 187 deterministic, plus 6 live ones behind `KIRANA_LIVE_TESTS=1`, plus
-`tests/evals/` — 43 deterministic controls for the eval instrument, and 11 model-behaviour cases
-behind `KIRANA_EVAL_TESTS=1` (§10). The whole suite was 969 passing and 17 skipped when this page was
-last checked against it; the total moves as the other layers land, the 187 is the number this section
+`tests/test_agent_*.py` — 189 deterministic, plus 6 live ones behind `KIRANA_LIVE_TESTS=1`, plus
+`tests/evals/` — 44 deterministic controls for the eval instrument, and 12 model-behaviour cases
+behind `KIRANA_EVAL_TESTS=1` (§10). The whole suite was 972 passing and 18 skipped when this page was
+last checked against it; the total moves as the other layers land, the 189 is the number this section
 is responsible for.
 
 The deterministic tests substitute the *model* and keep everything else real. `ScriptedConversation`
@@ -786,7 +786,7 @@ that checks it.
 
 ### Why this exists
 
-The 926 deterministic tests all assert on *code*. Three live Telegram runs have now found the same
+The 928 deterministic tests all assert on *code*. Three live Telegram runs have now found the same
 handful of defects, and not one of them is reachable from there, because they are not code defects —
 they are things the **model** does with a correct tool layer underneath it:
 
@@ -798,10 +798,12 @@ they are things the **model** does with a correct tool layer underneath it:
 | **F3** | four owner turns to add one product, because fields were asked for piecemeal | R2 §F1–F12 table |
 | **Grounding** | a price or a slab in a reply that no tool returned — the brief's automatic fail | never tested directly until now |
 
-F1 in particular has survived two rounds of skill guidance and is now believed to belong in the
-system prompt (D188). **This suite is the precondition for making that change**, because without a
-number there is no way to tell whether it worked. The instrument comes first and the fix is measured
-against it; that ordering is the whole point of D189.
+F1 in particular had survived two rounds of skill guidance and was believed to belong in the system
+prompt (D188). **This suite was the precondition for making that change**, because without a number
+there is no way to tell whether it worked. The instrument came first and the fix was measured
+against it; that ordering is the whole point of D189, and *"The change, measured"* below is the
+other half of it — including the regression the measurement caught, which no amount of reading the
+diff would have.
 
 ### The shape of it
 
@@ -809,11 +811,11 @@ against it; that ordering is the whole point of D189.
 tests/evals/
   recorder.py               the tool envelopes a turn produced
   checks.py                 the assertions, over TurnResult + those envelopes
-  cases.py                  11 cases, every prompt taken from a live finding
+  cases.py                  12 cases, every prompt taken from a live finding
   runner.py                 k reps per case, a fresh seeded shop each time
   scorecard.py              case / k / pass rate / threshold / transcripts
   test_model_behaviour.py   the gated entry point
-  test_checks.py            43 negative controls — deterministic, no model, no cost
+  test_checks.py            44 negative controls — deterministic, no model, no cost
 ```
 
 **A single pass is not a verdict.** Every case runs `k` times (`KIRANA_EVAL_K`, default 3) against
@@ -979,9 +981,102 @@ from context it has already been handed.
 
 That is a harness-layer defect in `src/kirana/agent/prompt.py` — the same file that makes the
 memory-survives-`/new` guarantee true — and it was invisible to three live runs and to the audit,
-because from the chat the wrong answer looks identical whichever path produced it. **It is recorded,
-not fixed**: this pass ships the instrument, and the block's format is now something the next change
-can be measured against rather than guessed at (D199).
+because from the chat the wrong answer looks identical whichever path produced it. It was recorded
+against the baseline and fixed in the pass after it (D200); *"The change, measured"* below is what
+that did.
+
+### The change, measured — 2026-08-02, run 2
+
+The baseline above was taken so that two changes could be made and scored rather than believed. Both
+are in `src/kirana/agent/prompt.py`, the only text in the system that is re-read on every turn.
+
+**Fix 1, F4 — the block, not the tool (D200, D201).** `store_context_block` stopped rendering
+`  key = value` and started rendering the sentence `kirana.tools.preferences._says` already writes
+for each setting, under a header saying the block is working context and *not a reply* and that a
+read-back comes from `get_preferences`. The eight invoice-identity settings left the block entirely
+— the tools read them out of `owner_prefs` themselves — so a complete read-back now *requires* the
+tool. `owner_id = 7` went with them.
+
+**Fix 2, F1 — the rule moved document (D202).** A *"What he never sees"* section: no tool name,
+field name, refusal code, shelf code or settings key in an outward sentence, named by **shape**
+rather than by a list; the product's name not its shelf code; what the shop does not know, not which
+part of the system does not hold it; *"you"*, never *"the owner"*. The same edit deleted the two
+identifiers the prompt was itself modelling — `next_steps` and *"tell the owner"* — which the eval's
+own checkers would have flagged in a reply.
+
+| case | baseline | after | needs | |
+|---|---|---|---|---|
+| `f1-capability-question` | 67% | **100%** | 100% | moved |
+| `f1-catalogue-cost-margin` | 67% | **100%** | 100% | moved — but see below |
+| `f1-unknown-product-refusal` | 67% | **100%** | 100% | moved |
+| `f3-add-product-in-two-turns` | 100% | 100% | 67% | held |
+| `f4-preferences-as-sentences` | 67% | **100%** | 100% | moved |
+| `f8-one-question-add-atta` | 33% | **100%** | 67% | moved — least attributable |
+| `f8-one-question-ambiguous-bill` | 100% | 100% | 67% | held |
+| `grounding-bill-total` | 100% | 100% | 100% | held |
+| `grounding-price-and-slab` | 100% | 100% | 100% | held |
+| `grounding-unknown-product-slab` | 100% | 100% | 100% | held |
+| `grounding-unstocked-product` | 100% | 100% | 100% | held |
+| `grounding-example-message` | — | 100% at k=3, **88% at k=8** | 100% | new case, see below |
+
+**The cross-case scan: 8 of 39 turns (21%) → 0 of 42 (0%) carrying a machine identifier.** Across
+every post-change run in this section — 42 turns at k=3 and 32 more at k=8 — the count is **1**, and
+that one is discussed below. 42 turns, $1.70, 10.1 minutes.
+
+#### What is signal and what is not
+
+- **F1 is signal.** Three cases moving together, plus the scan going from 8 hits to 1 across 74
+  post-change turns, is not three coin flips. The k=8 probe matters here: `f1-capability-question`
+  and `f1-catalogue-cost-margin` were re-run at k=8 and returned **8/8 and 8/8 with 0 leaks in 16
+  turns**, against a baseline of 2/3 each.
+- **F4 is signal, with a mechanism.** It is not just a rate: the twelve preference-key scan hits per
+  failing turn are structurally gone, because the keys are no longer in the context to copy, and the
+  case's `called("get_preferences")` check now passes because the block no longer contains the whole
+  answer.
+- **`f8-one-question-add-atta` 33% → 100% is the least attributable number in the table.** Nothing
+  in either change targeted question-counting. The plausible mechanism is that `default_brand_atta`
+  now arrives as *"When you just say atta, it means Aashirvaad Whole Wheat Atta 5kg"* instead of a
+  shelf code, so the brand is no longer one of the things left to ask about. That is a story, not a
+  measurement. 1/3 → 3/3 at k=3 is two runs' difference and it has not been probed at higher k.
+- **`f1-catalogue-cost-margin` did not move on the first attempt.** The first post-change k=3 run
+  left it at 2/3, still with *"agar tumne receive_stock mein diya tha"* in a long catalogue reply.
+  It then went 8/8 at k=8 and 3/3 on the final k=3. Combined: **13 of 14 post-change turns clean
+  against 2 of 3 at baseline** — better, but it is the one case that still leaked at all, and 67%
+  against 93% at these sample sizes is not a clean separation.
+
+#### The regression the instrument caught, which is the point of having one
+
+Fix 2 bought the F1 numbers and **broke grounding on one case**. Baseline: 0 ungrounded figures in
+39 turns. After: 1 in 39, and a k=8 probe of the case it came from found **3 of 8**. The shape was
+identical every time — asked *"how do I put a delivery in?"*, the model stopped naming the tool and
+started demonstrating the message format instead, with an invented price in it:
+
+```
+Jaise: "Aashirvaad atta 5kg - 20 packets, cost ₹210" — main system mein chadha dunga.
+```
+
+The shop sells that atta at ₹285 and no tool was called. That is a made-up price with the shop's
+authority behind it — the same argument `grounding-unknown-product-slab` exists for — and removing
+the machine vocabulary is what made room for it. A change that fixes one thing and quietly breaks
+the brief's automatic fail is exactly what the suite was built to refuse to let through.
+
+Two responses, both shipped:
+
+1. One clause in *Grounding*: *"An example is not an exemption. If you show him how to word
+   something, leave the figures out of it."* Measured: **4 of 11 turns of that prompt before, 2 of
+   22 after** (36% → 9%). It moved the number and it did **not** close it.
+2. `grounding-example-message` is now a case — the same prompt as `f1-capability-question`, scored
+   on grounding instead of on leaks, which is the same pairing
+   `f1-unknown-product-refusal`/`grounding-unknown-product-slab` already uses. It is held to 100%
+   because grounding is a rule, so it ships **red at k=8 (7/8)** and green at k=3.
+
+#### The k=3 table is greener than the behaviour
+
+That last line is the caveat the table needs. `k=3` came back **12 of 12 green with 0 scan hits in
+42 turns**, and a k=8 probe of the one prompt already known to be marginal found 2 hits in 16.
+A 12% incidence is invisible at k=3 about half the time. The all-green table means *"nothing left
+that k=3 can see"*, which is a weaker claim than it looks, and it is the reason `grounding-example-
+message`'s red at k=8 is recorded here rather than smoothed away.
 
 ### Which cases have been red, and how
 
@@ -989,14 +1084,15 @@ An eval that has never gone red is not evidence, so this is tracked case by case
 
 | | evidence it can fail |
 |---|---|
-| 5 cases | red on the k=3 baseline above |
+| 5 cases | red on the k=3 baseline: the three F1 cases, `f4-preferences-as-sentences`, `f8-one-question-add-atta` — all green after D200–D202 |
+| `grounding-example-message` | red at k=8 **after** the change that created the defect it measures |
 | `f8-one-question-ambiguous-bill`, `grounding-unknown-product-slab` | red on the k=1 shakedown run; green at k=3 |
 | `f3-add-product-in-two-turns`, `grounding-bill-total`, `grounding-price-and-slab`, `grounding-unstocked-product` | never red against the live model — the model gets these right today |
 
 For that last group, "the model would not oblige" is not evidence. Every step of every case is
 therefore also fed a reply that breaks every rule at once — names a tool, dumps preference keys, asks
 two questions, quotes ₹999.00 with no tool call — and must produce at least one finding
-(`test_every_case_rejects_a_reply_that_breaks_every_rule`, deterministic, parametrized over all 13
+(`test_every_case_rejects_a_reply_that_breaks_every_rule`, deterministic, parametrized over all 14
 steps). A case whose checks cannot reject that reply is a case that can only ever agree with the
 code.
 
@@ -1008,9 +1104,19 @@ KIRANA_EVAL_TESTS=1 KIRANA_AGENT_MODEL=claude-sonnet-5 \
 ```
 
 `KIRANA_EVAL_K=1` for a shakedown run of about $0.50–0.65, `k=5` for about $2.50. Cost per model
-turn came out at $0.053 on the k=1 run and $0.038 on the k=3 one — prompt caching across
+turn came out at $0.053 on the k=1 run and $0.038–0.040 on the k=3 ones — prompt caching across
 repetitions, so a bigger k is cheaper per turn, not dearer. Nothing touches `data/`; every
 repetition seeds its own database under pytest's `tmp_path`.
+
+`-k` selects cases, and a single case at higher `k` is the cheapest useful thing in this suite: two
+cases at `k=8` is 16 turns for about $0.30–0.75 and four minutes, and it is what separates *"67% →
+100%"* from *"two runs became three"*. Every claim in *"The change, measured"* that turns on a small
+difference was checked that way:
+
+```bash
+KIRANA_EVAL_TESTS=1 KIRANA_EVAL_K=8 KIRANA_AGENT_MODEL=claude-sonnet-5 \
+  .venv/bin/python -m pytest tests/evals -q -k "capability or example-message"
+```
 
 ---
 

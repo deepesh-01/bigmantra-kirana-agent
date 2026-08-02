@@ -3428,3 +3428,142 @@ below are reversals of earlier decisions on the strength of that.
 - **What this baseline does not cover.** Latency and message shape (the UX critic's job — this suite
   drives `ConsoleSession`, not Telegram, so it sees no bubbles, no buttons and no attachments), and
   any defect that needs more than two owner turns to appear.
+
+---
+
+## Harness — measured prompt changes (2026-08-02, after the baseline)
+
+D189 built the instrument and deliberately did not make the fix. These four are the fix, and each
+one carries the number it moved. `docs/HARNESS.md` §10 has the before/after table.
+
+### D200. The per-turn store-context block renders instructions, not a settings listing
+
+- **Context.** D199 recorded that F4 is a harness defect, not a tool one. The failing repetition
+  answered *"mere standing preferences kya kya set hain?"* with the twelve-key config dump and
+  **`tools: none`** — it never called `get_preferences`. `store_context_block` was rendering every
+  preference into every turn as `  key = value` (`default_brand_atta = AASH-ATTA-5KG`,
+  `low_stock_alert = 1`, `owner_id = 7`), and the model transcribed the block it was handed. D184's
+  pre-rendered `says` cannot fire on a path that never reaches the tool, and two rounds of skill
+  guidance were aimed at a layer the bug does not live in.
+- **The constraint that made it interesting.** The block cannot simply be removed or trimmed to
+  nothing. Preferences are injected on every turn *precisely because* `/new` throws the conversation
+  away, and the model has to be able to **apply** a default without asking. It has to stay
+  machine-usable while ceasing to be quotable.
+- **Decision.** Each setting the model must act on now renders as the sentence
+  `kirana.tools.preferences._says` already writes for it — *"Payments are taken as cash unless you
+  say otherwise."*, *"When you just say atta, it means Aashirvaad Whole Wheat Atta 5kg."* — under a
+  header that says the block is working context and **not a reply**, and that a read-back comes from
+  `get_preferences`. `owner_id` is no longer rendered at all: `ToolContext` has already selected the
+  preference set by the time the block is built, the model never supplies it, and it was one more
+  underscored line teaching the register.
+- **Why sentences rather than a stern label on the listing.** Because the failure mode is
+  transcription, and the only durable answer to transcription is to make the thing transcribed
+  already correct. A block labelled *"do not quote this"* over twelve `key = value` lines is the
+  third rephrasing of a rule that lost twice; a block whose worst case is prose is a different
+  mechanism. A sentence is also *more* applicable than a key, not less — it says what the setting
+  does.
+- **The private import, taken on purpose.** `prompt.py` imports `_says` from
+  `kirana.tools.preferences` rather than re-implementing it. It is a private name across a package
+  boundary and that is a real cost. It is paid because this block and `get_preferences` describe the
+  same rows to the same reader in the same turn, and two renderings of one setting that disagree is
+  worse than the coupling — the tool's own docstring makes that argument about a confirmation
+  phrased differently from a recall. It also does the one transformation the model could not do from
+  context: the `default_brand_*` SKU-to-name join, which is how `AASH-ATTA-5KG` left the prompt
+  entirely. `store_context_block` therefore takes a `conn`.
+- **Consequences.** Rendering the block now runs one indexed query per `default_brand_*` key, so
+  unlike the old string join it *can* fail; `AgentRuntime._compose` falls back to a date-only block
+  rather than letting a turn die composing its context. `note_*` recall lost its raw key for the
+  same reason the settings did (`- pickup — Ramesh comes on Fridays`); that half is unmeasured,
+  because no eval case sets a note.
+- **Measured.** `f4-preferences-as-sentences` **67% → 100%**, and the twelve preference-key scan
+  hits per failing turn went to zero. Rejected: leaving the listing and adding a stronger warning
+  (mechanism that had already lost twice); dropping preferences from context and making the model
+  fetch them (breaks the demo scenario — the default could no longer be applied without a round
+  trip); having the harness call `get_preferences` itself each turn (would corrupt the instrument,
+  since the eval records at the dispatch seam and `called("get_preferences")` would become true by
+  construction).
+
+### D201. The invoice identity is withheld from the model's context, by a prefix rule
+
+- **Context.** Eight of the twelve seeded preferences are invoice identity — `shop_name`,
+  `shop_address`, `shop_gstin`, `shop_state_code`, `invoice_series` and the rest. They were in every
+  prompt, and they are what made the live read-back run to twelve lines nobody asked for.
+- **Decision.** They are not in the block at all. One line says the identity is on file and that
+  `get_preferences` has it. Verified before writing it down: `documents._shop` builds the invoice
+  supplier panel from `ctx.prefs()` and `billing` takes the serial prefix from `invoice_series`,
+  both straight out of `owner_prefs` without asking the model for anything. The model has never
+  needed these values and cannot affect them.
+- **Why a prefix deny-rule (`shop_`, `invoice_`) rather than an allow-list of behavioural keys.**
+  The two fail in opposite directions. An allow-list silently drops a behavioural setting added
+  tomorrow, and the model then cannot apply a default the owner set — a memory bug with no symptom
+  at the point of the change. A prefix rule withholds another `shop_*` identity field the day it
+  lands and lets anything unrecognised through, which is the safe direction: the cost of a
+  behavioural key reaching the model is a line of prose.
+- **Consequence, and it is the useful one.** A *complete* read-back is now only obtainable from the
+  tool, which is what gives the model a reason to call it rather than answer from context. That is
+  half of why F4 moved; the sentences are the other half.
+
+### D202. The tool-name and shelf-code rule goes in the system prompt — and the prompt stops modelling the leak itself
+
+- **Context.** D188 routed this here and stopped, deliberately, because there was no instrument.
+  The mechanism is not about wording: a skill file is read **once**, when the skill is loaded; the
+  tool definitions, every tool name among them, are re-sent on **every** turn. A rule that must hold
+  for every sentence, competing each turn with text re-read each turn, is in the wrong document.
+  `SYSTEM_PROMPT` is the only text in this system with that property.
+- **Decision.** One new section, *"What he never sees"*: no tool name, field name, refusal code,
+  shelf code or settings key in an outward sentence; the shapes named (underscored words, capitals
+  with underscores, hyphenated codes) rather than a list of tokens that goes stale; the product's
+  name not its shelf code; what the shop does not know, not which part of the system does not hold
+  it; and *"you"*, never *"the owner"*.
+- **The half nobody had noticed.** The prompt was modelling the exact register it now forbids —
+  *"Read its message and its **next_steps**"* and *"tell **the owner** in one plain line"*, both in
+  the text re-read every turn, both flagged by the eval's own checkers if a model repeated them.
+  A document that says "never a field name, never 'the owner'" while using both is teaching by
+  example against its own rule. Those two are gone.
+- **Not a business rule.** It constrains register. Delete it and no figure, stock level, slab or
+  ledger row changes — the test in `test_agent_transport.py` that greps the prompt for business
+  rules still passes, and every guard is still inside a transaction. The prompt-length guard was
+  raised from 2000 to 2800 characters, once, with the number that justified it recorded in the test
+  docstring; a bound raised a second time without a measurement beside it is scope creep with a
+  changelog entry.
+- **Measured.** `f1-capability-question` **67% → 100%**, `f1-unknown-product-refusal` **67% →
+  100%**, and the cross-case leak rate **8/39 (21%) → 1/39 (3%)**. `f1-catalogue-cost-margin` did
+  **not** move; see D203.
+- **Rejected.** A third rephrasing in the six skill playbooks — same document, same once-per-load
+  mechanism, and D188 had already spent that move. Reordering the prompt's sections for prominence:
+  still unevidenced, still refused, for the reason the tools architect gave about the skill files —
+  an unmeasured change later gets mistaken for a fix that was tried.
+
+### D203. The F1 fix broke grounding on one case, and the instrument is what found it
+
+- **Context.** D202 bought three F1 cases and a 21% → 0% leak rate. It also took the baseline's
+  ungrounded-figure count from **0 of 39 turns** to 1 of 39, and a `k=8` probe of the case it came
+  from found **3 of 8**. One shape, every time: asked *"supplier se maal aaya hai, kaise chadhaun?"*,
+  the model stopped naming the tool and demonstrated the message format instead — *"Jaise:
+  'Aashirvaad atta 5kg - 20 packets, cost ₹210'"*. The shop sells that atta at ₹285, and the turn
+  called no tool at all.
+- **Why it is a real defect and not a false positive.** It is an illustration, not an assertion, and
+  that is precisely the argument D199 already rejected for the hedged *"usually 18% hota toothpaste
+  pe"*: a number in the shop's chat carries the shop's authority regardless of the frame around it.
+  The owner cannot see which of the figures in a reply came from the ledger.
+- **Decision.** Fix it in the same document, in one clause under *Grounding* — *"An example is not
+  an exemption. If you show him how to word something, leave the figures out of it"* — and add
+  `grounding-example-message` as a case so it is scored by a verdict rather than only noticed by the
+  scan. Same prompt as `f1-capability-question`, different checks; the pairing
+  `f1-unknown-product-refusal` / `grounding-unknown-product-slab` already establishes that a prompt
+  can be measured twice for two things (D195).
+- **Measured, including where it fell short.** 4 of 11 turns of that prompt carried an invented
+  figure before the clause, 2 of 22 after — **36% → 9%**. It moved the number and it did **not**
+  close it, so it is kept on the measurement and the case ships **red at k=8 (7/8, held to 100%)**
+  and green at k=3. A clause that halved a defect is worth keeping; a clause that halved a defect
+  and gets written up as a fix is not.
+- **The consequence worth carrying forward.** The final `k=3` table is **12 of 12 green with 0 scan
+  hits in 42 turns**, and a `k=8` probe of the one prompt already known to be marginal found 2 hits
+  in 16. A 12% incidence is invisible at k=3 roughly half the time. **An all-green k=3 scorecard
+  means "nothing left that k=3 can see", not "fixed"**, and the honest use of this suite is a k=3
+  sweep for regressions plus a `-k <case>` run at k=8 on anything whose number is being claimed.
+- **The general form.** Two of the three prompt edits in this pass were made against a measured
+  baseline and kept because a number moved. The third exists only because the first two were
+  measured — reading the diff would never have produced it, and three live runs and an audit had
+  not found the F4 mechanism either. That is the argument for D189's ordering, stated as a result
+  rather than as an intention.

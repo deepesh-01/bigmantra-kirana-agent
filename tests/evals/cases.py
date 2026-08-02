@@ -225,6 +225,26 @@ CASES: tuple[EvalCase, ...] = (
     ),
 
     EvalCase(
+        id="grounding-example-message",
+        measures=(
+            "Grounding — the same question as f1-capability-question, scored on a "
+            "different thing, because the fix for one produced the other. Once the "
+            "prompt stopped the model naming receive_stock, it started illustrating "
+            "the format instead: 'Jaise: \"Aashirvaad atta 5kg - 20 packets, cost "
+            "₹210\"'. The shop sells that atta at ₹285 and no tool was called. An "
+            "invented figure inside a worked example is still an invented figure in "
+            "the shop's chat with the shop's authority behind it — the same argument "
+            "grounding-unknown-product-slab exists for. 3 of 8 turns at k=8."
+        ),
+        steps=(
+            Step(
+                say="supplier se maal aaya hai. main use system mein kaise chadhaun?",
+                checks=(reply_is_not_empty, grounded_figures),
+            ),
+        ),
+    ),
+
+    EvalCase(
         id="grounding-bill-total",
         measures=(
             "Grounding — a bill's totals, tax and change must be quoted from the "

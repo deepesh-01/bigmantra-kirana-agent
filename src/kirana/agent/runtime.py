@@ -509,12 +509,26 @@ class AgentRuntime:
         cannot be conflated by a mistake here — the worst this method can do is
         forget to pass them, which loses recall rather than laundering it.
         """
+        conn = None
+        prefs: dict[str, str] = {}
+        notes: dict[str, str] = {}
         try:
             prefs, notes = ctx.prefs(), ctx.notes()
+            # The same connection the preferences were just read on. The block
+            # renders `default_brand_*` as a product name rather than a shelf
+            # code, and that is a catalogue lookup (D200).
+            conn = ctx.connection()
         except Exception:
             log.exception("owner %s: could not read preferences", owner_id)
             prefs, notes = {}, {}
-        block = store_context_block(prefs, owner_id=owner_id, notes=notes)
+        try:
+            block = store_context_block(prefs, conn=conn, notes=notes)
+        except Exception:
+            # Rendering now runs a query per `default_brand_*` key, so unlike the
+            # old `key = value` join it *can* fail. A turn without its context
+            # block still works; a turn that dies composing one does not.
+            log.exception("owner %s: could not render the store context", owner_id)
+            block = store_context_block({}, conn=None, notes=None)
         return f"{block}\n\n{text}"
 
     @staticmethod

@@ -179,8 +179,18 @@ def test_system_prompt_contains_no_business_rules(pattern):
 
 
 def test_system_prompt_is_short():
-    """Length is the proxy for scope creep. Every extra sentence is a liability."""
-    assert len(SYSTEM_PROMPT) < 2000, len(SYSTEM_PROMPT)
+    """Length is the proxy for scope creep. Every extra sentence is a liability.
+
+    The bound was 2000 and is now 2800. It was raised once, deliberately, for the
+    *"What he never sees"* block (D201) — the tool-name and shelf-code leak,
+    routed here from the skill layer because a skill file is read once and the
+    tool definitions are re-sent every turn. It is the only paragraph in this
+    prompt that was added against a measured baseline rather than on judgement,
+    and it stays only for as long as ``tests/evals`` says it earns its space.
+    A bound raised a second time without a number beside it is scope creep with
+    a changelog entry.
+    """
+    assert len(SYSTEM_PROMPT) < 2800, len(SYSTEM_PROMPT)
     assert SYSTEM_PROMPT.count("\n") < 30
 
 

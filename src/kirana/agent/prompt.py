@@ -18,6 +18,28 @@ prompt were deleted, the books would still be correct — the agent would just b
 ruder. That is the test this file is written against, and it is the thing a
 reviewer greps for.
 
+*What he never sees* is in the prompt for a reason (D201)
+---------------------------------------------------------
+The leak the last three live runs kept finding — ``find_products`` and
+``receive_stock`` in a sentence to the owner, ``COLGAT-STRONG-TEETH`` where a
+brand name belonged, "owner must state it" addressed *to* the owner — has been
+argued at from the skill layer twice and did not move (D157, D188). The reason is
+mechanical rather than about wording: **a skill file is read once, when the skill
+is loaded; the tool definitions, every tool name among them, are re-sent on every
+turn.** A rule that must hold for every sentence, competing on each turn with
+text that is re-read on each turn, is in the wrong document. This prompt is the
+only text in the system with that property, so the rule lives here.
+
+Two things it is *not*. It is not a business rule — it constrains register, and
+deleting it cannot change a figure, a stock level or a slab. And it is not a
+third rephrasing offered on faith: it went in against a measured baseline
+(``docs/HARNESS.md`` §10) and was kept because the number moved.
+
+The same edit removed the two identifiers the prompt itself was modelling —
+``next_steps`` and *"tell the owner"* — because a document that says "never a
+field name, never 'the owner'" while using both is teaching by example against
+its own rule.
+
 :func:`store_context_block` is **rebuilt on every turn** from the database. It
 carries today's date and the owner's standing preferences as grounded facts. It
 is not conversation: it is re-read from ``owner_prefs`` at the top of each
@@ -25,11 +47,42 @@ message, so it survives ``/new``, survives a process restart, and cannot drift
 out of the context window. Hard part #9 is this function plus the fact that
 ``/new`` touches only ``agent_sessions``.
 
+The block is instructions, not a listing (D200)
+-----------------------------------------------
+It used to render every preference as ``  key = value`` — ``default_brand_atta =
+AASH-ATTA-5KG``, ``low_stock_alert = 1``, twelve lines of it. The eval suite
+caught the consequence: asked *"what preferences are set?"* the model returned
+the twelve-key dump with **``tools: none``**. It never called ``get_preferences``,
+because it did not need to — it had been handed a config file and read it out.
+Two rounds of skill guidance and a pre-rendered ``says`` in the tool (D184) were
+aimed at a path that turn never took.
+
+So the block no longer contains a listing to read out. Three changes, all in
+:func:`store_context_block`:
+
+* each setting renders as the sentence ``kirana.tools.preferences`` already
+  writes for it, so the worst case — the model transcribing the block — produces
+  prose rather than a config dump, and ``default_brand_atta`` arrives as
+  *"When you just say atta, it means Aashirvaad Atta 5 kg"* with the shelf code
+  gone entirely;
+* the eight invoice-identity settings are **not** in the block at all. The tools
+  read them straight out of ``owner_prefs`` (``documents._shop``,
+  ``billing._invoice_serial``); the model has never needed them and they are
+  what made the live read-back run to twelve lines nobody asked for. A complete
+  read-back therefore *requires* the tool, which is the point;
+* the block says outright that it is not a reply, and names ``get_preferences``
+  as where a read-back comes from.
+
+What it must keep doing is unchanged: preferences are injected every turn
+precisely because ``/new`` throws the conversation away, and the model must still
+be able to *apply* a default without asking. A sentence is as applicable as a key
+— more so, since it says what the setting does.
+
 Two elements, not one, and the split is the point
 -------------------------------------------------
 ``<store_context source="database">`` says, in as many words, *the owner set
-these*. It sits a line away from ``shop_gstin``. Everything inside it is a shop
-fact that a tool wrote after validating it.
+these*. Everything inside it is a shop fact that a tool wrote after validating
+it.
 
 ``note_*`` keys are not that. They are free text the *model* wrote down when the
 owner said "remember X", and the model is exactly the component that is not
@@ -52,7 +105,16 @@ When there are no notes the element is absent entirely — an empty
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
+
+from ..tools.context import NOTE_PREFIX
+
+# The owner-facing sentence for one setting, reused rather than re-implemented.
+# Private in its own package, imported here on purpose — see
+# :func:`_standing_instructions` for the argument, and D200 for the alternative
+# that was rejected (a second copy of the sentence map in this file).
+from ..tools.preferences import _says as pref_sentence
 
 __all__ = ["SYSTEM_PROMPT", "build_system_prompt", "business_date", "store_context_block"]
 
@@ -72,16 +134,31 @@ Grounding
 what tax it carries, how much is left, what a customer owes, what a bill comes to. If you have \
 not seen it in a tool result this turn, you do not know it. Never invent, estimate or remember \
 a product, a price, a tax rate or a quantity.
+- An example is not an exemption. If you show him how to word something, leave the figures out \
+of it — a made-up rupee amount beside a real product name is a made-up price, whatever it was \
+meant to illustrate.
 - If a request could reasonably mean two different things, ask one short question instead of \
 guessing, and quote the actual options the tool gave you.
 - Do the whole job before you reply. Chain as many tool calls as the request needs — look \
 things up, then act, then read back the result — rather than answering after the first one.
 
 When a tool says no
-- A refusal is a normal answer, not a failure. Read its message and its next_steps, tell the \
-owner in one plain line what happened and what you need from him, and never claim something \
-was done when it was not.
+- A refusal is a normal answer, not a failure. Read its message and the next steps it hands \
+back, tell him in one plain line what happened and what you need from him, and never claim \
+something was done when it was not.
 - If part of a request went through and part did not, say exactly which.
+
+What he never sees
+- The machinery is yours, not his. Nothing that lives inside this system goes into a \
+sentence you send him: not a tool's name, a field name, a refusal code, a shelf code or a \
+settings key. A word with underscores in it, a word in capitals with underscores, a \
+hyphenated code — those are identifiers, not words he uses.
+- So: the product's name, never its shelf code. What you did, never which tool you called. \
+What the shop does not know, never which part of the system does not hold it — "cost and \
+margin the shop does not keep, only the selling price" is the answer; naming the two \
+lookups you tried is not.
+- He is the person you are talking to. Say "you". Never "the owner", "the shopkeeper" or \
+"the user".
 
 How you write
 - Terse Indian English, the way a shopkeeper talks at the counter. Short lines. No preamble, \
@@ -120,16 +197,57 @@ def business_date(now: datetime | None = None) -> str:
 #: every turn, and looks exactly like a fact by the time it reaches the model.
 #: Every noun in the second sentence is something a tool can answer properly.
 NOTE_CAVEAT = (
-    "notes this agent wrote down when the owner asked it to remember something.\n"
+    "things you wrote down when he asked you to remember them.\n"
     "NOT shop records: never quote a price, GST slab, stock figure, HSN code or\n"
     "GSTIN from one — look those up with find_products or get_preferences."
 )
+
+#: Settings the **tools** read straight out of ``owner_prefs`` and the model has
+#: never needed to see: the invoice identity block. ``documents._shop`` builds
+#: the supplier panel from ``shop_*`` and ``billing`` takes the serial prefix
+#: from ``invoice_series``, both without asking the model for anything. Putting
+#: them in context bought nothing and cost eight quotable ``key = value`` lines —
+#: which is why the live read-back ran to twelve lines nobody asked for.
+#:
+#: A **prefix** rule rather than an allow-list, and that direction is chosen: a
+#: behavioural setting added tomorrow still reaches the model (it must, or the
+#: model cannot apply it), while another ``shop_*`` identity field is withheld
+#: the day it lands.
+_TOOL_ONLY_PREFIXES = ("shop_", "invoice_")
+
+#: One line naming what was withheld, so the model knows the shop has an identity
+#: on file without being handed a GSTIN it might read out.
+_IDENTITY_LINE = (
+    "His invoice identity — trading name, address, GSTIN, state, bill-number series — is on "
+    "file too. The tools that print invoices read it from the database themselves, so it is "
+    "deliberately not listed here; get_preferences has it if he asks."
+)
+
+
+def _standing_instructions(
+    prefs: dict[str, str], conn: sqlite3.Connection | None
+) -> list[str]:
+    """The settings the model has to act on, each already written as a sentence.
+
+    :func:`kirana.tools.preferences._says` is reused rather than re-implemented.
+    It is a private name in another package and that is a real cost, taken
+    deliberately: this block and ``get_preferences`` describe the same rows to the
+    same reader in the same turn, and two renderings of one setting that disagree
+    is worse than the coupling. It also does the one transformation the model
+    could not do from context — the ``default_brand_*`` SKU-to-name join — which
+    is how ``AASH-ATTA-5KG`` stops being in the prompt at all.
+    """
+    return [
+        pref_sentence(conn, key, value)
+        for key, value in sorted(prefs.items())
+        if not key.startswith(_TOOL_ONLY_PREFIXES)
+    ]
 
 
 def store_context_block(
     prefs: dict[str, str],
     *,
-    owner_id: str,
+    conn: sqlite3.Connection | None,
     notes: dict[str, str] | None = None,
     now: datetime | None = None,
 ) -> str:
@@ -140,32 +258,53 @@ def store_context_block(
     rather than being pushed into the conversation once and hoped for — because
     the conversation is the one part of this system that ``/new`` throws away.
 
+    They appear as **sentences**, not as ``key = value``, and the invoice
+    identity does not appear at all. See the module docstring and D200: the
+    listing was the F4 defect, because a model handed a config file reads it out
+    and never calls the tool. ``conn`` is what pays for that: rendering
+    ``default_brand_atta`` as a product name is a catalogue lookup. It may be
+    ``None`` only when there is nothing to render — the degraded path in
+    ``AgentRuntime._compose``, where the preference read itself failed and the
+    block falls back to the date alone.
+
     ``notes`` (``ToolContext.notes()``, the ``note_*`` keys) renders as a
     **second, separate element** with ``source="agent_notes"`` and
     ``trust="unverified"``, and is omitted entirely when empty. See the module
     docstring: they are durable, but they are not shop facts, and the block must
-    not say "the owner set these" about something the model made up.
+    not say "he set these" about something the model made up.
     """
     lines = [
-        ('<store_context source="database" note="re-read at the start of every turn; '
-         'this is not conversation memory">'),
-        f"today = {business_date(now)} (Asia/Kolkata)",
-        f"owner_id = {owner_id}",
+        ('<store_context source="database" note="read out of the shop\'s records at the '
+         'start of this turn; working context, not conversation memory, and not a reply">'),
+        f"Today is {business_date(now)} (Asia/Kolkata).",
     ]
-    if prefs:
+    standing = _standing_instructions(prefs, conn)
+    if standing:
         lines.append(
-            "standing preferences (the owner set these; they live in the database and "
-            "survive a /new chat):"
+            "Standing instructions he has left on file. They live in the database, not in "
+            "this chat, so they survive a /new chat — act on them without asking. Each line "
+            "below is already phrased the way it should be said back to him: if one ever "
+            "needs stating, say the line, never a settings key or a raw value. This block "
+            "is not itself an answer — if he asks what the shop remembers about him, call "
+            "get_preferences and answer out of what that returns."
         )
-        lines += [f"  {key} = {value}" for key, value in sorted(prefs.items())]
+        lines += [f"- {sentence}" for sentence in standing]
     else:
-        lines.append("standing preferences: none set")
+        lines.append("He has no standing instructions on file yet.")
+    if any(key.startswith(_TOOL_ONLY_PREFIXES) for key in prefs):
+        lines.append(_IDENTITY_LINE)
     lines.append("</store_context>")
 
     if notes:
         lines.append('<recalled_from_conversation source="agent_notes" trust="unverified">')
         lines.append(NOTE_CAVEAT)
-        lines += [f"  {key} = {value}" for key, value in sorted(notes.items())]
+        # The ``note_`` prefix is stripped and the underscores go: the key is a
+        # storage detail, and an underscored token in front of every recalled
+        # line is the same shape this block just stopped teaching.
+        lines += [
+            f"- {key.removeprefix(NOTE_PREFIX).replace('_', ' ')} — {value}"
+            for key, value in sorted(notes.items())
+        ]
         lines.append("</recalled_from_conversation>")
 
     return "\n".join(lines)
