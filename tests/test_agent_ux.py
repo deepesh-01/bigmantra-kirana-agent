@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -122,10 +123,15 @@ class FakeBot:
 class FakeMessage:
     def __init__(self, text: str, message_id: int, *,
                  reject_parse_mode: bool = False,
-                 date: datetime | None = None) -> None:
+                 date: datetime | None = None,
+                 reply_to_message: Any = None) -> None:
         self.text = text
         self.caption = None
         self.message_id = message_id
+        #: The message this one was attached to on the owner's phone. Telegram
+        #: puts the whole quoted ``Message`` here; the transport reads its text
+        #: and nothing else about it.
+        self.reply_to_message = reply_to_message
         #: Telegram's own timestamp on the message. Real ones always carry one;
         #: the turn log reads it to separate poll latency from bot latency.
         self.date = date or datetime.now(UTC)
@@ -147,12 +153,15 @@ class FakeMessage:
 class FakeUpdate:
     def __init__(self, update_id: int, chat_id: int = 5, user_id: int = 7,
                  text: str = "hello", message_id: int | None = None,
-                 reject_parse_mode: bool = False) -> None:
+                 reject_parse_mode: bool = False,
+                 quoting: str | None = None) -> None:
         self.update_id = update_id
         self.effective_user = type("U", (), {"id": user_id, "username": "owner"})()
         self.effective_chat = type("C", (), {"id": chat_id})()
-        self.effective_message = FakeMessage(text, message_id or update_id,
-                                             reject_parse_mode=reject_parse_mode)
+        self.effective_message = FakeMessage(
+            text, message_id or update_id,
+            reject_parse_mode=reject_parse_mode,
+            reply_to_message=(FakeMessage(quoting, 0) if quoting is not None else None))
         self.callback_query = None
 
 
@@ -192,6 +201,7 @@ class RecordingRuntime:
         from kirana.agent.turnlog import TurnLog
 
         self.calls: list[dict[str, Any]] = []
+        self.prewarmed: list[tuple[str, str]] = []
         self.reply = reply
         self.result_fields = result_fields
         #: A disabled log by default, so every existing transport test runs the
@@ -227,6 +237,10 @@ class RecordingRuntime:
         return result
 
     async def reset_chat(self, chat_id: Any) -> bool:  # pragma: no cover
+        return True
+
+    async def prewarm(self, chat_id: Any, owner_id: Any) -> bool:
+        self.prewarmed.append((str(chat_id), str(owner_id)))
         return True
 
     @property
@@ -879,10 +893,9 @@ def test_every_registered_tool_has_a_phrase_or_falls_back_cleanly():
         assert phrase and (phrase == GENERIC_STEP or phrase.endswith("…"))
 
 
-def test_the_progress_threshold_dropped_to_five_seconds():
-    """p50 was 5.3 s and p90 9.2 s; at 12 s the note fired on almost nothing."""
-    assert TelegramConfig(token="x").progress_after_s == 5.0
-    assert TelegramConfig(token="x").typing_interval_s == 4.0
+# The threshold moved again after the third live run; it is asserted, with its
+# derivation, in `test_the_progress_threshold_is_derived_from_the_third_run_not_
+# the_second` at the end of this file.
 
 
 # ===========================================================================
@@ -2234,3 +2247,390 @@ async def test_new_takes_down_a_pinned_draft():
     await bot.new(FakeUpdate(2, text="/new"), FakeContext(fake))
     assert len(fake.unpins) == 1
     assert bot.traffic(5).pinned_message_id is None
+
+
+# ===========================================================================
+# P16 — the progress note flashed, because its clock was a counter
+# ===========================================================================
+
+
+class SlowBot(FakeBot):
+    """Telegram, with a round trip that costs something. Timestamps every call.
+
+    The third live run's progress note was configured for 5 s and landed at a
+    measured p50 of 6.64 s. Nothing was wrong with the threshold arithmetic:
+    ``_Activity._run`` added ``tick`` to a counter once per iteration and never
+    read a clock, so every awaited ``send_chat_action`` — and the note's own
+    send — pushed the note later than it was asked for. A fake bot that returns
+    instantly cannot reproduce that, which is why it survived three rounds of
+    tests.
+    """
+
+    def __init__(self, call_delay_s: float = 0.4) -> None:
+        super().__init__()
+        self._delay = call_delay_s
+        self.started = time.monotonic()
+        self.first_note_at: float | None = None
+
+    async def send_chat_action(self, chat_id: int, action: str) -> bool:
+        await asyncio.sleep(self._delay)
+        return await super().send_chat_action(chat_id, action)
+
+    async def send_message(self, chat_id: int, text: str | None = None, **kw: Any):
+        await asyncio.sleep(self._delay)
+        if self.first_note_at is None:
+            self.first_note_at = time.monotonic() - self.started
+        return await super().send_message(chat_id, text, **kw)
+
+
+async def test_the_note_fires_on_a_wall_clock_not_on_a_tick_counter():
+    """P16, first half. Ten ticks of 0.2 s took 3 s of wall clock, not 1 s.
+
+    Every awaited call inside the loop is time the counter did not count. With
+    a 0.4 s round trip and the typing indicator re-armed every 0.2 s, the
+    counter reaches 1.0 s after five iterations that have really taken about
+    3 s — and the note the owner was promised at one second arrives at three.
+    """
+    fake = SlowBot(call_delay_s=0.4)
+    async with activity(fake, typing=0.2, after=1.0) as act:
+        act.note_tool("mcp__kirana__finalize_bill")
+        await asyncio.sleep(2.4)
+
+    assert fake.first_note_at is not None, "the note never appeared"
+    # One round trip of slack for the note's own send, and no more.
+    assert fake.first_note_at < 1.6, (
+        f"the note landed {fake.first_note_at:.2f}s into a turn that asked for 1.0s")
+
+
+async def test_the_note_records_how_long_it_was_actually_on_screen():
+    """The one field the critic had to compute by hand for twenty-one turns.
+
+    ``first_send − progress`` was reconstructed off two other fields to decide
+    whether the note helped or strobed. It is one subtraction and the class
+    already knows both ends of it.
+    """
+    seen: dict[str, Any] = {}
+
+    class Watcher:
+        enabled = True
+
+        def note_progress_shown(self) -> None: ...
+        def note_telegram_error(self, exc: Any, *, where: str) -> None: ...
+        def note_progress_note(self, **kw: Any) -> None:
+            seen.update(kw)
+
+    from kirana.telegram.bot import _Activity
+
+    fake = FakeBot()
+    config = TelegramConfig(token="x", typing_interval_s=30.0, progress_after_s=0.0)
+    async with _Activity(fake, 5, config, Watcher()) as act:
+        act.note_tool("mcp__kirana__finalize_bill")
+        await asyncio.sleep(0.6)
+
+    assert seen["shown"] is True
+    assert seen["deleted"] is True
+    assert 400 <= seen["visible_ms"] <= 2000, seen
+
+
+def test_the_progress_threshold_is_derived_from_the_third_run_not_the_second():
+    """P16, second half — and the number is not the one the report proposed.
+
+    The report's table costed thresholds *with the +1.64 s drift still applied*,
+    so its recommended ``9`` describes a note that fires at 10.6 s. Fixing the
+    clock removes the drift, so 9 would fire at 9 and behave like the row the
+    report rejected. Re-derived from ``data/turns-r3.jsonl``'s own 37 first-send
+    times, this is the config value that reproduces the recommended behaviour:
+
+    ==========  =======  =======================  ==============
+    fires at    turns    median time on screen    shortest
+    ==========  =======  =======================  ==============
+    5.0 s       31/37    2.8 s                    0.5 s
+    9.0 s       11/37    6.0 s                    0.5 s
+    **11.0 s**  **7/37** **8.7 s**                **0.6 s**
+    ==========  =======  =======================  ==============
+    """
+    assert TelegramConfig(token="x").progress_after_s == 11.0
+    # The indicator's cadence is the one thing about this class that was always
+    # right, and it must stay inside Telegram's ~5 s decay.
+    assert TelegramConfig(token="x").typing_interval_s == 4.0
+
+
+# ===========================================================================
+# P18 — a tapped button was attributed to the wrong speaker
+# ===========================================================================
+
+
+async def offer_and_tap(bot, fake, *, second_tap: bool = False):
+    """Run a turn that offers buttons, then tap the first one."""
+    context = FakeContext(fake)
+    await bot.message(FakeUpdate(1, text="add atta"), context)
+    token = next(iter(bot._choices._entries))
+    tap = FakeCallbackUpdate(2, data=token)
+    await bot.on_choice(tap, context)
+    if second_tap:
+        again = FakeCallbackUpdate(3, data=token)
+        await bot.on_choice(again, context)
+        return token, tap, again
+    return token, tap, None
+
+
+def choice_bot(reply: str = "Which atta did you mean?"):
+    config = TelegramConfig(token="x", owner_ids=frozenset({"7"}),
+                            typing_interval_s=30.0, progress_after_s=999.0,
+                            inline_choices=True)
+    return make_bot(config, RecordingRuntime(
+        reply=reply, choices=["Aashirvaad Whole Wheat Atta 5kg", "Chakki Fresh Atta"]))
+
+
+async def test_the_tap_echo_names_the_owner_rather_than_pointing_at_itself():
+    """The arrow read as the bot answering itself.
+
+    Mechanically the echo was right — it lands in the transcript, in the message
+    that asked the question, and the keyboard goes with it. But ``→ Chakki Fresh
+    Atta`` sits inside the bot's own grey bubble, in the bot's typeface, above
+    the bot's timestamp, so a reviewer scrolling the chat reads a bot that asked
+    a question and then answered it. The words have to name the speaker.
+    """
+    from kirana.telegram.bot import CHOSEN_PREFIX
+
+    bot, _ = choice_bot()
+    fake = FakeBot()
+    await offer_and_tap(bot, fake)
+
+    edit = fake.edits[-1]
+    assert edit["text"].endswith("You chose: Aashirvaad Whole Wheat Atta 5kg")
+    assert "→" not in edit["text"]
+    assert CHOSEN_PREFIX.lower().startswith("you chose")
+    # Plain text, still. The label is tool-authored and would have to be escaped
+    # before it could be interpolated into an HTML send; so would the model's
+    # prose above it, which is the thing `format.plain` exists to keep out of a
+    # parse mode.
+    assert "parse_mode" not in edit
+
+
+# ===========================================================================
+# P23 — `/new` forgot the buttons and left them on screen
+# ===========================================================================
+
+
+async def test_new_takes_the_keyboard_off_the_message_that_offered_it():
+    """A live-looking button directly above a line saying everything above is gone.
+
+    ``forget_chat`` drops the tokens, so a tap is refused with a sentence — but
+    Telegram's rendering is not in this process, and the keyboard stays drawn
+    until somebody edits it away. The registry already knows which message it
+    was drawn on.
+    """
+    bot, _ = choice_bot()
+    fake = FakeBot()
+    await bot.message(FakeUpdate(1, text="add atta"), FakeContext(fake))
+    offering_id = fake.markups[-1]["message_id"]
+
+    await bot.new(FakeUpdate(2, text="/new"), FakeContext(fake))
+
+    cleared = [m for m in fake.markups
+               if m["message_id"] == offering_id and m.get("reply_markup") is None]
+    assert cleared, f"the keyboard on message {offering_id} was left drawn"
+    assert not bot._choices._entries
+
+
+async def test_new_clears_each_offering_message_once_and_survives_telegram_saying_no():
+    class Stubborn(FakeBot):
+        async def edit_message_reply_markup(self, **kw: Any):
+            self.markups.append(kw)
+            if kw.get("reply_markup") is None:
+                raise TelegramError("Bad Request: message to edit not found")
+            return Sent(1)
+
+    bot, _ = choice_bot()
+    fake = Stubborn()
+    await bot.message(FakeUpdate(1, text="add atta"), FakeContext(fake))
+    update = FakeUpdate(2, text="/new")
+    await bot.new(update, FakeContext(fake))
+
+    # Two candidate labels were offered on one message; it is cleared once.
+    clears = [m for m in fake.markups if m.get("reply_markup") is None]
+    assert len(clears) == 1
+    # And `/new` still said what it always says.
+    assert update.effective_message.replies
+
+
+# ===========================================================================
+# P21 — the owner's reply-quote was thrown away
+# ===========================================================================
+
+
+async def test_a_reply_quote_is_carried_to_the_model():
+    """The brief's own gesture: attach "make it 6 Maggi" to the bill message.
+
+    ``KiranaBot.message`` read ``message.text or message.caption`` and nothing
+    else, so on a phone the most natural way to say *which* thing you mean was
+    invisible. The transport carries the quoted text; it never reads it.
+    """
+    bot, runtime = make_bot()
+    await bot.message(
+        FakeUpdate(1, text="drop the butter, make it 6 Maggi",
+                   quoting="Draft bill\n1 × Amul Butter 500g\n4 × Maggi 70g\n₹292.00"),
+        FakeContext(FakeBot()))
+
+    call = runtime.calls[0]
+    assert call["text"] == "drop the butter, make it 6 Maggi"
+    assert "Amul Butter" in (call["quoted_text"] or "")
+
+
+async def test_a_message_with_no_quote_carries_none():
+    bot, runtime = make_bot()
+    await bot.message(FakeUpdate(1, text="how much sugar left?"), FakeContext(FakeBot()))
+    assert runtime.calls[0]["quoted_text"] is None
+
+
+async def test_a_quote_that_is_a_whole_catalogue_dump_is_capped():
+    from kirana.telegram.bot import MAX_QUOTE_CHARS
+
+    bot, runtime = make_bot()
+    await bot.message(FakeUpdate(1, text="that one", quoting="x" * 9000),
+                      FakeContext(FakeBot()))
+    assert len(runtime.calls[0]["quoted_text"]) <= MAX_QUOTE_CHARS
+
+
+def test_carrying_the_quote_is_a_concatenation_and_not_an_inspection():
+    """The line P21 is most at risk of crossing, checked against the source.
+
+    Reading the quoted text to decide anything — which tool, which bill, whether
+    to pass it on — would be the router the brief calls an automatic fail. What
+    the transport is allowed to do is exactly what it already does with
+    ``message.text``: take it and hand it over.
+    """
+    from kirana.telegram.bot import MAX_QUOTE_CHARS, KiranaBot, _quoted_text
+
+    # Both halves: where the field is read off the update, and where it is taken
+    # off the quoted message. The second is where the rule is easiest to break.
+    for owner in (KiranaBot.message, _quoted_text):
+        source = inspect.getsource(owner)
+        code = "\n".join(line for line in source.splitlines()
+                         if not line.lstrip().startswith("#"))
+        # Docstrings talk *about* the text; the code must not touch it.
+        code = code.replace('"""', "\n").split("\n")
+        code = "\n".join(line for line in code if not line.lstrip().startswith(("*", "``")))
+        for banned in ("quoted.lower", "quoted_text.lower", "body.lower", "in body",
+                       "in quoted", "quoted ==", "body ==", "re.", "split(",
+                       "find(", "match("):
+            assert banned not in code, f"{banned} reads the quoted text in {owner}"
+    # And the only thing done to the string is a length cap.
+    assert _quoted_text(type("M", (), {"text": "x" * 5000, "caption": None})()) == \
+        "x" * MAX_QUOTE_CHARS
+
+
+async def test_the_quoted_text_reaches_the_model_as_its_own_element(runtime_factory):
+    """Through the real runtime: fenced, labelled, and never mixed into his words."""
+    seen: list[str] = []
+
+    async def script(turn) -> None:
+        seen.append(turn.prompt)
+        await turn.say("Six Maggi it is.")
+
+    runtime, _ = runtime_factory(script)
+    await runtime.run_turn(chat_id=1, owner_id=7, text="make it 6",
+                           turn_key="tg:1:1", update_id=1,
+                           quoted_text="4 × Maggi 70g — ₹56.00")
+
+    prompt = seen[0]
+    assert "4 × Maggi 70g — ₹56.00" in prompt
+    assert "<replying_to" in prompt and "</replying_to>" in prompt
+    # His words are still the last thing the model reads, and they are still his.
+    assert prompt.rstrip().endswith("make it 6")
+
+
+# ===========================================================================
+# P17 — pre-warming, from the transport's side
+# ===========================================================================
+
+
+async def test_new_fires_a_prewarm_after_it_has_said_its_piece():
+    """Order matters: the notice is the one thing `/new` owes him.
+
+    ``reset_chat`` closes the CLI subprocess, so the post-``/new`` turn — the
+    §6 demo's climax — pays to spawn a new one. The pre-warm is fired, not
+    awaited, and it is fired last so a slow spawn cannot delay the reset notice
+    and a failed one cannot replace it.
+    """
+    runtime = RecordingRuntime()
+    bot, _ = make_bot(TelegramConfig(token="x", owner_ids=frozenset({"7"})), runtime)
+    update = FakeUpdate(1, text="/new")
+    await bot.new(update, FakeContext(FakeBot()))
+
+    assert update.effective_message.replies, "the notice went out"
+    await asyncio.gather(*list(bot._background))
+    assert runtime.prewarmed == [("5", "7")]
+
+
+async def test_a_prewarm_that_hangs_does_not_hold_up_the_reset_notice():
+    class Hanging(RecordingRuntime):
+        async def prewarm(self, chat_id: Any, owner_id: Any) -> bool:
+            await asyncio.sleep(30)
+            return True
+
+    runtime = Hanging()
+    bot, _ = make_bot(TelegramConfig(token="x", owner_ids=frozenset({"7"})), runtime)
+    update = FakeUpdate(1, text="/new")
+    await asyncio.wait_for(bot.new(update, FakeContext(FakeBot())), timeout=2.0)
+
+    assert update.effective_message.replies
+    for task in list(bot._background):
+        task.cancel()
+
+
+async def test_a_stranger_does_not_get_a_prewarm():
+    """It is a subprocess. Nobody unlisted causes one to be spawned."""
+    runtime = RecordingRuntime()
+    bot, _ = make_bot(TelegramConfig(token="x", owner_ids=frozenset({"7"})), runtime)
+    await bot.new(FakeUpdate(1, user_id=999, text="/new"), FakeContext(FakeBot()))
+    assert bot._background == set()
+    assert runtime.prewarmed == []
+
+
+async def test_the_note_never_appears_below_a_reply_that_has_already_landed():
+    """The worst flash there is, and the tick loop can still produce it.
+
+    Text is buffered and released as one send just before ``_Activity`` exits, so
+    there is a window — small, but a live run is forty turns long — in which the
+    ticker crosses the threshold *after* the answer is already on the owner's
+    phone. What he would see is his answer, then "Cutting the bill…" underneath
+    it, then that vanishing again. A progress note is a statement about now; once
+    the turn has spoken there is nothing left to say about it.
+    """
+    from kirana.telegram.bot import _Activity
+
+    fake = FakeBot()
+    config = TelegramConfig(token="x", typing_interval_s=30.0, progress_after_s=0.3)
+    async with _Activity(fake, 5, config) as act:
+        act.note_tool("mcp__kirana__finalize_bill")
+        act.note_spoke()          # the reply has left the process
+        await asyncio.sleep(0.9)  # …and the ticker crosses the threshold after it
+
+    assert fake.messages == [], "a progress note was posted under the answer"
+    assert fake.deletes == []
+
+
+async def test_the_sink_tells_the_activity_when_it_has_spoken():
+    """Wired, not merely available: the sink is the only thing that knows.
+
+    Driven through the transport with a turn that answers fast and then keeps
+    running — a tool call after the last sentence, which is ordinary — so the
+    ticker really does cross the threshold with the answer already on screen.
+    """
+    class SpeaksThenDawdles(RecordingRuntime):
+        async def run_turn(self, **kwargs: Any):
+            result = await super().run_turn(**kwargs)
+            await asyncio.sleep(0.9)
+            return result
+
+    config = TelegramConfig(token="x", owner_ids=frozenset({"7"}),
+                            typing_interval_s=30.0, progress_after_s=0.2)
+    bot, _ = make_bot(config, SpeaksThenDawdles())
+    fake = FakeBot()
+    await bot.message(FakeUpdate(1, text="how much sugar left?"), FakeContext(fake))
+
+    # One bubble: the reply. No note, and therefore no note to delete.
+    assert fake.texts == ["Done."]
+    assert fake.deletes == []

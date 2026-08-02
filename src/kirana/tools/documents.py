@@ -35,6 +35,36 @@ from .schema import integer, obj, string
 __all__ = ["build_analysis_payload", "build_invoice_payload", "half_rate_str"]
 
 
+def _announce(carried: str) -> str:
+    """What to say about a file that is already captioned. Round 3, M2/P20.
+
+    The transport lifts the already-formatted strings out of these envelopes and
+    puts them under the document as its caption (``kirana.agent.artifacts``), so
+    the serial and the total reach the owner **on the file**. Round 2's defect
+    was a file arriving bare; round 3's is the sentence above it saying the same
+    thing again, 1.9 seconds earlier.
+
+    The guidance is a note on the result rather than a line in a playbook on
+    purpose: a playbook is read when the model chooses to read one, and across
+    39 live turns it chose to read none. A tool result is read in the turn it
+    matters, by the model that is about to write the sentence.
+
+    It says what to do, not only what to avoid, because "do not repeat the
+    figures" on its own leaves nothing to say and the last three rounds are a
+    record of what a model does when a turn has nothing left in it.
+    """
+    return (f"The file goes out attached to your reply, captioned with {carried}. "
+            f"Do not repeat those figures in your sentence and do not read out a "
+            f"path — say what the document is for in one short line.")
+
+
+#: The invoice caption is serial, customer and total; the deck's is the period
+#: and the sales figure for it. Named here so the sentence stays true if the
+#: transport's caption order changes — it is the same list, in the same order.
+_INVOICE_NOTE = _announce("the invoice number, who it is made out to and the total")
+_DECK_NOTE = _announce("the period it covers and the total sales in it")
+
+
 def half_rate_str(bp: int) -> str:
     """Half a slab, as a percentage label. ``1200 -> '6%'``, ``25 -> '0.125%'``.
 
@@ -473,6 +503,7 @@ def create_invoice_pdf(ctx: ToolContext, conn: sqlite3.Connection, *,
             "payable": money(row["total_payable_paise"]),
             "customer": _customer_label(row),
             "reused_existing": True,
+            "_note": _INVOICE_NOTE,
         })
 
     payload = build_invoice_payload(ctx, conn, row)
@@ -510,7 +541,8 @@ def create_invoice_pdf(ctx: ToolContext, conn: sqlite3.Connection, *,
                      key=f"invoice_pdf:{row['invoice_no']}")
     return ok(tool, {**record, "invoice_no": row["invoice_no"],
                      "payable": money(row["total_payable_paise"]),
-                     "customer": _customer_label(row)})
+                     "customer": _customer_label(row),
+                     "_note": _INVOICE_NOTE})
 
 
 def _customer_label(row: sqlite3.Row) -> str | None:
@@ -586,6 +618,7 @@ def _accept_rebuild(tool: str, conn: sqlite3.Connection, row: sqlite3.Row,
         "payable": money(row["total_payable_paise"]),
         "customer": _customer_label(row),
         "regenerated": True, "unchanged": True,
+        "_note": _INVOICE_NOTE,
     })
 
 
@@ -645,7 +678,8 @@ def create_analysis_deck(ctx: ToolContext, conn: sqlite3.Connection, *,
     record = _record(conn, "analysis_pptx", out_path, bill_id=None,
                      period=(start, end), key=f"analysis:{start}:{end}")
     return ok(tool, {**record, "period": payload["period"],
-                     "headline": payload["headline"], "insights": payload["insights"]})
+                     "headline": payload["headline"], "insights": payload["insights"],
+                     "_note": _DECK_NOTE})
 
 
 @register(

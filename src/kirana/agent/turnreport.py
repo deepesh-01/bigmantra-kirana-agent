@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .turnlog import READABLE_VERSIONS
+
 __all__ = ["TurnReport", "read_records", "render"]
 
 _WIDTH = 78
@@ -53,7 +55,7 @@ def read_records(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
                 problems.append(f"line {number}: not an object, skipped")
                 continue
             version = record.get("v")
-            if version != 1:
+            if version not in READABLE_VERSIONS:
                 problems.append(f"line {number}: record version {version!r}, skipped")
                 continue
             records.append(record)
@@ -134,6 +136,30 @@ class TurnReport:
                 out.append(min(usable))
         return out
 
+    @staticmethod
+    def _bubbles(record: dict[str, Any]) -> int:
+        """What the turn left on screen: pieces of prose plus files that landed.
+
+        Read off the record where it is there, recomputed where it is not — a
+        version-1 record predates the field, and printing ``0`` for a whole file
+        of them would be a worse lie than the one this field was added to fix.
+        """
+        chat = record.get("chat", {})
+        value = chat.get("bubbles")
+        if isinstance(value, int):
+            return value
+        return int(chat.get("sent", 0) or 0) + sum(
+            1 for artifact in chat.get("artifacts", []) if artifact.get("sent"))
+
+    def _notes(self) -> list[dict[str, Any]]:
+        """The progress note off every turn that ran."""
+        return [r.get("chat", {}).get("progress_note", {}) for r in self.ran]
+
+    @property
+    def legacy(self) -> list[dict[str, Any]]:
+        """Records written before ``outcome.silent`` was corrected. See D253."""
+        return [r for r in self.records if r.get("v") != max(READABLE_VERSIONS)]
+
     def cost_usd(self) -> float:
         """Total spend, summed over **sessions** and not over turns.
 
@@ -182,6 +208,17 @@ class TurnReport:
                    if isinstance(a.get("upload_ms"), int)]
         if uploads:
             lines.append(f"  {'artifact upload'.ljust(34)}{_column(uploads)}")
+        # How long the progress note was actually on screen, on the turns it
+        # appeared. A note that flashes for half a second is worse than no note,
+        # and this is the number that says which one shipped.
+        visible = [n["visible_ms"] for n in self._notes()
+                   if isinstance(n.get("visible_ms"), int)]
+        if visible:
+            lines.append(f"  {'progress note on screen'.ljust(34)}{_column(visible)}")
+            brief = sum(1 for value in visible if value < 2000)
+            if brief:
+                lines.append(f"  {' ':34}{brief} of {len(visible)} under 2 s "
+                             "<- the note flashed")
 
         # -- what the model did ---------------------------------------------
         histogram: Counter[str] = Counter()
@@ -236,13 +273,19 @@ class TurnReport:
                      for a in r.get("chat", {}).get("artifacts", [])]
         uncaptioned = [a for a in artifacts if not a.get("caption")]
         unsent_files = [a for a in artifacts if not a.get("sent")]
-        notes = [r.get("chat", {}).get("progress_note", {}) for r in ran]
+        notes = self._notes()
         shown = [n for n in notes if n.get("shown")]
         left_standing = [n for n in shown if not n.get("deleted")]
+        bubbles = [self._bubbles(r) for r in ran]
         offered = sum((r.get("chat", {}).get("choices") or {}).get("offered", 0)
                       for r in self.records)
         offering_turns = sum(1 for r in self.records
                              if (r.get("chat", {}).get("choices") or {}).get("offered"))
+        # A keyboard on anything but the first piece of the reply means the
+        # question and the buttons that answer it are in different bubbles.
+        split_keyboards = [r for r in self.records
+                           if ((r.get("chat", {}).get("choices") or {})
+                               .get("on_chunk") not in (None, 1))]
         taps = [r for r in self.records if self._is_real_tap(r)]
         repairs: Counter[str] = Counter()
         for record in self.records:
@@ -262,6 +305,9 @@ class TurnReport:
             "WHAT THE OWNER SAW",
             "-" * _WIDTH,
             row("messages delivered", f"{sum(sends)}   ({per_turn:.1f} per turn)"),
+            row("bubbles left on screen",
+                f"{sum(bubbles)}   ({(sum(bubbles) / len(ran)) if ran else 0.0:.1f} "
+                "per turn, files included)"),
             row("turns that ended silent", str(len(silent)),
                 "   <- every one of these is a defect" if silent else ""),
             row("send failures", str(failed)),
@@ -277,6 +323,9 @@ class TurnReport:
             row("choices tapped",
                 f"{len(taps)}   ({len(self.dead_taps)} tapped after it had died)"),
         ]
+        if split_keyboards:
+            lines.append(row("keyboard not on the first chunk", str(len(split_keyboards)),
+                             "   <- the question is in another bubble"))
         if repairs:
             lines.append(row("harness repairs fired",
                              ", ".join(f"{k}×{v}" for k, v in repairs.most_common())))
@@ -319,6 +368,13 @@ class TurnReport:
         if tokens and not tokens["cache_read"]:
             lines.append("cache_read is zero across the whole file — prompt caching is "
                          "not working,\nwhich costs more than anything else here saves.")
+        if self.legacy:
+            lines.append(
+                f"{len(self.legacy)} of these records predate the `silent` correction "
+                "(record v1). In those it\nmeans 'no prose left the sink', which counts "
+                "a dead tap answered with a sentence\nas a defect — and it cannot be "
+                "recomputed here, because the send that proves\notherwise was never "
+                "written down. See kirana.agent.turnlog.RECORD_VERSION.")
         if self.problems:
             lines += ["", "SKIPPED LINES", "-" * _WIDTH,
                       *(f"  {problem}" for problem in self.problems[:20])]

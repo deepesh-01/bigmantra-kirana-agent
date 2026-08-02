@@ -9,6 +9,7 @@ nothing about the resulting behaviour would look wrong until you went looking.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from pathlib import Path
 
@@ -323,3 +324,117 @@ def test_the_bundled_binary_is_preferred_over_path(monkeypatch, tmp_path):
         assert (path, how) == (str(bundled), "bundled in the claude-agent-sdk wheel")
     else:  # pragma: no cover
         assert (path, how) == ("/somewhere/on/path/claude", "PATH")
+
+
+# ---------------------------------------------------------------------------
+# P17 — pre-warming the client `/new` just threw away
+# ---------------------------------------------------------------------------
+
+
+async def test_prewarm_connects_the_client_before_the_owner_types(runtime_factory):
+    """``reset_chat`` closes the CLI subprocess; the next message re-spawns it.
+
+    Measured on this machine, three runs: ``ClaudeSDKClient.connect()`` alone is
+    1.0–2.2 s of subprocess spawn and handshake. That is what a pre-warm can buy
+    back — not the whole of the 21.5 s post-``/new`` turn, most of which is the
+    first query priming context that no connect can do for it.
+    """
+    runtime, _ = runtime_factory(lambda turn: turn.say("Done."))
+    await runtime.run_turn(chat_id=1, owner_id=7, text="hello",
+                           turn_key="tg:1:1", update_id=1)
+    await runtime.reset_chat(1)
+    assert "1" not in runtime._chats
+
+    assert await runtime.prewarm(1, 7) is True
+    chat = runtime._chats["1"]
+    assert chat.conversation.connected is True
+    assert chat.busy is False
+
+
+async def test_a_message_arriving_during_a_prewarm_spawns_one_cli_and_not_two():
+    """The regression P17 could cause, and the reason it needed a test.
+
+    ``/new`` fires the pre-warm and the owner types immediately. Both paths call
+    ``AgentRuntime.chat``, which is behind ``_chats_lock``, so they share one
+    ``ChatRuntime`` and one ``SdkConversation`` — but ``_ensure_client`` is a
+    *second* await, and it used to be a bare ``if self._client is None``. Two
+    coroutines both find it ``None``, both spawn a ``claude`` subprocess, and one
+    of them is orphaned still running. Driven against the real
+    ``SdkConversation`` rather than the scripted double, because the lock being
+    tested is production's.
+    """
+    from kirana.agent.conversation import SdkConversation
+
+    spawns = 0
+
+    class Slow:
+        async def disconnect(self) -> None:
+            return None
+
+    async def spawn(self):
+        nonlocal spawns
+        spawns += 1
+        await asyncio.sleep(0.05)  # a subprocess is not instant
+        return Slow()
+
+    conv = SdkConversation(lambda _resume: None)
+    conv._spawn = spawn.__get__(conv, SdkConversation)
+
+    warm = asyncio.create_task(conv.connect())
+    await asyncio.sleep(0)  # the owner types while the spawn is in flight
+    client = await conv._ensure_client()
+    await warm
+
+    assert spawns == 1
+    assert client is conv._client
+    assert conv.connects == 1
+
+
+async def test_closing_a_conversation_mid_spawn_does_not_leak_the_subprocess():
+    """`/new` twice in a row: the second one closes what the first is connecting."""
+    from kirana.agent.conversation import SdkConversation
+
+    disconnected = []
+
+    class Slow:
+        async def disconnect(self) -> None:
+            disconnected.append(True)
+
+    async def spawn(self):
+        await asyncio.sleep(0.05)
+        return Slow()
+
+    conv = SdkConversation(lambda _resume: None)
+    conv._spawn = spawn.__get__(conv, SdkConversation)
+
+    warm = asyncio.create_task(conv.connect())
+    await asyncio.sleep(0)
+    await conv.close()
+    await warm
+
+    assert disconnected == [True], "the close waited for the spawn and then took it down"
+    assert conv._client is None
+
+
+async def test_a_prewarm_that_cannot_connect_is_swallowed(runtime_factory, caplog):
+    """`/new` has already succeeded by then. A failed pre-warm costs nothing."""
+    runtime, _ = runtime_factory(lambda turn: turn.say("Done."))
+    inner = runtime._conversation_factory
+
+    def factory(chat_id, ctx, resume):
+        conversation = inner(chat_id, ctx, resume)
+
+        async def explode() -> None:
+            raise RuntimeError("no claude binary")
+
+        conversation.connect = explode
+        return conversation
+
+    runtime._conversation_factory = factory
+    assert await runtime.prewarm(1, 7) is False
+    # And the turn that follows it still runs — the failure was not sticky.
+    runtime._conversation_factory = inner
+    await runtime._drop_chat("1")
+    result = await runtime.run_turn(chat_id=1, owner_id=7, text="hello",
+                                    turn_key="tg:1:1", update_id=1)
+    assert result.ok

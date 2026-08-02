@@ -16,6 +16,7 @@ of choosing it.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -206,6 +207,8 @@ class Conversation(Protocol):
     @property
     def session_id(self) -> str | None: ...
 
+    async def connect(self) -> None: ...
+
     async def send(self, text: str, sink: TurnSink,
                    recorder: Any = None) -> TurnOutcome: ...
 
@@ -219,6 +222,15 @@ class SdkConversation:
     so the client is created on the first message and held. If this process
     restarts, the next message reconnects with ``resume=<stored session id>`` and
     the owner's conversation carries on where it left off.
+
+    **Connecting is behind a lock**, and that is not defensive tidiness — it is
+    what makes :meth:`~kirana.agent.runtime.AgentRuntime.prewarm` safe. Since
+    ``/new`` closes the client, the next message pays the spawn again, so the
+    transport fires a background connect the moment it prints the reset notice.
+    If the owner types immediately, two coroutines reach :meth:`_ensure_client`
+    with ``_client`` still ``None``, and without the lock both would spawn a CLI:
+    one gets used, the other is orphaned with its subprocess still running. The
+    lock makes the second one wait for the first and take its client.
     """
 
     def __init__(
@@ -236,14 +248,43 @@ class SdkConversation:
         self._session_id: str | None = resume
         #: See :attr:`kirana.agent.config.AgentConfig.narrate_after_s`.
         self._narrate_after_s = narrate_after_s
+        #: Held across the whole of connect **and** close, so a disconnect can
+        #: never land in the middle of a spawn.
+        self._client_lock = asyncio.Lock()
+        #: How many CLI subprocesses this conversation has spawned. Read by the
+        #: test that drives a pre-warm and a real turn into each other.
+        self.connects = 0
 
     @property
     def session_id(self) -> str | None:
         return self._session_id
 
+    @property
+    def connected(self) -> bool:
+        return self._client is not None
+
+    async def connect(self) -> None:
+        """Spawn the CLI now rather than on the owner's next message.
+
+        Deliberately does **not** send a prompt. A prompt would be a real model
+        call against a session the owner has not spoken into, and its reply would
+        have nowhere to go.
+        """
+        await self._ensure_client()
+
     async def _ensure_client(self) -> Any:
         if self._client is not None:
             return self._client
+        async with self._client_lock:
+            # Re-checked inside the lock: whoever held it may have been another
+            # caller doing exactly this.
+            if self._client is not None:
+                return self._client
+            self.connects += 1
+            self._client = await self._spawn()
+            return self._client
+
+    async def _spawn(self) -> Any:
         from claude_agent_sdk import ClaudeSDKClient
 
         try:
@@ -262,8 +303,6 @@ class SdkConversation:
             self._session_id = None
             client = ClaudeSDKClient(options=self._options_factory(None))
             await client.connect()
-
-        self._client = client
         return client
 
     async def send(self, text: str, sink: TurnSink,
@@ -413,7 +452,12 @@ class SdkConversation:
         return outcome
 
     async def close(self) -> None:
-        client, self._client = self._client, None
+        # The same lock the spawn takes. `/new` closes a chat that a background
+        # pre-warm may still be connecting; without this, the disconnect would
+        # run against `_client is None`, return, and the spawn would then finish
+        # and leave a live CLI subprocess with nothing pointing at it.
+        async with self._client_lock:
+            client, self._client = self._client, None
         if client is None:
             return
         try:

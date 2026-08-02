@@ -15,6 +15,10 @@ in the conversation.
 If the owner asks *why* a number is what it is, `get_stock_ledger` has the
 movements with a running balance.
 
+If the lookup comes back `near_match`, one letter was out. Do not treat it as
+found and do not treat it as missing: say the catalogue name and let him confirm
+it. *"Lifebuoy Total 10 Soap 125g — yehi?"* One word back and it is settled.
+
 `what's running out?` → `get_low_stock`. It gives the shortfall, a suggested
 order rounded up to whole packs, and how much sold in the last 30 days. Lead
 with the worst one.
@@ -69,6 +73,11 @@ and a price attached because he is reading them off the packet.
 **Check `find_products` first.** Most "new" items are already in the catalogue
 under another name, and a duplicate SKU splits the stock in two. If the lookup
 finds it, the owner wanted `receive_stock` or a price change, not a new SKU.
+
+A `near_match` here is the loudest possible warning: the shop very probably
+already carries this under a spelling one letter away. Put the existing name to
+him before you add anything — two SKUs for one product means half the stock is
+invisible to every count and every reorder list from then on.
 
 `add_product` is the only tool that takes a price and a GST slab from outside
 the database. Everything must come from the owner, in the message that asks for

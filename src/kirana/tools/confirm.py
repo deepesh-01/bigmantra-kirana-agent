@@ -115,6 +115,7 @@ class ConfirmKind:
     STOCK_WRITE_OFF = "stock_write_off"
     DAY_CLOSE = "day_close"
     VOID_INVOICE = "void_invoice"
+    DUPLICATE_PRODUCT = "duplicate_product"
 
 
 _ENV_KEY = "KIRANA_CONFIRM_SECRET"

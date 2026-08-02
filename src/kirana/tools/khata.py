@@ -46,7 +46,7 @@ from .common import normalize_name, parse_money_arg
 from .context import ToolContext
 from .envelope import RefusalCode, ToolResult, money, ok, refuse
 from .inventory import _retool
-from .lookup import customer_by_name, find_customer_candidates
+from .lookup import customer_by_name, find_customer_candidates, unknown_customer_refusal
 from .registry import register
 from .schema import integer, obj, string
 
@@ -84,19 +84,17 @@ def _resolve(tool: str, conn: sqlite3.Connection, name: str) -> sqlite3.Row | To
             next_steps=["Read the names and balances back and ask the owner which one.",
                         "Do not pick one."],
         )
+    # Built by `lookup.unknown_customer_refusal` rather than here, so this
+    # refusal and the billing-side one cannot drift: the owner meets one
+    # question, not two dialects of it. It is also where the near-miss names go
+    # — a mistyped letter must reach the page that exists rather than offering
+    # to open a second one for the same man.
+    parts = unknown_customer_refusal(tool, conn, name)
     return refuse(
         tool, RefusalCode.UNKNOWN_CUSTOMER,
         f"There is no khata page for {name!r}. Note this is different from having "
         f"nothing outstanding — there is no page at all.",
-        details={"name_given": name, "did_you_mean": []},
-        next_steps=[
-            "Ask the owner to confirm the name.",
-            ("Opening a khata page is a separate, deliberate step — call create_customer "
-            "only after the owner confirms."),
-        ],
-        # The same closed set as the billing-side refusal, deliberately worded
-        # identically: the owner meets one question here, not two dialects of it.
-        owner_choices=[f"Open a page for {name}", "That's the wrong name"],
+        **parts,
     )
 
 
@@ -411,6 +409,83 @@ def record_khata_payment(ctx: ToolContext, conn: sqlite3.Connection, *,
         "balance_now": money(after),
         "settled_in_full": after <= 0,
         "advance_held": money(-after) if after < 0 else None,
+    })
+
+
+@register(
+    "set_credit_limit",
+    skill="khata",
+    mutating=True,
+    rules=("a limit is a number the owner states; the shop never invents or assumes one",
+           "clearing a limit is explicit, and NULL means no ceiling rather than zero",
+           "a limit below what is already owed is refused with both figures"),
+    description=(
+        "Set or clear the credit ceiling on a khata page — 'Ramesh ka limit 5000 kar do'. "
+        "A page with no limit has no ceiling: credit sales go through and the shop is "
+        "told the balance, nothing more. Only the owner decides the number; never "
+        "suggest one and never set one because a balance looks high. Pass 0 to remove a "
+        "limit, which is not the same as setting it to zero."
+    ),
+    schema=obj(
+        {
+            "customer_name": string("Whose page. Must already exist."),
+            "limit_rupees": string("The ceiling the owner stated, in rupees. 0 removes "
+                                   "the limit entirely."),
+        },
+        required=["customer_name", "limit_rupees"],
+    ),
+)
+def set_credit_limit(ctx: ToolContext, conn: sqlite3.Connection, *,
+                     customer_name: str, limit_rupees: Any) -> ToolResult:
+    """The missing half of the credit-limit design (D268).
+
+    ``create_customer`` accepted a limit and nothing else could change one, so
+    every page opened without a number kept "no ceiling" permanently — and every
+    page in the shop is opened mid-sale, when nobody is thinking about limits.
+    A guard the owner cannot reach is not a guard he has declined; it is one he
+    was never offered.
+    """
+    tool = "set_credit_limit"
+    customer = _resolve(tool, conn, customer_name)
+    if isinstance(customer, ToolResult):
+        return customer
+    limit = parse_money_arg(limit_rupees, "limit_rupees")
+    if isinstance(limit, ToolResult):
+        return _retool(limit, tool)
+    if limit < 0:
+        return refuse(tool, RefusalCode.BAD_AMOUNT,
+                      "A credit limit cannot be negative.",
+                      details={"given": limit_rupees},
+                      next_steps=[("Ask the owner for the ceiling in rupees, or 0 "
+                                   "to take the limit off.")])
+    before = customer["credit_limit_paise"]
+    balance = _balance(conn, customer["id"])
+    if limit and balance > limit:
+        # Setting a ceiling underneath an existing balance would mean the page is
+        # over its limit the moment it is set, and every later sale would ask the
+        # owner to confirm something he has no way to fix except by collecting.
+        # Refused with both figures so he can pick a number that means something.
+        return refuse(
+            tool, RefusalCode.BAD_AMOUNT,
+            f"{customer['name']} already owes {format_paise(balance)}, which is more "
+            f"than a limit of {format_paise(limit)}.",
+            details={"customer": customer["name"], "balance": money(balance),
+                     "limit": money(limit)},
+            next_steps=[("Tell the owner the current balance and ask for a ceiling "
+                        "above it, or whether he wants the balance settled first.")],
+        )
+    conn.execute("UPDATE customers SET credit_limit_paise=? WHERE id=?",
+                 (limit or None, customer["id"]))
+    return ok(tool, {
+        "customer": customer["name"],
+        "credit_limit": money(limit) if limit else None,
+        "previous_limit": money(before) if before else None,
+        "balance": money(balance),
+        "headroom": money(limit - balance) if limit else None,
+        "_note": (f"{customer['name']} now has no limit: credit sales go through and "
+                  f"you are told the balance." if not limit else
+                  f"Above {format_paise(limit)} a credit sale is refused until you "
+                  f"confirm it. It is a checkpoint, not a wall."),
     })
 
 

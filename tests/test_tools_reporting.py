@@ -438,3 +438,105 @@ class TestDocuments:
             artifacts.render_invoice_pdf).parameters) == ["invoice", "out_path"]
         assert list(inspect.signature(
             artifacts.render_analysis_pptx).parameters) == ["analysis", "out_path"]
+
+
+# ===========================================================================
+# round-3 live findings: L2, L3, M2/P20
+# ===========================================================================
+
+
+class TestARefusalLeavesNothingToOffer:
+    def test_the_closed_day_refusal_forbids_offering_to_do_it_now(self, agent, sku):
+        """L3. The live sentence was *"Kal jab din khulega, tabhi finalize hoga.
+        Abhi karoon?"* — only tomorrow, then shall I do it now.
+
+        The model did not invent that offer out of nothing: the refusal told it
+        the day was closed and stopped, and a turn that ends without an offer
+        reads abrupt, so it manufactured one. A refusal that closes a door has
+        to say what is *left*, or the sentence after it will make something up.
+        """
+        code = sku("maggi")
+        sell(agent, code, "6", "cash", "tg:7:300")
+        agent.turn("tg:7:301")
+        agent.handshake("close_day")
+        agent.turn("tg:7:302")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill_id),
+                 lines=[{"sku_code": code, "quantity": "1"}])
+        agent.turn("tg:7:303")
+        r = agent.refusal("finalize_bill", bill_id=str(bill_id),
+                          payments=[{"mode": "cash"}])
+        assert r["code"] == "DAY_CLOSED"
+        steps = " ".join(r["next_steps"]).lower()
+        assert "do not offer" in steps
+        assert "draft" in steps, "say what survives, not only what is refused"
+
+    def test_a_closed_day_is_not_a_button(self, agent, sku):
+        """Nothing here may acquire a keyboard: there is no choice to make."""
+        code = sku("maggi")
+        sell(agent, code, "6", "cash", "tg:7:310")
+        agent.turn("tg:7:311")
+        agent.handshake("close_day")
+        agent.turn("tg:7:312")
+        bill_id = agent.ok("open_bill")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill_id),
+                 lines=[{"sku_code": code, "quantity": "1"}])
+        agent.turn("tg:7:313")
+        r = agent.refusal("finalize_bill", bill_id=str(bill_id),
+                          payments=[{"mode": "cash"}])
+        assert "owner_choices" not in r
+
+
+class TestTheLanguageSettingIsAnInstruction:
+    def test_it_reads_as_something_to_do_not_something_that_happens(self, agent):
+        """L2. The read-back said *"Replies English mein aate hain."* — in Hinglish.
+
+        The sentence was a description of behaviour, so there was nothing in it
+        to obey; the model transcribed it and went on writing in the language the
+        owner had used. Every other setting reads as a standing instruction
+        ("payments are taken as UPI unless you say otherwise"), and this is the
+        one that did not.
+        """
+        says = {p["key"]: p["says"]
+                for p in agent.ok("get_preferences")["preferences"]}
+        assert says["language"].startswith("Reply in English")
+        assert "you" in says["language"], "it is his setting, said to him"
+
+    def test_switching_it_changes_the_instruction(self, agent):
+        agent.ok("set_preference", key="language", value="hinglish")
+        says = {p["key"]: p["says"]
+                for p in agent.ok("get_preferences")["preferences"]}
+        assert says["language"].startswith("Reply in Hinglish")
+
+
+class TestADocumentAnnouncesItselfOnce:
+    def test_the_invoice_result_says_the_figures_already_travel_with_the_file(
+            self, agent, sku):
+        """M2/P20. The caption carries the serial and the total, so a sentence
+        that repeats them is the same fact twice, 1.9 s apart."""
+        data = sell(agent, sku("maggi"), "6", "cash", "tg:7:320")
+        agent.turn("tg:7:321")
+        out = agent.ok("create_invoice_pdf", bill_id=str(data["bill_id"]))
+        note = out["_note"].lower()
+        assert "caption" in note
+        assert "repeat" in note
+
+    def test_the_deck_result_says_it_too(self, agent, sku):
+        sell(agent, sku("maggi"), "6", "upi", "tg:7:330")
+        agent.turn("tg:7:331")
+        out = agent.ok("create_analysis_deck")
+        assert "repeat" in out["_note"].lower()
+
+    def test_the_note_never_reaches_the_caption(self, agent, sku):
+        """The transport lifts sibling keys off this envelope into the caption.
+
+        A guidance string is for the model and must not become a line under a
+        document in the shop's chat.
+        """
+        from kirana.agent.artifacts import artifact_records, caption
+
+        data = sell(agent, sku("maggi"), "6", "cash", "tg:7:340")
+        agent.turn("tg:7:341")
+        out = agent.ok("create_invoice_pdf", bill_id=str(data["bill_id"]))
+        record = artifact_records({"ok": True, "data": out})[0]
+        assert "repeat" not in (caption(record) or "").lower()

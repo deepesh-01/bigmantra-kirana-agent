@@ -47,7 +47,7 @@ from .common import (
 from .context import ToolContext
 from .envelope import RefusalCode, ToolResult, money, ok, refuse
 from .inventory import _retool, _unknown_sku
-from .lookup import customer_by_name, find_customer_candidates, product_by_sku
+from .lookup import customer_by_name, product_by_sku, unknown_customer_refusal
 from .registry import register
 from .schema import arr, obj, string
 
@@ -927,11 +927,34 @@ def finalize_bill(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
     if low_after and prefs.get("low_stock_alert", "1") == "1":
         data["low_stock_after_sale"] = low_after
     if customer is not None:
+        balance_now = conn.execute(
+            "SELECT balance_paise FROM v_khata_balance WHERE customer_id=?",
+            (customer["id"],)).fetchone()["balance_paise"]
+        # NULL `credit_limit_paise` means the owner has not set a ceiling, and
+        # that is allowed to mean *no ceiling* — see D268. A shop where every
+        # unlimited page silently refuses is a shop that cannot give credit
+        # until it has typed a number for everyone in the book, and a threshold
+        # invented here would be a business rule nobody agreed to.
+        #
+        # What was missing was not a guard but a fact: a ₹6,298 credit sale
+        # reported the new balance and said nothing about the ceiling that had
+        # not been checked, because there was nothing in the result to say it
+        # with. Both figures are here now, and `set_credit_limit` is named so a
+        # reply can offer the thing that would change it.
+        limit = customer["credit_limit_paise"]
         data["khata"] = {
             "customer": customer["name"],
-            "balance_now": money(conn.execute(
-                "SELECT balance_paise FROM v_khata_balance WHERE customer_id=?",
-                (customer["id"],)).fetchone()["balance_paise"]),
+            "balance_now": money(balance_now),
+            "credit_limit": money(limit) if limit else None,
+            "headroom": money(limit - balance_now) if limit else None,
+            "_note": (
+                f"{customer['name']} has no credit limit set, so nothing capped this "
+                f"sale — the balance is the whole of it. Mention the balance; only "
+                f"raise a limit if he asks, and it is set_credit_limit that sets one."
+                if not limit else
+                f"{format_paise(limit - balance_now)} of credit left against a limit "
+                f"of {format_paise(limit)}."
+            ),
         }
     return ok(tool, data)
 
@@ -1236,25 +1259,20 @@ def void_bill(ctx: ToolContext, conn: sqlite3.Connection, *, bill_id: Any,
 
 def _unknown_customer(tool: str, conn: sqlite3.Connection, name: str,
                       khata_amount: int | None = None) -> ToolResult:
-    near = find_customer_candidates(conn, name)
+    # One builder for both sides — see `lookup.unknown_customer_refusal`. The
+    # sentence stays here because this one has a sale in flight; the candidate
+    # list, the next steps and the closed set do not differ between the two and
+    # so are not written twice.
+    #
+    # Opening a page is additive and reversible in the only sense that matters:
+    # no money moves and no stock moves. The decline is not "No" — it carries
+    # the other half of the fact, which is that the *name* was wrong, and that
+    # is what the model needs to hear to ask again.
+    parts = unknown_customer_refusal(
+        tool, conn, name,
+        khata_amount_display=money(khata_amount) if khata_amount else None)
     return refuse(
         tool, RefusalCode.UNKNOWN_CUSTOMER,
         f"There is no khata page for {name!r}.",
-        details={
-            "name_given": name,
-            "khata_amount": money(khata_amount) if khata_amount else None,
-            "did_you_mean": [{"name": c["name"], "balance": money(c["balance_paise"])}
-                             for c in near[:5]],
-        },
-        next_steps=[
-            "If one of the near matches is the person, use that exact name.",
-            ("Otherwise ask the owner to confirm the name and open a new khata page "
-            "with create_customer — opening a page is a deliberate act, not a "
-            "side-effect of a sale."),
-        ],
-        # Opening a page is additive and reversible in the only sense that
-        # matters: no money moves and no stock moves. The decline is not "No" —
-        # it carries the other half of the fact, which is that the *name* was
-        # wrong, and that is what the model needs to hear to ask again.
-        owner_choices=[f"Open a page for {name}", "That's the wrong name"],
+        **parts,
     )

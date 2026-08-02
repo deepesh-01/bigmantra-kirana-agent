@@ -486,8 +486,21 @@ SEED_PREFS: tuple[tuple[str, str, str, str], ...] = (
     ("invoice_series", "INV", "string", "Prefix of the per-FY invoice serial."),
     ("default_payment_mode", "upi", "string",
      "Assumed tender when the owner does not say. 'always assume UPI unless I say cash'."),
-    ("default_brand_atta", "AASH-ATTA-5KG", "sku",
-     "Which product 'atta' means when unqualified. Set by 'default atta = Aashirvaad 5kg'."),
+    # NO `default_brand_atta` here, and that absence is deliberate (D263).
+    #
+    # Seeding it made a fresh shop answer "add atta" with *"using your default —
+    # Aashirvaad 5 kg"*, which is the one question the brief explicitly wants
+    # asked: two attas, different pack, different price, different GST slab (0%
+    # loose vs 5% packaged). Shipping the answer to the worked example removes
+    # the example. It also hid the memory feature it was meant to show, because
+    # a default that was always there demonstrates nothing — the owner never saw
+    # it being set, and `/new` cannot be shown failing to clear it.
+    #
+    # So the shop starts with no brand default and earns one: "default atta =
+    # Aashirvaad 5kg" writes the row, and from the next message on — and after
+    # `/new`, and after a restart — the lookup comes back `default_applies`
+    # instead of `ambiguous`. Both behaviours are now reachable in one sitting,
+    # in the order that shows what changed.
     # No `round_off_invoice_total`: `bills` has CHECK (total_payable_paise % 100 = 0),
     # so a non-rounded invoice total is unrepresentable and the key could never do
     # anything. A setting that silently does nothing teaches the owner not to trust

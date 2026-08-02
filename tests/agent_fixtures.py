@@ -21,6 +21,7 @@ The live path is covered separately, opt-in, by ``test_agent_live.py``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -116,10 +117,27 @@ class ScriptedConversation:
         type(self)._counter += 1
         self._session_id = resume or f"scripted-session-{type(self)._counter}"
         self.closed = False
+        #: Stands in for the CLI subprocess. ``connects`` counts spawns, which is
+        #: what the pre-warm race test asserts is one and not two.
+        self.connected = False
+        self.connects = 0
 
     @property
     def session_id(self) -> str | None:
         return self._session_id
+
+    async def connect(self) -> None:
+        """As ``SdkConversation.connect``: idempotent, and a real await.
+
+        The ``sleep(0)`` is the point of the double — it yields, so a turn that
+        arrives during a pre-warm really does interleave with it rather than
+        being serialised by the test's own single-threaded luck.
+        """
+        if self.connected:
+            return
+        self.connects += 1
+        await asyncio.sleep(0)
+        self.connected = True
 
     async def send(self, text: str, sink: TurnSink, recorder: Any = None) -> TurnOutcome:
         self.recorder.prompts.append(text)

@@ -95,6 +95,11 @@ class RefusalCode(StrEnum):
 
     # --- catalogue ----------------------------------------------------------
     DUPLICATE_PRODUCT = "DUPLICATE_PRODUCT"
+    #: A *possible* duplicate: the proposed name is one or two letters from
+    #: something already on the shelf. Not the same refusal as the exact one
+    #: above, because the answer is different — that one is "you already have
+    #: this", this one is a question only the owner can settle.
+    POSSIBLE_DUPLICATE = "POSSIBLE_DUPLICATE"
     DUPLICATE_CUSTOMER = "DUPLICATE_CUSTOMER"
     HSN_REQUIRED = "HSN_REQUIRED"
     NOT_A_GST_SLAB = "NOT_A_GST_SLAB"

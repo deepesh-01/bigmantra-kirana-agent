@@ -39,7 +39,7 @@ from .common import (
 )
 from .context import ToolContext
 from .envelope import RefusalCode, ToolResult, money, ok, refuse
-from .lookup import candidate_block, product_by_sku
+from .lookup import candidate_block, find_product_candidates, product_by_sku
 from .registry import register
 from .schema import arr, boolean, integer, obj, string
 
@@ -60,10 +60,14 @@ __all__: list[str] = []
         "Resolve what the owner said into real catalogue SKUs, with live price, GST "
         "slab, HSN and stock for each. This is the ONLY way to turn words like 'atta' "
         "or 'sugar' into something you can bill, receive or quote — every other tool "
-        "takes a sku_code. Pass all the items of an order in one call. If a query "
-        "matches more than one SKU the result is 'ambiguous' and lists every "
-        "candidate: ask the owner which one, do not choose. Never state a price, slab "
-        "or quantity that did not come from this tool."
+        "takes a sku_code. Pass all the items of an order in one call. Every result "
+        "says how it resolved: 'unique' is settled; 'ambiguous' lists every candidate "
+        "and you must ask which, never choose; 'default_applies' means his own "
+        "standing default already settled it, so use it and say which one you used "
+        "rather than asking again; 'near_match' means nothing matched exactly and "
+        "these are the nearest spellings, so read the full catalogue name back and "
+        "get a yes before billing it; 'none' means it is not in the catalogue. Never "
+        "state a price, slab or quantity that did not come from this tool."
     ),
     schema=obj(
         {
@@ -95,6 +99,11 @@ def find_products(ctx: ToolContext, conn: sqlite3.Connection, *,
         "results": blocks,
         "ambiguous_count": sum(1 for b in blocks if b["resolution"] == "ambiguous"),
         "unmatched": [b["query"] for b in blocks if b["resolution"] == "none"],
+        # Spelled close enough to reach a real row, not close enough to act on.
+        # Separate from `unmatched` because the answer is different: an unmatched
+        # word needs a new question, a near miss needs a yes.
+        "needs_confirmation": [b["query"] for b in blocks
+                               if b["resolution"] == "near_match"],
     })
 
 
@@ -687,6 +696,10 @@ ADD_PRODUCT_MUST_HAVE: tuple[str, ...] = (
             "reorder_level": string("Reorder trigger, in the same units as the stock."),
             "aliases": arr("Other names the owner might use for it.",
                            string("an alias")),
+            "confirm_token": string(
+                "Only when re-sending after a POSSIBLE_DUPLICATE refusal, using the "
+                "token that refusal returned, and only after the owner has said it is "
+                "genuinely a different product."),
         },
         required=["name", "gst_rate_percent", "mrp_rupees", "cost_rupees"],
     ),
@@ -698,7 +711,8 @@ def add_product(ctx: ToolContext, conn: sqlite3.Connection, *, name: str,
                 brand: str | None = None, category: str | None = None,
                 sell_price_rupees: Any = None, opening_quantity: str | None = None,
                 reorder_level: str | None = None,
-                aliases: list[str] | None = None) -> ToolResult:
+                aliases: list[str] | None = None,
+                confirm_token: str | None = None) -> ToolResult:
     tool = "add_product"
 
     existing = conn.execute(
@@ -712,6 +726,51 @@ def add_product(ctx: ToolContext, conn: sqlite3.Connection, *, name: str,
             next_steps=[("Ask whether the owner meant to receive stock against it "
                         "(receive_stock) or change its price.")],
         )
+
+    # The exact check above catches "Amul Butter 100g" typed twice. It does not
+    # catch "Lifeboy Total 10 Soap 125g" beside "Lifebuoy Total 10 Soap 125g",
+    # and that is the case the live run walked straight into: a lookup missed by
+    # one letter, and the reply offered to add the item as new. Say yes and the
+    # shop has two SKUs for one product for good — every count, every reorder
+    # figure and every margin split across two rows, with nothing on screen
+    # looking wrong.
+    #
+    # A refusal would be wrong: `Sona Masoori` and `Sona Masuri` really can both
+    # exist, and it is not this code's business which. So it is the same
+    # handshake as every other irreversible act — put the existing name to him,
+    # end the turn, and add it if he says it is a different product. The pack
+    # size protects the common false alarm by itself: a digit-bearing word never
+    # fuzzes, so "Amul Butter 500g" beside "Amul Butter 100g" is never
+    # challenged.
+    near, kind = find_product_candidates(conn, name, include_inactive=True)
+    if kind == "near" and near:
+        payload = {"normalized_name": normalize_name(name),
+                   "near": sorted(r["sku_code"] for r in near)}
+        valid, why = confirm.verify(confirm_token, confirm.ConfirmKind.DUPLICATE_PRODUCT,
+                                    payload, conn=conn, turn_key=ctx.turn_key)
+        if not valid:
+            first = near[0]
+            return refuse(
+                tool, RefusalCode.POSSIBLE_DUPLICATE,
+                f"{first['name']} is already in the catalogue, and {name!r} is a "
+                f"letter or two away from it.",
+                details={
+                    "proposed_name": name,
+                    "possible_duplicates": [product_card(r) for r in near],
+                    "confirm_token": confirm.issue(
+                        confirm.ConfirmKind.DUPLICATE_PRODUCT, payload, conn=conn,
+                        turn_key=ctx.turn_key, actor=ctx.actor),
+                    "token_check": why,
+                },
+                next_steps=[
+                    ("Put the existing name to the owner and ask whether this is the "
+                     "same product. End your turn there."),
+                    ("If he says it is genuinely a different product, call again with "
+                     "confirm_token. If it is the same one, he probably wants "
+                     "receive_stock against the existing SKU."),
+                ],
+                owner_choices=[f"It's {first['name']}", "It's a different product"],
+            )
 
     bp = parse_slab_arg(gst_rate_percent)
     if isinstance(bp, ToolResult):

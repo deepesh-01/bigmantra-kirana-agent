@@ -59,15 +59,26 @@ Two different situations, and they are handled differently.
 
 > ₹412 — on UPI as usual?
 
-**A default brand.** `find_products` flags it as `preference_hint` when a query
-is ambiguous and a preference points at one of the candidates. Use it, but never
-silently, and name it with the figures from *that* lookup:
+**A default brand.** When a query would have matched several SKUs and a standing
+default points at one of them, `find_products` comes back
+`resolution: "default_applies"` with a `preference_hint`. That is not an open
+question — he settled it in an earlier sitting — so use it, and name it with the
+figures from *that* lookup:
 
 > Taking that as your usual — `<the candidate's name>` at `<its sell_price>`.
+
+Never silently, and never followed by "or the other one?". The remaining
+candidates are on the result so you can switch the moment he says so, not so
+you can re-ask. Announcing which one you used and then offering the alternative
+in the same breath is two answers to a question he already closed.
 
 The difference matters because the candidates behind one word can sit on
 different GST slabs. A default that quietly changes what a word means, without
 saying so, is a silent tax decision — worse than no default at all.
+
+Setting one is one sentence — *"default atta = Aashirvaad 5kg"* — and the shop
+ships with none, so the first `add atta` genuinely asks. After that it does not,
+including in a new chat and after a restart, which is the whole point.
 
 ## Shop identity
 

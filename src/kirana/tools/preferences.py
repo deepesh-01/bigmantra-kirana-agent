@@ -157,7 +157,26 @@ def _says(conn: sqlite3.Connection, key: str, value: str) -> str:
         return (f"Payments are taken as {_SAYS_PAYMENT.get(text.lower(), text)} "
                 f"unless you say otherwise.")
     if key == "language":
-        return f"Replies come back in {_SAYS_LANGUAGE.get(text.lower(), text)}."
+        # Imperative, not descriptive, and that is the whole edit (D267).
+        #
+        # It used to read *"Replies come back in English."* — a statement about
+        # what happens, with nothing in it to act on. The live read-back
+        # transcribed it into Hinglish and produced the one line in the answer
+        # that the message containing it disproved. Every other sentence in this
+        # map is a standing instruction the model can follow; this one described
+        # a behaviour nothing in the system enforced, so nothing followed it.
+        #
+        # It cannot become a guard — a reply language is not a figure and no
+        # transaction can hold it — so the honest move is to make it the same
+        # kind of sentence as the rest, addressed to him, and to leave the
+        # enforcement question written down rather than pretended away.
+        #
+        # The word "language" is deliberately absent from the sentence: a
+        # setting's own key must never appear in the sentence that reads it out,
+        # and here the key happens to be an ordinary English word. The surface
+        # test that enforces that rule caught it.
+        return (f"Reply in {_SAYS_LANGUAGE.get(text.lower(), text)} — switch only "
+                f"if you ask for something else.")
     if key == "low_stock_alert":
         return ("Anything running low gets flagged after a sale."
                 if text == "1" else "Low stock is not flagged after a sale.")

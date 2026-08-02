@@ -46,7 +46,12 @@ def _stock_more_than_one_page(ctx) -> None:
 
 class TestFindProducts:
     def test_atta_comes_back_ambiguous_with_both_candidates(self, agent):
-        """The brief's worked example. The tool must NOT pick one."""
+        """The brief's worked example. The tool must NOT pick one.
+
+        Run against a **freshly seeded shop**, which is the point: the seed
+        deliberately ships no ``default_brand_atta``, because a shop that already
+        knows the answer never asks the question the brief asks for (D263).
+        """
         data = agent.ok("find_products", queries=["atta"])
         block = data["results"][0]
         assert block["resolution"] == "ambiguous"
@@ -57,10 +62,25 @@ class TestFindProducts:
         assert slabs == {"AASH-ATTA-5KG": "5%", "LOOSE-ATTA": "0%"}
         assert data["ambiguous_count"] == 1
 
-    def test_a_preference_flags_a_candidate_but_does_not_resolve_it(self, agent):
+    def test_a_preference_settles_a_lookup_without_collapsing_the_list(self, agent):
+        """A default decides *which*; it never deletes the alternative.
+
+        Round 3 changed the first half of this (D262). The result used to stay
+        ``ambiguous`` with a hint attached, which was honest about the catalogue
+        and wrong about the conversation: the owner had already answered this
+        question, once, in a previous session, and the transport — which reads
+        the *structure* of the result, not the reply — went on rendering the two
+        products as a choice under a sentence that had just named the one being
+        used. Tapping the second silently reversed it.
+
+        The second half is unchanged and is the part that must never move: both
+        candidates are still on the result, so "no, the loose one" costs nothing.
+        """
         agent.ok("set_preference", key="default_brand_atta", value="LOOSE-ATTA")
         block = agent.ok("find_products", queries=["atta"])["results"][0]
-        assert block["resolution"] == "ambiguous", "a preference must not collapse the list"
+        assert block["resolution"] == "default_applies"
+        assert {c["sku_code"] for c in block["candidates"]} == {
+            "AASH-ATTA-5KG", "LOOSE-ATTA"}, "a preference must not collapse the list"
         assert block["preference_hint"]["sku_code"] == "LOOSE-ATTA"
         assert "default" in block["preference_hint"]["why"]
 

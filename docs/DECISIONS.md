@@ -4227,3 +4227,398 @@ deliberate non-fix. `1034` deterministic tests, `ruff check src/` clean, evals u
   A *deliberate* replay is unaffected, because that path passes the key in explicitly.
 - **Scope.** Console only. Telegram keys are `tg:<chat_id>:<update_id>` and were never affected —
   which is why three live rounds never saw it.
+
+---
+
+## Round 3 of the live Telegram review (`session-logs/UX_FINDINGS_R3_2026-08-02.md`)
+
+The first round measured inside the process rather than off Telegram Web, so for the first time the
+instrument disagreed with the eyes and could be checked. Two of the decisions below are corrections
+to the instrument itself; one is a correction to a number the report proposed.
+
+### D246. `progress_after_s` 5 s → 11 s, re-derived rather than taken from the report
+
+- **Context.** The note flashed. Configured for 5 s, it landed at a measured p50 of 6.64 s, and on 9
+  of the 21 turns it appeared it was on screen under 2 s — 7 of those under 1 s, minimum 0.5 s.
+- **The report proposed 9,** with a table costed **with the +1.64 s clock drift still applied** —
+  i.e. describing a note that fires at 10.6 s. D247 removes that drift.
+- **Decision: 11.** Re-derived from `data/turns-r3.jsonl`'s own 37 first-send times with the clock
+  fixed, so the note fires when it is asked to:
+
+  | threshold | fires | median on screen | under 2 s | shortest |
+  |---|---|---|---|---|
+  | 5 s | 31/37 | 2.8 s | 10 | 0.5 s |
+  | 9 s | 11/37 | 6.0 s | 4 | 0.5 s |
+  | 10 s | 8/37 | 7.8 s | 2 | 0.5 s |
+  | **11 s** | **7/37** | **8.7 s** | **1** | **0.6 s** |
+  | 12 s | 6/37 | 7.9 s | 0 | 3.0 s |
+
+  11 reproduces the behaviour the report recommended (7 of 37, 8.7 s median). Setting 9 would land on
+  the row it rejected. The arithmetic was cross-checked by re-applying the drift and reproducing the
+  report's own table to within one turn, so the difference is the drift and nothing else.
+- **Not 12,** even though it is the only row with no sub-2-second appearance: the sub-2-second minimum
+  is a sampling artefact of a fixed threshold — some turn always lands just past it — and 12 was the
+  value D129 rejected for firing on almost nothing.
+- **Cost, stated.** A turn landing at 10 s now shows nothing but the typing indicator. That indicator
+  has not lapsed once across three live rounds and 75+ turns.
+- **Also.** `KIRANA_PROGRESS_AFTER_S` is read with `float()` now, not `int()`. It was a threshold in
+  seconds parsed as an integer, so `10.5` in a `.env` silently fell back to the default.
+
+### D247. The activity loop reads a wall clock, and stops promising after the turn has spoken
+
+- **Context.** `_Activity._run` did `elapsed += tick` per iteration and never read a clock. Every
+  awaited `send_chat_action`, and the note's own send, is time the counter did not count. Measured
+  drift **+1.64 s** at the 5 s default; it scales with the threshold, so it could not be absorbed by
+  choosing a smaller number.
+- **Decision.** `time.monotonic() - started`, compared every iteration. The typing indicator is
+  stamped from the same clock, after its await returns, which makes it fire slightly *more* often in
+  wall-clock terms than the counter did — the safe direction, since Telegram's decay is ~5 s.
+- **And a second shape of the same defect.** Text is buffered and released as one send just before
+  `_Activity` exits, and a turn can keep working after its last sentence, so the ticker could post the
+  note **under an answer already on screen**. `TelegramSink` now calls `activity.note_spoke()` after a
+  successful send and a note that has not yet appeared never does. A note already up is left alone
+  and deleted on exit as usual — yanking it early is a second edit for no gain.
+- **Rejected: a minimum visible time.** Holding the reply until the note had been up for a second
+  would trade a cosmetic defect for real latency, on the owner's side of the wait.
+
+### D248. `chat.progress_note.visible_ms`, because the round computed it by hand 21 times
+
+- **Context.** The report's own words: one field, and the blocking defect "would have been a line in
+  the scorecard rather than an afternoon". `first_send − progress` was reconstructed per turn.
+- **Decision.** `_Activity` records the moment the note's first send *returned* and the moment its
+  delete *returned*, and reports the difference. The report prints it as a latency row with a count
+  of appearances under 2 s.
+- **Measured to the delete, not to the reply.** The note is still a bubble until Telegram takes it
+  away. A note the API refused to delete has no end and reports `null` rather than a flattering
+  number — it is counted by `progress note left standing` instead.
+
+### D249. `chat.bubbles`, and which message the keyboard landed on
+
+- **`bubbles`** = pieces of prose Telegram took, plus files that landed. "One thought, two bubbles"
+  (F7) was counted off a screenshot in all three rounds and the record never stated it. The report
+  falls back to `sent + files` for version-1 records rather than printing 0 for a whole file.
+- **`choices.message_id` and `choices.on_chunk`.** `_offer_choices` attaches the keyboard to
+  `sink.last_message_id` — the *last* chunk of a reply — while the question is in the first. It has
+  never happened (longest reply 2,809 chars against a 3,900 limit) and there was no way to say so
+  from the file. `on_chunk > 1` is the defect happening; the report prints a flagged row for it.
+
+### D250. `/new` un-draws the keyboards it forgets
+
+- **Context.** `forget_chat` drops the tokens, so a tap after `/new` is refused politely. But
+  Telegram's rendering is not in this process: a live-looking button sat directly above a rule saying
+  everything above it was forgotten.
+- **Decision.** `forget_chat` returns the message ids the dropped tokens were drawn on — ids only,
+  deduplicated, oldest first — and `new()` edits each one's markup away. The registry still makes no
+  network call; that stays in the transport.
+- **Best effort.** A message Telegram will not let us edit leaves a dead button, which is exactly the
+  state it was in before, and `/new` still says its piece.
+
+### D251. The reply-quote is carried by the transport and framed by the runtime
+
+- **Context.** `KiranaBot.message` read `message.text or message.caption` and nothing else, so the
+  brief's own `drop the butter, make it 6 Maggi` gesture — attaching it to the bill message on a
+  phone — was invisible to the model for three live rounds.
+- **The line, stated plainly.** The transport **carries** the quoted text and never **reads** it. No
+  branching on content, no matching against a bill or a product, no decision taken from it. The only
+  operation performed on the string is `[:MAX_QUOTE_CHARS]`, which is a length cap and not a reading.
+  A source-inspection test asserts `KiranaBot.message` contains no comparison, split or regex over it,
+  alongside the existing module-wide router check.
+- **Framed in `AgentRuntime._compose`,** beside the preference block, because prompt composition is
+  one job in one place and the transport's job is transport.
+- **Its own element, `<replying_to>`,** not `<store_context>`: a quoted bill is a copy of something
+  the bot said, possibly several turns and one mutation ago, and putting it under `source="database"`
+  would launder it exactly as D-M2 laundered agent notes. The caveat says what the *gesture* means and
+  nothing about what to do about it — "amend the draft it refers to" would be a business rule in the
+  prompt wearing a transport hat.
+- **Absent when there is no quote,** so the composed prompt is byte-identical on the turns without
+  one, which is almost all of them. That is a prompt-cache decision as much as a cleanliness one.
+- **Cap: 600 characters.** About eight lines of a bill on a phone. Uncapped, replying to the model's
+  own longest output would put it straight back into context.
+
+### D252. `/new` pre-warms the client it just closed — and the connect is behind a lock
+
+- **Context.** `reset_chat` closes the chat runtime, so the next message re-spawns the CLI. The third
+  round measured the post-`/new` turn at **21.5 s with 29 ms of tool time**, and it is the §6
+  recording's climax.
+- **Decision.** `new()` fires `AgentRuntime.prewarm` as a background task, **after** the notice has
+  gone out and awaited by nothing.
+- **What it actually buys, measured.** `ClaudeSDKClient.connect()` alone: **2.17 s cold, 1.04 s and
+  1.04 s warm**, three runs, no query sent. Not the 11.4 s the round attributed to the first turn —
+  that was `cache_creation` 8,216, the model priming a fresh context on the first *query*, which no
+  connect can do in advance without sending a prompt into a session the owner has not spoken into.
+  The claim in the docs is the measured one.
+- **The regression it could have caused, and the fix.** Both the pre-warm and the owner's first
+  message reach `SdkConversation._ensure_client`, which was a bare `if self._client is None`. Two
+  coroutines both find `None`, both spawn a `claude` subprocess, and one is orphaned still running.
+  `_ensure_client` now double-checks under `_client_lock`; `close()` takes the same lock, so a second
+  `/new` landing on a connect in flight waits for it and then tears it down rather than returning
+  early and leaking the process. Both races have tests, driven against the real `SdkConversation`
+  rather than the scripted double, because the lock being tested is production's.
+- **What it can still cost.** An idle CLI for a chat where the owner typed `/new` and walked away —
+  the same cost a chat he had talked to would have had.
+
+### D253. `outcome.silent` is redefined, and the record version goes to 2
+
+- **Context.** The field the whole log exists for read falsely for an entire round. It was
+  `ran and sent_ok == 0` — which is not "the owner got nothing" but "no prose left the sink". A tap on
+  a dead button is answered with a full sentence sent from the *transport*, not through the sink, and
+  the dead-tap record was emitted before that send and never told about it. The scorecard printed
+  `turns that ended silent 2 <- every one of these is a defect` for two turns that each showed the
+  owner something: one a sentence, one a toast.
+- **Decision.** `silent` = the turn ran and the chat shows nothing for it: no bubble, no file, no
+  toast. `RECORD_VERSION` → 2, since the field changed meaning and averaging over both definitions is
+  the failure the version field exists to prevent.
+- **Version 1 is still read.** Refusing it would make the run that produced the fix unreadable by the
+  tool the fix is in. The report reads it, prints how many records are affected and what the older
+  definition meant — and says it cannot recompute the number, because in a v1 record the send that
+  would prove otherwise was never written down.
+
+### D254. The dead-tap record is emitted after the reply, not before it
+
+- **Decision.** `_log_dead_tap` (synchronous, emit-then-return, with the send at the call site) became
+  `_dead_tap` (async, sends the `STALE_BUTTON` line itself, records the send, then emits).
+- **Why it is a decision and not a tidy-up.** The old shape made the ordering defect *structural*:
+  any sentence the transport sends outside the sink is invisible to the record unless the record is
+  still open when it goes. The rule is now that the recorder closes last on every path.
+- **And the toast is recorded too**, by kind (`choice`, `already_tapped`) and never by its words. A
+  Telegram callback answer is feedback about a tap rather than a turn, so it is not a bubble — but it
+  is emphatically not nothing, and treating it as nothing is half of what made D253's number wrong.
+
+### D255. A refused claim carries its entry, so a double tap is joinable
+
+- **Context.** `_ChoiceRegistry.claim` returned `_Claim(None, "already_used")` with no entry, so a
+  second tap recorded `{"from_turn": null, "index": null}` and could not be reconciled against the
+  turn that offered the keyboard — the one case where reconciling is worth doing.
+- **Decision.** The entry travels with the refusal. It carries no *sentence*, so `__bool__` still
+  reads `False` and every refusal path behaves identically; it carries the offering turn key, the
+  index, and enough to record the label's length exactly as a live tap does.
+
+### D256. The tap echo names the speaker, in words rather than in formatting
+
+- **Context.** `→ <label>` is mechanically right and attributionally wrong: it lands inside the bot's
+  own grey bubble, in the bot's typeface, above the bot's timestamp, so the transcript reads as the
+  bot answering itself. A shop's chat is its audit trail.
+- **Decision.** `CHOSEN_PREFIX = "You chose: "`, plain text.
+- **Rejected: `<blockquote>` with `parse_mode=HTML`.** It renders a coloured bar and would make the
+  echo categorically unlike the prose above it — the same trick the `/new` notice uses, and that
+  notice proves the mechanism is safe. The difference is that the notice is a module constant with no
+  interpolation, while this edit re-sends **the whole message**, model-authored prose included.
+  Turning a parse mode on for that string is what `kirana.telegram.format` exists to prevent: a stray
+  `&` or `<` in a reply becomes an unsendable message. `html.escape` would make it safe and would have
+  to stay correct on both the label and the prose, on a path that runs *after* the reply already
+  looked right — in exchange for a coloured bar. The words do the attribution instead.
+
+### D257. `L1` — `"Stock: 0 g"` for a kg-sold item is not a harness string
+
+- **Traced rather than assumed.** It comes from `kirana.units.format_base`, which falls through to the
+  small unit whenever `qty_base < 1000` — including zero — and reaches the chat as model prose built
+  from a tool field. Nothing in `src/kirana/agent/` or `src/kirana/telegram/` composes it.
+- **Left where it belongs.** Recorded here so the next session does not re-diagnose it.
+
+### D261. A near miss is matched by a per-word **edit budget**, never a similarity score
+
+- **Context.** Live round 3, H3. *"2 parle-g aur 1 lifeboy sabun"* — `parle-g` matched, `lifeboy` did
+  not, and the owner had to retype `Lifebuoy Total 10 Soap 125g` in full. Every tier in the matcher is
+  an equality or a `LIKE`, and one transposed letter defeats all five. The refusal itself was right —
+  it invented nothing and offered to add the item — so the fix had to reach the product *without*
+  weakening the never-invent rule.
+- **Alternatives.** (a) Rank the catalogue by trigram/Jaro similarity and accept anything over a
+  threshold. (b) SQLite FTS5 with a spellfix table. (c) A per-word edit budget with hard exclusions,
+  returning every product at the cheapest cost. (d) Nothing — accept the round trip.
+- **Why (c).** (a) has to be tuned against one catalogue, drifts every time the shop adds a SKU, and
+  is tuned on the average case while all the damage is in the tail: two SKUs one letter apart, where
+  a ranker's answer is *"the better one"* — exactly the tie-break `lookup` refuses to make. (b) is a
+  build-time dependency and an index to keep in sync for a fifteen-row catalogue. (d) was the status
+  quo and costs a full round trip for one letter.
+- **The budget, and what each clause is protecting.** A token containing a digit must match exactly
+  (`70g`/`10g`, `1kg`/`5kg` are one edit apart and are different products). A token under four letters
+  must match exactly (`til` sesame / `tel` oil — one edit apart in this shop's own language). Four to
+  seven letters may spend one edit, eight or more two, with an adjacent transposition costing one
+  (OSA rather than plain Levenshtein: `sugra` → `sugar` is the commonest phone typo and Levenshtein
+  charges two for it). Every word the owner typed must land somewhere — `lifeboy shampoo` is not the
+  soap. More than four products tying is not a typo, it is a bad search, and returns nothing.
+- **Added after measuring, not before.** The first letter of a word has to survive the edit. `aata`
+  is one edit from `atta` and one edit from `tata`, so a perfectly ordinary way of typing "atta"
+  offered Tata Salt as a third candidate — arithmetically a real tie, conversationally absurd. The
+  cost is that a typo *in* the first letter falls back to the honest "not in the catalogue" refusal,
+  which is where it was before this tier existed.
+- **What it deliberately does not fix.** A transliteration variant more than one edit out — `masuri`
+  for `masoori` is two — stays a miss. That is the alias table's job: the shop teaches the word once,
+  in the database, and every exact tier above this one matches it from then on. Widening the budget
+  to catch it would widen the false-positive surface for every product in the shop.
+- **The safety property, stated as a rule.** *A near miss is never a match.* `resolution` is
+  `near_match` even when exactly one row comes back, so the model must put the catalogue name to the
+  owner before anything is billed, received or priced. A wrong guess costs one sentence; a silent
+  fuzzy pick costs a wrong bill that looks exactly like a right one.
+- **What the module cannot see.** `kirana.tools.fuzzy` takes tokens and no connection. It cannot know
+  which candidate has stock, margin or recent sales — the three facts that would make a tie look
+  breakable. That is deliberate, and it is the same argument as D102.
+
+### D262. A lookup settled by a standing default is `default_applies`, not `ambiguous`
+
+- **Context.** Round 3, M1/P19. `add atta` produced *"Using your default — atta means Aashirvaad Whole
+  Wheat Atta 5kg.\n\nHow many packets you want on the bill?"* with two buttons labelled with the two
+  products. The prose asked a quantity: tapping the first was a redundant round trip, tapping the
+  second silently reversed a decision the sentence had just announced.
+- **Verified before acting.** `candidate_block` set `resolution: "ambiguous"` whenever more than one
+  row matched, attaching `preference_hint` beside it; `ChoiceTracker._walk` keys a candidate set off
+  `resolution == "ambiguous"` and clears it only when a later envelope quotes one of the candidates'
+  `sku_code`s. The model resolved the ambiguity in prose and then asked a question instead of calling
+  a tool, so nothing consumed the set and it survived. The critic's reading was right.
+- **Why not fix it in the transport.** Any rule of the form "drop the buttons if the reply already
+  named one of them" is the transport reading the model's prose, which is where the automatic-fail
+  line is. The tool is the only component that knows the difference between *unresolved* and
+  *decided-with-an-alternative*, because it is the component that read the preference.
+- **Decision.** When a `default_brand_*` preference points at one of the candidates, the block is
+  `default_applies`: `preference_hint` names the SKU, **all** candidates stay on the result, the
+  `_note` says to act and say which one was used, and `ambiguous_count` no longer counts it. The
+  transport needed no change — it stopped seeing an ambiguity because there was no longer one.
+- **What did not change.** The tool still does not choose. It reports a choice the owner made and
+  recorded, keeps the alternative one word away, and is told to say so out loud. D102's rule stands.
+
+### D263. The seed ships **no** `default_brand_atta`
+
+- **Found while fixing D262.** With the seeded default in place, a freshly built shop answers `add
+  atta` with *"using your default"* — so the brief's own worked example of ambiguity, the one CLAUDE.md
+  says to test for, was unreachable out of the box. Two of this project's own tests asserted the
+  ambiguous path only because they set the preference to the *other* SKU first.
+- **Decision.** Remove the row. `add atta` on a fresh shop asks which one, quoting both prices and
+  both slabs; *"default atta = Aashirvaad 5kg"* writes it, and every lookup after that — including
+  after `/new` and after a restart — comes back `default_applies`.
+- **It also fixes the memory demo.** A default that was always there demonstrates nothing: nobody saw
+  it set, so nobody can see it survive. Both behaviours are now reachable in one sitting, in the order
+  that shows what changed.
+- **Cost, stated.** The recording script changes: `add atta` now asks. That is the point.
+
+### D264. A near-miss **customer** is offered, never applied
+
+- **Context.** The same tier would resolve `Ramash` to `Ramesh`. For products that is a candidate the
+  owner confirms; for customers it would be money moving onto somebody else's page.
+- **Decision.** `near_customers` feeds `did_you_mean` on the unknown-customer refusal and nothing
+  else. `_resolve` still refuses. Where there is exactly one near match the closed set becomes
+  *"It's Ramesh Kumar"* / *"Open a page for Ramash Kumar"* — the existing page first, because the
+  cheap-looking option must not be the irreversible one.
+- **What it prevents.** The old set offered *"Open a page for Ramash"* against a fresh typo, so one
+  transposed letter and two taps produced a second khata page for the same man with his balance split
+  across both. There is no undo for that at a counter.
+- **Also.** The billing-side and khata-side refusals now come from one builder
+  (`lookup.unknown_customer_refusal`). They had drifted: one filled `did_you_mean` from a substring
+  search, the other shipped it permanently empty.
+
+### D265. `add_product` asks before creating a near-duplicate SKU
+
+- **The flip side of H3.** The turn that missed `lifeboy` also offered *"ya naya item add karna hai?"*.
+  A yes there would have put `Lifeboy Total 10 Soap 125g` in the catalogue beside
+  `Lifebuoy Total 10 Soap 125g`, permanently, and from that moment half the product's stock is
+  invisible to every count, every reorder list and every margin figure — with nothing on any screen
+  looking wrong. The exact-name duplicate check cannot see it.
+- **Alternatives.** (a) Refuse. (b) Add it and warn in the reply. (c) The confirmation handshake.
+- **Why (c).** (a) is wrong on the facts: `Sona Masoori` and `Sona Masuri` can both be real, and it is
+  not this code's business which. (b) is a rule enforced by a sentence, which is the thing this
+  project does not do. (c) puts the existing name in front of the one person who knows, ends the turn,
+  and takes a single-use token afterwards.
+- **Why it is a one-way door despite being an editable row.** The test is not "can this be deleted"
+  but "would anyone find out". Nothing surfaces a split SKU.
+- **False alarms.** The pack size protects the common case by itself: a digit-bearing word never
+  fuzzes, so `Amul Butter 500g` beside `Amul Butter 100g` is never challenged.
+
+### D266. Zero renders in the unit the product is **sold** in
+
+- **Context.** Round 3, L1, and D257 traced it here. `"Sold by: kg … Reorder level: 20 kg … Stock: 0 g"`
+  on one catalogue line. `format_base` picks its scale from the magnitude, and zero has no magnitude,
+  so it falls to grams and contradicts the two figures beside it.
+- **Decision.** In `say_qty`, a loose product at exactly zero renders in its `price_basis_base_qty`
+  unit — `0 kg`. Zero is the one quantity whose unit has to be asked for rather than derived, and the
+  shop already records the answer.
+- **Narrow on purpose.** 500 g of sugar still reads `500 g`. The unit *word* is read back off
+  `format_base` rather than written out again, so this branch cannot drift from the scale the rest of
+  the system renders with — the same objection as D156.
+
+### D267. The language preference reads as an instruction, not a description
+
+- **Context.** Round 3, L2. The read-back said *"Replies English mein aate hain."* — in Hinglish. The
+  one line in that answer that the message containing it disproved.
+- **Diagnosis.** `_says` rendered `language` as *"Replies come back in English."* — a statement about
+  behaviour, with nothing in it to obey — while every other setting rendered as a standing instruction
+  (*"Payments are taken as UPI unless you say otherwise"*). It is injected into the per-turn context
+  block as a standing instruction, and the model transcribed it and went on mirroring the owner's
+  Hinglish. Three rounds of that.
+- **Decision.** *"Reply in English — switch only if you ask for something else."* Addressed to him, so
+  it works as a read-back; imperative, so there is something to follow.
+- **Stated honestly: this is not a guard and cannot be one.** A reply language is not a figure and no
+  transaction can hold it. If the model ignores the line the books are still right and the sentence is
+  still wrong. What changed is that there is now something to ignore.
+- **Detail worth keeping.** The word "language" is deliberately absent from the sentence: a setting's
+  own key must never appear in the sentence that reads it out, and here the key is an ordinary English
+  word. The surface test caught it.
+
+### D268. NULL `credit_limit_paise` means **no ceiling**, and `set_credit_limit` closes the gap it left
+
+- **Context.** Round 3, L5. ₹6,298 went onto a khata page with no challenge, because the limit was
+  NULL. Working as built, and worth deciding out loud rather than leaving as an accident.
+- **Alternatives.** (a) NULL refuses. (b) NULL means a default ceiling. (c) NULL means no ceiling.
+- **Why (c).** (a) locks the credit book of a shop that has never typed a number, which is every shop
+  on day one. (b) puts a rupee figure *this code chose* in front of the owner as a confirmation
+  prompt — it would be the only business rule in the system nobody in the shop agreed to.
+- **What was actually missing, and neither part is a guard.** First, no tool could set a limit on a
+  page that already existed: `create_customer` took one and nothing else did, and every page is opened
+  mid-sale when nobody is thinking about limits. A guard the owner cannot reach is not one he
+  declined. `set_credit_limit` now exists, takes `0` to remove a limit, and refuses a ceiling below the
+  current balance with both figures. Second, `finalize_bill` reported the new balance and said nothing
+  about the ceiling it had not checked; its `khata` block now carries `credit_limit`, `headroom` and a
+  sentence for each case, so the reply can be transparent about it without the model inferring
+  anything.
+
+### D269. Round-3 guidance went into tool descriptions and results — and `read_skill` was called zero times
+
+- **Measured, not assumed.** `data/turns-r3.jsonl`: 39 turns, 46 tool calls, 20 distinct tools, **zero**
+  `read_skill` calls — including the multi-turn bill, the mid-sentence reversal, the credit sale and
+  the deck, which are the four scenarios the playbooks were written for.
+- **Both conclusions.** The design assumption held: these files enforce nothing, and 37 model turns
+  with none of them read is that claim tested rather than asserted. And it settles where new guidance
+  goes: D157 said a rule read *once* loses to text re-read every turn; round 3 sharpens it to a rule
+  read *never*. The two surfaces this layer owns that are genuinely re-read every turn are each tool's
+  **description** (sent with the schema on every request) and each tool **result** (read in the turn
+  the sentence is written). The five resolutions went into `find_products`' description; *"say what the
+  document is for"* went into a `_note` on the document envelopes; the closed-day refusal now says not
+  to offer what it just refused.
+- **P22, answered by looking.** The guidance behind round 2's *"Same as abhi bataya:"* exists **nowhere
+  in this repository** — not in a playbook, not in the prompt, not in a tool. Round 2's behaviour was
+  the model's own and round 3 is the same model without it. It also cannot be fixed from this layer:
+  the repeated turn (`aaj ka GST kitna collect hua?`, asked twice) ran **no tools at all** the second
+  time. There is no result to annotate and no description to extend; the only text in view was the
+  system prompt. Handed to the harness with the evidence rather than written where it would not be
+  read.
+- **Rejected: a repeat-detection field on read-only results.** A per-chat cache keyed by
+  `(tool, arguments)` returning *"you answered this 40 s ago"* is buildable and would have fired on
+  nothing, for the reason above.
+- **Kept.** The playbooks stay. They are the composition story, they are how a reviewer reads the
+  skill boundaries, and nothing load-bearing lives only in them — which is now a measurement rather
+  than an intention.
+
+### D270. A refusal that closes a door says what is still standing
+
+- **Context.** Round 3, L3. The DAY_CLOSED chain ended *"Kal jab din khulega, tabhi finalize hoga.
+  Abhi karoon?"* — only tomorrow, then shall I do it now.
+- **Diagnosis.** The refusal's `next_steps` said the day was closed and stopped. A turn that ends with
+  a closed door and nothing else reads abrupt, so the model manufactured an offer that contradicted
+  the sentence in front of it.
+- **Decision.** The DAY_CLOSED entry in `common._DB_RULES` now also says the draft is untouched and
+  keeps every line, that there is nothing further to do with it today, and — in as many words — not to
+  offer to finalize it now, because there is nothing he could say yes to. `owner_choices` stays absent:
+  there is no choice to render.
+- **Generalised.** Every refusal that ends a line of action should name what survives it. The two
+  already doing this by accident are `INSUFFICIENT_STOCK` and `CREDIT_LIMIT`, which is why neither has
+  ever produced a sentence like this one.
+
+### D271. A captioned document is announced by what it is *for*
+
+- **Context.** Round 3, M2/P20. Captions work now (`INV/2026-27/00001 · ₹292.00`), so the sentence
+  announcing the file repeats the serial and the total that arrive on the file 1.9 s later.
+- **Decision.** A `_note` on every document success envelope — all three invoice branches and the deck
+  — naming what the caption already carries and saying to spend the sentence on what he can do with
+  the file. In the playbook too, but the note is the copy that will actually be read (D269).
+- **Measurable.** `chat.artifacts[].caption` in the turn log records whether a caption attached, so the
+  premise of the instruction is observable rather than hoped for.
+- **The deck keeps one exception.** Its insights are sentences that are *not* in the caption, and
+  quoting one means the owner gets the answer without opening the file.

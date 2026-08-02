@@ -400,6 +400,17 @@ no stock and has no legal existence, so throwing one away is not irreversible in
 any sense that matters. That is the line — a token guards a door that does not
 open again, not merely a destructive-sounding verb.
 
+`add_product` acquired one for a case that does not look irreversible and is:
+adding a SKU whose name is one or two letters from something already on the
+shelf (`POSSIBLE_DUPLICATE`). The catalogue can be edited afterwards, so this
+looks like the soft end of the scale — but from the moment the second row
+exists, half the product's stock is invisible to every count, every reorder list
+and every margin figure, and nothing on any screen looks wrong. That is the test
+the line is drawn against: not "can this row be deleted" but "would anyone find
+out". A flat refusal was rejected, because `Sona Masoori` and `Sona Masuri` can
+both be real and it is not this code's business which; the handshake asks the
+one person who knows.
+
 ### Unknown customer vs. nothing outstanding
 
 These are different sentences to a shopkeeper — *"who's Ramesh?"* versus
@@ -613,9 +624,35 @@ are created together and cannot drift.
 
 #### `find_products`
 `queries: [str]`, `include_inactive?` → per query: `resolution`
-(`unique` | `ambiguous` | `none`), `candidates[]` with price, MRP, cost, margin,
+(`unique` | `ambiguous` | `default_applies` | `near_match` | `none`),
+`candidates[]` with price, MRP, cost, margin,
 GST rate, HSN, pack size, live stock, and `quantity_in_query` if a leading
-quantity was peeled off.
+quantity was peeled off. Summary counters beside the results: `ambiguous_count`,
+`unmatched[]`, `needs_confirmation[]`.
+
+**The five resolutions, and why there are five.** Three of them were enough for
+two live rounds; the third round produced one defect on each side of the gap.
+
+| resolution | what the model must do | the finding behind it |
+|---|---|---|
+| `unique` | act | |
+| `ambiguous` | ask, quoting the candidates | the brief's own example |
+| `default_applies` | act, and say which one it used | M1/P19 |
+| `near_match` | read the catalogue name back and get a yes | H3 |
+| `none` | ask what it is called, or offer to add it | |
+
+`default_applies` and `near_match` are both cases that used to be reported as
+something they were not. A lookup settled by the owner's own standing default
+was reported as `ambiguous` — true of the catalogue, false of the conversation,
+and the transport reads the *structure* of a result rather than the reply, so it
+went on rendering two product buttons under a sentence that had already
+announced which product was being used. Tapping the second silently reversed a
+decision the prose had just stated. A near miss was reported as `none`, which
+cost a full round trip for one transposed letter.
+
+Neither is a weakening of "never guess": `default_applies` acts on a decision the
+owner made and recorded, and `near_match` is explicitly *not* a match — see
+below.
 
 *Why it exists.* The only path from the owner's words to a `sku_code`. Every
 price, slab and stock figure in a reply originates here.
@@ -634,9 +671,56 @@ tie-break — highest stock, best margin, most recently sold and alphabetical we
 all considered and rejected, because each silently picks a different tax rate.
 
 A standing `default_brand_atta` preference is surfaced as `preference_hint`
-against the matching candidate and **is not applied**. The playbook tells the
-model to use it and say so out loud. Memory that quietly changes what a word
-means is worse than no memory.
+against the matching candidate, the resolution becomes `default_applies`, and
+**both candidates stay on the result**. The tool still does not choose a SKU on
+its own account; it reports that the owner already chose, names the SKU his
+choice points at, and keeps the alternative there so "no, the loose one" costs
+one message. The model is told, in the result, to say out loud which one it
+used. Memory that quietly changes what a word means is still worse than no
+memory — the change is that re-asking a question he has already answered is not
+the way to avoid that.
+
+The seed ships **no** `default_brand_atta`, deliberately (D263). A shop that
+starts out knowing what "atta" means never asks the brief's question, and a
+default that was always there demonstrates nothing about memory. The shop earns
+one: "default atta = Aashirvaad 5kg" writes the row, and the next lookup — and
+every lookup after `/new` and after a restart — comes back `default_applies`.
+
+*Near misses.* When all five exact tiers fail, one more runs
+(`src/kirana/tools/fuzzy.py`) and its output is a **question, never a find**.
+`resolution` is `near_match` even when exactly one row comes back, so the model
+cannot bill it without putting the catalogue name to the owner first. The rules
+are budgets rather than a similarity score:
+
+* a token with a digit in it must match exactly — `70g` and `10g` are one edit
+  apart and are different products, as are `1kg` and `5kg`;
+* a token under four letters must match exactly — `til` (sesame) and `tel` (oil)
+  are one edit apart in the shop's own language;
+* the first letter has to survive — `aata` is one edit from `atta` **and** one
+  from `tata`, so without this a common way of typing "atta" offers Tata Salt as
+  a third candidate;
+* four to seven letters may spend one edit, eight or more may spend two, with a
+  transposition costing one (`sugra` → `sugar`) rather than two;
+* every word the owner typed has to land somewhere: `lifeboy shampoo` is not the
+  soap;
+* **every** product at the cheapest total cost comes back. Two SKUs one letter
+  apart return as two candidates and the owner picks. There is no tie-break here
+  either, and the module deliberately has no access to stock, margin or recency,
+  which are exactly the arguments that would justify inventing one.
+
+The rejected alternative was a global similarity threshold. It has to be tuned
+against a catalogue, it drifts as the shop adds products, and it is tuned on the
+average case while the damage is all in the tail — two real products one letter
+apart, which a ranker resolves by preferring one of them.
+
+Measured against the seeded shop: `lifeboy sabun`, `amul buttr`, `surf excl`,
+`tata slat`, `suger`, `cadburry` and `aata` all reach their product;
+`colgat`, `basmati rice` and `bourbon` correctly reach nothing, because the shop
+does not stock them. What it does **not** fix is a transliteration variant more
+than one edit out — `masuri` for `masoori` is two — and that is the alias table's
+job, not the matcher's: the shop can teach it a word once, in the database, and
+every tier above this one then matches it exactly. At 515 products a three-query
+call costs 16 ms, against a live median of 33 ms for a whole turn's tools.
 
 #### `get_stock_ledger`
 `sku_code`, `limit?` → the recent movements with a running balance.
@@ -737,7 +821,8 @@ standing loss is a bigger deal than one clearance line).
 #### `add_product`
 `name`, `gst_rate_percent`, `mrp_rupees`, `cost_rupees`, `hsn_code`,
 `pack_size?` | `sold_by?`, `sku_code?`, `brand?`, `category?`,
-`sell_price_rupees?`, `opening_quantity?`, `reorder_level?`, `aliases?`
+`sell_price_rupees?`, `opening_quantity?`, `reorder_level?`, `aliases?`,
+`confirm_token?`
 
 *Why it is conspicuously different.* This is **the one place** a price and a GST
 slab enter the system from outside the database. It has a distinct name, a long
@@ -745,7 +830,11 @@ explicit argument list and a description that says so. A surface test asserts no
 other tool accepts `gst_rate_percent` or `hsn_code`.
 
 *Refuses.* `DUPLICATE_PRODUCT` returning the existing card (most "new" items are
-already there under another name). `NOT_A_GST_SLAB` listing the real slabs.
+already there under another name). `POSSIBLE_DUPLICATE` with a token when the
+name is a near miss for something already stocked — the same live turn that
+produced the H3 typo finding also offered to add the item as new, and a yes
+there would have put a second Lifebuoy SKU in the catalogue for good.
+`NOT_A_GST_SLAB` listing the real slabs.
 `HSN_REQUIRED` — and the refusal carries **suggestions drawn from HSN codes
 already in use in this shop**, each with the SKUs using it. Nothing is invented;
 the model offers real codes and the owner chooses. `INVALID_ARGUMENT` if neither
@@ -912,6 +1001,35 @@ The ledger entry is written by a trigger on `payments`, not by the tool, so the
 book cannot be missed. Refuses `UNKNOWN_CUSTOMER`, `AMBIGUOUS_CUSTOMER`,
 `KHATA_NO_BALANCE`, `KHATA_OVERPAY` (token → recorded advance), and settling
 khata with khata.
+
+#### `set_credit_limit`
+`customer_name`, `limit_rupees` → the new ceiling, the previous one, the balance
+and the headroom. `0` removes the limit, which is not the same as setting it to
+zero and so is stated in the reply.
+
+*Why it exists.* A live round put ₹6,298 onto a khata page with no challenge,
+because `credit_limit_paise` was NULL. That is the design working — NULL means
+*the owner has not set a ceiling*, and the alternative readings are worse:
+
+- **NULL means refuse** locks the credit book of a shop that has never typed a
+  number, which is every shop on day one;
+- **NULL means a default ceiling** puts a rupee figure this code chose in front
+  of the owner as a confirmation prompt. It would be the only business rule in
+  the system that nobody in the shop agreed to.
+
+So NULL stays "no ceiling" (D268). What was actually missing was two things, and
+neither is a guard. First, the owner could not *set* a limit on a page that
+already existed — `create_customer` took one and nothing else did, and every
+page is opened mid-sale when nobody is thinking about limits. A guard the owner
+cannot reach is not one he declined. Second, `finalize_bill` reported the new
+balance and said nothing about the ceiling it had not checked, so the reply had
+nothing to be transparent with; its `khata` block now carries `credit_limit`,
+`headroom` and a sentence for each case.
+
+Refuses a limit below the current balance, with both figures: a ceiling set
+underneath what is already owed puts the page over its limit the moment it is
+set, and every later sale would ask the owner to confirm something he cannot fix
+except by collecting.
 
 #### `get_khata_statement`
 `customer_name`, `limit?` → balance plus the running statement. Balance-only and
@@ -1118,6 +1236,46 @@ one-liners, under 1.2 kB) in the system prompt, and the model pulls a body with
 format — if that trade ever changes they work unmodified with the built-in
 `Skill` tool.
 
+### Measured: in 39 live turns, `read_skill` was called **zero** times
+
+Round 3 logged every tool call. Twenty tools ran, 46 calls in total, and not one
+of them was `read_skill` — including the turns these playbooks were written for:
+the multi-turn bill, the mid-sentence reversal, the credit sale, the deck. The
+index was in the prompt on every one of those turns and the model never reached
+for a body.
+
+Two conclusions, and they point in opposite directions, which is why both are
+written down rather than one of them.
+
+**The design assumption held.** The claim these files were built on is that they
+enforce nothing — *"delete all six and the store stays correct"*. Thirty-seven
+model turns with zero playbooks read is that claim tested rather than asserted:
+the tools' own descriptions and results carried the turn, and the shop's books
+came out right. Nothing that matters was only in a playbook.
+
+**And it settles where new guidance goes.** D157 argued that a rule read once
+loses to text re-read every turn. Round 3 sharpens it: a playbook is not read
+*once*, it may be read *never*, and a rule that lives only there is a rule with
+no measured moment of application. The tool layer owns two surfaces that are
+genuinely re-read every turn — every tool **description**, sent with the schema
+on each request, and every **result** the model is about to write a sentence
+from. Both belong to this layer. So the round-3 guidance went there: the five
+resolutions are in `find_products`' description, the "say what the document is
+*for*" rule is a `_note` on the document envelopes, and the closed-day refusal
+now says outright not to offer what it just refused.
+
+This is also the honest answer to **P22** ("acknowledge a repeat instead of
+re-answering in full"), which asked whether round 2's *"Same as abhi bataya:"*
+behaviour had regressed out of a playbook. It had not: **that guidance exists
+nowhere in this repository** — not in a playbook, not in the prompt, not in a
+tool. Round 2's version of it was the model's own, and round 3's full re-answer
+is the same model without it. And it cannot be fixed from here: the repeated
+turn (`aaj ka GST kitna collect hua?`, asked twice) ran **no tools at all** the
+second time, answering from conversation context, so there is no tool result to
+put a note on and no description to extend. The only text in view on that turn
+was the system prompt, which is the harness's file. Handed over as such, with
+the turn-log evidence, rather than written somewhere it would not be read.
+
 ### The one block that is duplicated in all six
 
 Every playbook ends with the same *"How this reads at the counter"* block, byte
@@ -1161,6 +1319,17 @@ tool" property above, for a saving of about a hundred lines. See D146.
 | `add_bill_line(bill_id, product_name, qty)` taking free text | lets an unresolved name reach the ledger; forcing `sku_code` makes grounding structural |
 | resolving `'atta'` by stock / margin / recency / alphabetical | each silently picks a different GST slab and price |
 | auto-applying `default_brand_atta` in the lookup | a default that changes what a word means without saying so |
+| a similarity score with a threshold for near misses | has to be tuned against one catalogue, drifts as the shop adds SKUs, and is tuned on the average case while the damage is all in the tail — two products one letter apart, which a ranker settles by preferring one (D261) |
+| returning the best near match when several tie | that is the tie-break the lookup refuses to make, arriving by the back door. Every product at the cheapest cost comes back, or none |
+| reporting a single near match as `unique` | it would let a typo be billed with no yes. `near_match` is a question the tool cannot answer, and saying so costs one message |
+| letting the near tier see stock, margin or recency | they are the only facts that would make a tie *look* breakable; the module takes no connection, so it cannot use them |
+| keeping `ambiguous` when a standing default settles the lookup | true of the catalogue, false of the conversation — and the transport reads structure, so the buttons outlived the question (D262) |
+| dropping the other candidates once a default applies | "no, the loose one" must stay a one-word correction |
+| seeding `default_brand_atta` | the shop shipped knowing the answer to the brief's own ambiguity example, so it never asked it — and a default nobody was seen setting demonstrates nothing about memory (D263) |
+| a near-miss customer resolving to that customer | a wrong product is one visible line on a voidable invoice; a wrong customer moves money onto somebody else's page. Offered in `did_you_mean`, never applied (D264) |
+| refusing a near-duplicate `add_product` outright | `Sona Masoori` and `Sona Masuri` can both be real, and it is not this code's business which. Handshake, not wall (D265) |
+| NULL `credit_limit_paise` meaning "refuse" or "apply a default ceiling" | the first locks the credit book of every shop on day one; the second puts a rupee figure this code chose in front of the owner as a rule he never agreed (D268) |
+| a repeat-detection note on read-only tool results | the turn that re-answered a resent question called **no tools**; a note nobody reads is not a fix (D269) |
 | a `price_bill` tool | a third path to numbers every other draft call already returns |
 | `find_products(all: true)`, or letting an empty `queries` list mean "everything" | one tool answering two different questions with two different return shapes — and it would make the empty-query refusal, which is *correct* for a lookup, unreachable |
 | an unpaged `list_catalogue` | fifteen SKUs today, four hundred later; "show me everything" must not be one call that eats the context window |

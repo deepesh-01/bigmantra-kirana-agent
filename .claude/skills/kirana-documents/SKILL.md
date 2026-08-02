@@ -48,6 +48,30 @@ as it stands now and the result says `replaced_previous`. Mention that the
 figures are current. Unlike an invoice there is nothing to preserve: the old
 deck was never a document anybody was issued.
 
+## The file speaks for itself — say what it is *for*
+
+A document does not arrive bare. The transport captions it from the tool's own
+result: an invoice goes out under its number, who it was made out to and the
+total; a deck under the period it covers and the sales in it. Every one of those
+strings is already formatted by the tool.
+
+So the sentence above the file is not the place to repeat them. It arrives a
+second or two before the file does, and if it carries the same serial and the
+same total the owner reads one fact twice and the file adds nothing. Say what he
+can do with it, in one line:
+
+> Bhej diya — customer ko forward kar dena.
+> Iska print nikaal ke file mein lagā dena.
+
+Not *"Invoice INV/2026-27/00012, ₹412.00, PDF bhej raha hoon"* — all three of
+those are on the file. The deck is the one exception worth making: its insights
+are sentences that are **not** in the caption, and quoting one or two of them
+means the owner gets the answer without opening the file.
+
+The result of each document tool says this too, in the turn it matters. If the
+note and this page ever disagree, the note is the one that was written next to
+the caption.
+
 ## When a renderer is not available
 
 `NOT_IMPLEMENTED` means the file could not be written, **not** that the figures

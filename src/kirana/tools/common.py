@@ -234,6 +234,20 @@ def _unit_spec(row: Any) -> ProductUnitSpec:
     )
 
 
+def _price_basis(row: Any, spec: ProductUnitSpec) -> int:
+    """What one unit of price buys, in base units. Tolerant of partial views.
+
+    Extracted from :func:`say_price_basis` so that :func:`say_qty` can answer
+    "which unit does this product deal in" from the same column rather than
+    from a second opinion about it.
+    """
+    keys = row.keys() if hasattr(row, "keys") else row
+    basis = row["price_basis_base_qty"] if "price_basis_base_qty" in keys else None
+    if basis is None:
+        basis = spec.pack_qty_base or 1000
+    return int(basis)
+
+
 def say_qty(row: Any, qty_base: int, *, with_pack_size: bool = True) -> str:
     """A quantity in the words the owner uses for *this* product.
 
@@ -260,6 +274,19 @@ def say_qty(row: Any, qty_base: int, *, with_pack_size: bool = True) -> str:
     a pack size ("70 g each"), a pricing basis ("per 1 kg"), a loose remainder.
     """
     spec = _unit_spec(row)
+    if spec.is_loose and qty_base == 0:
+        # "Stock: 0 g" for rice that is sold, priced and reordered in kilos —
+        # live round 3, finding L1, on the same catalogue line that said "Sold
+        # by: kg" and "Reorder level: 20 kg". `format_base` picks its scale from
+        # the magnitude, and zero has no magnitude to pick from, so it falls to
+        # grams and contradicts the two figures beside it.
+        #
+        # Zero is the one quantity whose unit has to be *asked for* rather than
+        # derived, and the shop already records the answer: `price_basis_base_qty`
+        # is what one unit of price buys. The unit word is read back off
+        # `format_base` rather than written out here, so this branch cannot drift
+        # away from the scale everything else in the system renders with.
+        return f"0 {format_base(_price_basis(row, spec), spec.dimension).rsplit(' ', 1)[-1]}"
     if with_pack_size or spec.is_loose or not spec.pack_qty_base:
         return format_quantity(qty_base, spec)
     # The pack size is the only thing dropped. Pluralisation is
@@ -287,10 +314,7 @@ def say_price_basis(row: Any) -> str:
     (12 pc)". Loose items are already right: "per 1 kg".
     """
     spec = _unit_spec(row)
-    keys = row.keys() if hasattr(row, "keys") else row
-    basis = row["price_basis_base_qty"] if "price_basis_base_qty" in keys else None
-    if basis is None:
-        basis = spec.pack_qty_base or 1000
+    basis = _price_basis(row, spec)
     if not spec.is_loose and spec.pack_qty_base and basis == spec.pack_qty_base:
         noun = spec.display_unit or "packet"
         return f"{noun} ({format_base(basis, spec.dimension)})"
@@ -449,7 +473,16 @@ _DB_RULES: tuple[tuple[str, RefusalCode, str, tuple[str, ...]], ...] = (
      RefusalCode.DAY_CLOSED,
      ("That business day has already been closed off, so no further sale can be "
      "dated into it."),
-     ("Tell the owner the day is closed; a sale now belongs to the next business day.",)),
+     # The second step is the fix for a live sentence that read *"only when the
+     # day opens tomorrow — shall I do it now?"*. The refusal used to stop after
+     # the first line, and a turn that ends with a closed door and nothing else
+     # reads abrupt, so the model manufactured an offer that contradicted the
+     # sentence in front of it. A door that closes has to say what is still
+     # standing, or the sentence after it invents something.
+     ("Tell the owner the day is closed; a sale now belongs to the next business day.",
+      ("The draft is untouched and keeps every line — nothing was lost. There is "
+       "nothing further to do with it today, so do not offer to finalize it now and "
+       "do not ask whether to do it now: there is nothing he could say yes to."))),
     (r"cannot finalize an empty bill",
      RefusalCode.BILL_EMPTY,
      "The bill has no lines.",

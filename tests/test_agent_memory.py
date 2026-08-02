@@ -349,7 +349,11 @@ def test_the_block_carries_no_settings_listing_to_read_out():
     # What survives is behaviour the model has to apply, in sentences.
     assert "Payments are taken as cash unless you say otherwise." in block
     assert "Anything running low gets flagged after a sale." in block
-    assert "Replies come back in Hinglish." in block
+    # D267: this line used to read "Replies come back in Hinglish." — a
+    # description of behaviour, in a block introduced as standing instructions
+    # to act on. There was nothing in it to act on, and the live read-back
+    # announced an English setting in Hinglish. It is an instruction now.
+    assert "Reply in Hinglish — switch only if you ask for something else." in block
 
     # No `key = value` row anywhere inside the element — the shape itself is the
     # thing being prevented, and a prettified dump is still a dump.

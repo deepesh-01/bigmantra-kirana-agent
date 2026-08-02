@@ -52,7 +52,7 @@ from ..tools.skills import skill_index
 from .artifacts import existing_paths
 from .config import BLOCKED_BUILTINS, AgentConfig
 from .conversation import Conversation, NullSink, SdkConversation, TurnOutcome, TurnSink
-from .prompt import build_system_prompt, store_context_block
+from .prompt import build_system_prompt, quoted_block, store_context_block
 from .store import TransportStore
 from .turnlog import NULL_RECORDER, NullTurnRecorder, TurnLog
 
@@ -343,6 +343,7 @@ class AgentRuntime:
         turn_key: str,
         source: str = "telegram",
         update_id: int | None = None,
+        quoted_text: str | None = None,
         sink: TurnSink | None = None,
         recorder: NullTurnRecorder | None = None,
     ) -> TurnResult:
@@ -365,7 +366,7 @@ class AgentRuntime:
             return await self._guarded_turn(
                 result, sink, recorder,
                 chat_id=chat_id, owner_id=owner_id, text=text, turn_key=turn_key,
-                source=source, update_id=update_id,
+                source=source, update_id=update_id, quoted_text=quoted_text,
             )
         finally:
             recorder.note_result(result)
@@ -384,6 +385,7 @@ class AgentRuntime:
         turn_key: str,
         source: str,
         update_id: int | None,
+        quoted_text: str | None = None,
     ) -> TurnResult:
         claim = self.store.claim(turn_key, source=source, chat_id=chat_id,
                                  owner_id=owner_id, update_id=update_id)
@@ -421,7 +423,7 @@ class AgentRuntime:
                 await self._run_claimed(
                     runtime, result, chat_sink, recorder,
                     owner_id=owner_id, text=text, turn_key=turn_key,
-                    epoch=epoch, replay=claim.replay,
+                    epoch=epoch, replay=claim.replay, quoted_text=quoted_text,
                 )
             finally:
                 runtime.busy = False
@@ -456,6 +458,7 @@ class AgentRuntime:
         turn_key: str,
         epoch: int,
         replay: bool,
+        quoted_text: str | None = None,
     ) -> TurnResult:
         """The turn proper, with the claim held and the chat lock taken."""
         chat_id = runtime.chat_id
@@ -466,7 +469,7 @@ class AgentRuntime:
         # and, when `replay` is set, what stops a re-run creating new effects.
         runtime.ctx.begin_turn(turn_key, owner_id)
 
-        prompt = self._compose(runtime.ctx, owner_id, text)
+        prompt = self._compose(runtime.ctx, owner_id, text, quoted_text)
         try:
             with turn_scope(turn_key, replay=replay):
                 outcome = await asyncio.wait_for(
@@ -569,7 +572,8 @@ class AgentRuntime:
         except Exception:  # pragma: no cover - a broken sink must not mask the turn
             log.exception("chat %s: could not deliver %r", result.chat_id, text[:40])
 
-    def _compose(self, ctx: ToolContext, owner_id: str, text: str) -> str:
+    def _compose(self, ctx: ToolContext, owner_id: str, text: str,
+                 quoted_text: str | None = None) -> str:
         """Grounded facts first, recalled notes second, the owner's words last.
 
         The preferences in this block came out of SQLite a millisecond ago. They
@@ -580,6 +584,13 @@ class AgentRuntime:
         *different* element. ``ctx.prefs()`` already excludes them, so the two
         cannot be conflated by a mistake here — the worst this method can do is
         forget to pass them, which loses recall rather than laundering it.
+
+        ``quoted_text`` is the message the owner attached his to on his phone
+        (P21). It is framed here rather than in the transport for the same reason
+        the preferences are: prompt composition is one job in one place, and the
+        transport's job is to *carry* the string. Its own element, because it is
+        neither a shop fact nor his words — it is a gesture at something already
+        in the chat, and the model has to be able to tell which is which.
         """
         conn = None
         prefs: dict[str, str] = {}
@@ -601,7 +612,8 @@ class AgentRuntime:
             # block still works; a turn that dies composing one does not.
             log.exception("owner %s: could not render the store context", owner_id)
             block = store_context_block({}, conn=None, notes=None)
-        return f"{block}\n\n{text}"
+        quote = quoted_block(quoted_text)
+        return f"{block}\n{quote}\n{text}" if quote else f"{block}\n\n{text}"
 
     @staticmethod
     def _absorb(result: TurnResult, outcome: TurnOutcome) -> None:
@@ -650,6 +662,43 @@ class AgentRuntime:
             if not runtime.busy:
                 await runtime.close()
         return self.store.clear_session(chat_id)
+
+    async def prewarm(self, chat_id: str | int, owner_id: str | int) -> bool:
+        """Spawn the CLI for a chat now, so the owner's next message does not.
+
+        Called by the transport straight after ``/new``, because ``reset_chat``
+        closes the chat runtime and the next message therefore pays for a fresh
+        subprocess on top of everything else it does.
+
+        **What this actually buys, measured rather than assumed.**
+        ``ClaudeSDKClient.connect()`` alone was timed at 2.17 s cold and 1.04 s
+        warm, three runs on the development machine, with no query sent. That is
+        the whole of the saving. The third UX round's post-``/new`` turn took
+        21.5 s with 29 ms of tool time, and it is tempting to attribute all of the
+        rest to this — but 11.4 s of it was before the first tool call with
+        ``cache_creation`` at 8,216 tokens, which is the model priming a fresh
+        context on the first *query*. No connect can do that in advance without
+        sending a prompt, and sending a prompt into a session the owner has not
+        spoken into is a model call whose reply has nowhere to go.
+
+        **Never raises and never blocks the caller's own work.** ``/new`` has
+        already succeeded by the time this runs; a bot that could not pre-warm is
+        a bot that is exactly as fast as it was yesterday.
+
+        Returns whether the client is now connected.
+        """
+        try:
+            runtime = await self.chat(str(chat_id), str(owner_id))
+            connect = getattr(runtime.conversation, "connect", None)
+            if connect is None:  # pragma: no cover - every Conversation has one
+                return False
+            await connect()
+        except Exception:
+            log.warning("chat %s: could not pre-warm the client; the next message "
+                        "will spawn it", chat_id, exc_info=True)
+            return False
+        log.info("chat %s: client pre-warmed", chat_id)
+        return True
 
     async def _drop_chat(self, chat_id: str) -> None:
         async with self._chats_lock:

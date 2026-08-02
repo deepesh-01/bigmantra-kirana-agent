@@ -81,6 +81,24 @@ def _int(*names: str, default: int) -> int:
         return default
 
 
+def _float(*names: str, default: float) -> float:
+    """Same again, for a threshold that is genuinely fractional.
+
+    ``progress_after_s`` was read through :func:`_int`, so ``10.5`` in a ``.env``
+    fell back to the default *silently as far as the operator is concerned* — the
+    warning names it, but the value he typed simply did not apply. A note timing
+    is exactly the knob somebody tunes in half-seconds.
+    """
+    raw = _env(*names)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        log.warning("%s=%r is not a number; using %s", names[0], raw, default)
+        return default
+
+
 #: Everything a human plausibly types meaning "on". Anything else — including a
 #: typo — is off, because every flag these read is a UI experiment and the safe
 #: reading of an unparseable value is "do not change the shop's chat".
@@ -416,11 +434,37 @@ class TelegramConfig:
     #: Telegram's ~5 s decay, and measured continuously visible on every turn of
     #: the live run. Do not raise it past 5.0.
     typing_interval_s: float = 4.0
-    #: How long a turn may run before the owner gets a progress note. Dropped
-    #: from 12 s to 5 s after the live run: p50 was 5.3 s and p90 9.2 s, so at
-    #: 12 s the note fired on almost nothing and the slow turns it exists for
-    #: were already halfway done.
-    progress_after_s: float = 5.0
+    #: How long a turn may run before the owner gets a progress note.
+    #:
+    #: 12 → 5 → **11**, and the last move is not a reversal. At 5 s the note
+    #: fired on 20 of the third run's 37 turns and *flashed*: nine of the
+    #: twenty-one appearances lasted under two seconds, seven under one, the
+    #: shortest half a second. Part of that was the broken clock in
+    #: :class:`~kirana.telegram.bot._Activity` (drift +1.64 s, now fixed), but
+    #: only part — at a p50 first reply of 7.2 s, a 5 s threshold is a note that
+    #: beats the answer to the screen by two seconds on the median turn.
+    #:
+    #: **Re-derived against ``data/turns-r3.jsonl``'s own 37 first-send times,
+    #: with the clock fixed so the note fires when it is asked to:**
+    #:
+    #: ==========  =======  ==============  ========  ========
+    #: threshold   fires    median visible  under 2 s  shortest
+    #: ==========  =======  ==============  ========  ========
+    #: 5 s         31/37    2.8 s           10        0.5 s
+    #: 8 s         14/37    3.0 s            4        0.5 s
+    #: 9 s         11/37    6.0 s            4        0.5 s
+    #: 10 s         8/37    7.8 s            2        0.5 s
+    #: **11 s**    **7/37** **8.7 s**       **1**     **0.6 s**
+    #: 12 s         6/37    7.9 s            0        3.0 s
+    #: ==========  =======  ==============  ========  ========
+    #:
+    #: The UX report proposed 9, computed with the +1.64 s drift still applied —
+    #: i.e. a note that fires at 10.6 s. Fixing the clock removes the drift, so
+    #: the *config value* that delivers the behaviour it recommended (7 of 37,
+    #: 8.7 s median on screen) is 11, and 9 would land on the row it rejected.
+    #: The cost is a turn at 10 s showing nothing but the typing indicator; that
+    #: indicator has not lapsed once in three live rounds.
+    progress_after_s: float = 11.0
 
     #: Inline choice buttons under a reply that ended on an unresolved
     #: ambiguity. **On by default since the second live run.** That run drove
@@ -457,7 +501,7 @@ class TelegramConfig:
             token=token,
             owner_ids=ids,
             typing_interval_s=float(_int("KIRANA_TYPING_INTERVAL_S", default=4)),
-            progress_after_s=float(_int("KIRANA_PROGRESS_AFTER_S", default=5)),
+            progress_after_s=_float("KIRANA_PROGRESS_AFTER_S", default=11.0),
             inline_choices=_bool("KIRANA_INLINE_CHOICES", default=True),
             pin_draft=_bool("KIRANA_PIN_DRAFT", default=False),
         )

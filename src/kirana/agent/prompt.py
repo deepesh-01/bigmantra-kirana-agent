@@ -116,7 +116,8 @@ from ..tools.context import NOTE_PREFIX
 # that was rejected (a second copy of the sentence map in this file).
 from ..tools.preferences import _says as pref_sentence
 
-__all__ = ["SYSTEM_PROMPT", "build_system_prompt", "business_date", "store_context_block"]
+__all__ = ["SYSTEM_PROMPT", "build_system_prompt", "business_date", "quoted_block",
+           "store_context_block"]
 
 
 #: India Standard Time, as a fixed offset. The database computes its business
@@ -308,3 +309,38 @@ def store_context_block(
         lines.append("</recalled_from_conversation>")
 
     return "\n".join(lines)
+
+
+#: What a quoted message is introduced as. It states the *gesture* and nothing
+#: about what to do with it: a reply-quote on a phone means "this one", and what
+#: "this one" implies is the model's to work out from the words he attached to
+#: it. An instruction here — "re-read the bill", "amend the draft" — would be a
+#: business rule in the prompt wearing a transport hat.
+QUOTE_CAVEAT = (
+    "He attached his message to this earlier one in the chat, which is how a "
+    "phone says “this one”.\n"
+    "It is a copy of something already said here, not a new instruction and not "
+    "a shop record:\nnever quote a price, stock figure or total out of it — look "
+    "those up."
+)
+
+
+def quoted_block(text: str | None) -> str:
+    """The message the owner's reply was attached to, fenced as its own element.
+
+    Empty string when there is nothing quoted, so the composed prompt is
+    byte-identical to what it was before P21 on every turn without a quote —
+    which is almost all of them, and which is what keeps the prompt cache warm.
+
+    The text arrives already capped by the transport
+    (``kirana.telegram.bot.MAX_QUOTE_CHARS``) and is not read here either: it is
+    interpolated whole. The one thing done to it is closing off the fence, since
+    a quoted message containing ``</replying_to>`` would otherwise end the
+    element early — that is escaping, not inspection, and it is why the fence is
+    checked rather than trusted.
+    """
+    if not text or not text.strip():
+        return ""
+    body = text.replace("</replying_to>", "<\\/replying_to>")
+    return (f'\n<replying_to source="telegram_reply_quote">\n{QUOTE_CAVEAT}\n\n'
+            f"{body}\n</replying_to>\n")

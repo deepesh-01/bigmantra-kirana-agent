@@ -14,6 +14,7 @@ reaches a default-mode record.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,12 @@ from kirana.agent.config import (
     TurnLogConfig,
     telemetry_env,
 )
-from kirana.agent.turnlog import NULL_RECORDER, TurnLog, TurnRecorder
+from kirana.agent.turnlog import (
+    NULL_RECORDER,
+    RECORD_VERSION,
+    TurnLog,
+    TurnRecorder,
+)
 from kirana.agent.turnreport import TurnReport, read_records, render
 
 
@@ -90,7 +96,7 @@ async def test_one_turn_writes_one_record_with_the_shape_the_report_reads(tmp_pa
 
     assert len(records) == 1
     record = records[0]
-    assert record["v"] == 1
+    assert record["v"] == RECORD_VERSION
     assert record["turn_key"] == results[0].turn_key
     assert record["source"] == "console" and record["trigger"] == "console"
     assert record["claim"]["fresh"] is True and record["claim"]["reason"] == "new"
@@ -560,7 +566,7 @@ def write_log(path: Path, records: list[dict[str, Any]]) -> Path:
 
 def synthetic(**overrides: Any) -> dict[str, Any]:
     record = {
-        "v": 1, "ts": "2026-08-02T10:00:00.000Z", "turn_key": "tg:1:1",
+        "v": RECORD_VERSION, "ts": "2026-08-02T10:00:00.000Z", "turn_key": "tg:1:1",
         "chat_id": "1", "owner_id": "7", "update_id": 1,
         "source": "telegram", "trigger": "message", "instance": "h:1:a",
         "ms": {"queue": 200, "claim": 2, "first_send": 4000, "last_send": 4200,
@@ -570,10 +576,11 @@ def synthetic(**overrides: Any) -> dict[str, Any]:
                     "num_turns": 3, "subtype": "success", "stop_reason": None},
         "tools": {"n": 1, "calls": [{"name": "find_products", "at": 10, "ms": 30,
                                      "ok": True}], "refusals": []},
-        "chat": {"sent": 1, "failed": 0, "quoted": False,
-                 "progress_note": {"shown": False, "steps": 0, "deleted": False},
-                 "choices": None, "tap": None, "artifacts": [], "repairs": [],
-                 "telegram_errors": []},
+        "chat": {"sent": 1, "failed": 0, "bubbles": 1, "quoted": False,
+                 "progress_note": {"shown": False, "steps": 0, "deleted": False,
+                                   "visible_ms": None},
+                 "choices": None, "tap": None, "toasts": [], "artifacts": [],
+                 "repairs": [], "telegram_errors": []},
         "cost": {"input": 100, "output": 200, "cache_read": 9000},
         "session": {"id": "s1", "cost_usd": 0.02, "api_cumulative_ms": 3500},
     }
@@ -635,10 +642,24 @@ def test_the_report_survives_a_half_written_last_line(tmp_path):
 
 
 def test_the_report_refuses_a_record_version_it_does_not_know(tmp_path):
-    path = write_log(tmp_path / "t.jsonl", [synthetic(v=2)])
+    path = write_log(tmp_path / "t.jsonl", [synthetic(v=RECORD_VERSION + 1)])
     records, problems = read_records(path)
     assert records == []
-    assert "version 2" in problems[0]
+    assert f"version {RECORD_VERSION + 1}" in problems[0]
+
+
+def test_the_report_reads_the_older_records_and_says_which_they_are(tmp_path):
+    """Version 1 predates the ``silent`` correction, and ``turns-r3.jsonl`` is one.
+
+    Refusing it outright would make the run that produced the fix unreadable by
+    the tool the fix is in; reading it silently would average two definitions of
+    the file's headline number. So it is read, and the difference is printed.
+    """
+    path = write_log(tmp_path / "t.jsonl", [synthetic(v=1), synthetic(turn_key="tg:1:2")])
+    records, problems = read_records(path)
+    assert len(records) == 2 and not problems
+    out = render(path)
+    assert "1 of these records predate the `silent` correction" in out
 
 
 def test_the_report_counts_the_defects_by_name(tmp_path):
@@ -714,3 +735,156 @@ def test_percentiles_are_nearest_rank_and_never_interpolate():
     assert _percentile(values, 0.9) in values
     assert _percentile([], 0.5) is None
     assert _percentile([7], 0.9) == 7
+
+
+# ---------------------------------------------------------------------------
+# I1 / I2 — the headline metric read falsely, and a double tap recorded nothing
+# ---------------------------------------------------------------------------
+
+
+async def tap_run(tmp_path: Path, *, taps: int = 1, data: str | None = None,
+                  text: bool = False):
+    """An offering turn, then ``taps`` taps on its first button. Records back."""
+    from test_agent_ux import FakeBot, FakeCallbackUpdate, FakeUpdate, make_bot
+
+    from kirana.agent.config import TelegramConfig
+
+    async def script(turn):
+        turn.call("find_products", queries=["atta"])
+        await turn.say("Which atta did you mean?")
+
+    log_path = tmp_path / "turns.jsonl"
+    runtime, _ = build_runtime(
+        tmp_path, script, turnlog=TurnLogConfig(path=log_path, include_text=text))
+    try:
+        config = TelegramConfig(token="x", owner_ids=frozenset({"7"}),
+                                typing_interval_s=30.0, progress_after_s=999.0)
+        bot, _ = make_bot(config=config, runtime=runtime)
+        fake = FakeBot()
+        context = type("C", (), {"bot": fake})()
+        await bot.message(FakeUpdate(1, text="add atta"), context)
+        token = data if data is not None else next(iter(bot._choices._entries))
+        for index in range(taps):
+            await bot.on_choice(FakeCallbackUpdate(2 + index, data=token), context)
+    finally:
+        await runtime.aclose()
+    return read_lines(log_path), fake
+
+
+async def test_a_dead_tap_that_answered_the_owner_is_not_recorded_as_silent(tmp_path):
+    """I1. The one number this file exists for, and it was wrong for both cases.
+
+    ``silent`` was ``ran and sent_ok == 0``, and the dead-tap record was emitted
+    *before* the ``STALE_BUTTON`` send that follows it — and was never told about
+    that send. So a tap that put a full sentence on the owner's screen was
+    printed under ``turns that ended silent <- every one of these is a defect``.
+    """
+    records, _fake = await tap_run(tmp_path, data="not-a-token")
+    dead = records[-1]
+
+    assert dead["chat"]["tap"]["reason"] == "unknown"
+    assert dead["chat"]["sent"] == 1, "the STALE_BUTTON send is not in the record"
+    assert dead["chat"]["bubbles"] == 1
+    assert dead["outcome"]["silent"] is False
+    assert "turns that ended silent         0" in render(tmp_path / "turns.jsonl")
+
+
+async def test_a_second_tap_answered_by_a_toast_is_not_silent_either(tmp_path):
+    """The other half. Telegram's own toast is not a message, and it is not nothing."""
+    records, _ = await tap_run(tmp_path, taps=2)
+    second = records[-1]
+
+    assert second["chat"]["tap"]["reason"] == "already_used"
+    assert second["chat"]["sent"] == 0, "a second bubble would be litter"
+    assert second["chat"]["toasts"] == ["already_tapped"]
+    assert second["outcome"]["silent"] is False
+
+
+async def test_a_second_tap_says_which_button_was_tapped(tmp_path):
+    """I2. ``claim`` returned no entry on ``already_used``, so the record was blank.
+
+    ``{"from_turn": null, "index": null}`` cannot be joined back to the turn that
+    offered the keyboard, which is exactly the reconciliation a double tap is
+    worth counting for.
+    """
+    records, _ = await tap_run(tmp_path, taps=2)
+    offered, first, second = records
+
+    assert second["chat"]["tap"]["from_turn"] == offered["turn_key"]
+    assert second["chat"]["tap"]["index"] == 0
+    assert second["chat"]["tap"]["index"] == first["chat"]["tap"]["index"]
+    assert isinstance(second["chat"]["tap"]["label_chars"], int)
+
+
+async def test_a_successful_tap_records_its_toast_too(tmp_path):
+    """``query.answer`` shows the chosen sentence as a toast before the turn runs."""
+    records, _ = await tap_run(tmp_path)
+    assert records[-1]["chat"]["toasts"] == ["choice"]
+
+
+# ---------------------------------------------------------------------------
+# the three fields the critic computed by hand
+# ---------------------------------------------------------------------------
+
+
+async def test_the_note_reports_how_long_it_was_on_screen(tmp_path):
+    """``first_send − progress``, done once here instead of by hand per turn."""
+    from test_agent_ux import FakeBot, FakeUpdate, make_bot
+
+    from kirana.agent.config import TelegramConfig
+
+    async def script(turn):
+        await asyncio.sleep(0.4)
+        await turn.say("Done.")
+
+    log_path = tmp_path / "turns.jsonl"
+    runtime, _ = build_runtime(tmp_path, script, turnlog=TurnLogConfig(path=log_path))
+    try:
+        config = TelegramConfig(token="x", owner_ids=frozenset({"7"}),
+                                typing_interval_s=30.0, progress_after_s=0.0)
+        bot, _ = make_bot(config=config, runtime=runtime)
+        await bot.message(FakeUpdate(1, text="hello"),
+                          type("C", (), {"bot": FakeBot()})())
+    finally:
+        await runtime.aclose()
+
+    note = read_lines(log_path)[0]["chat"]["progress_note"]
+    assert note["shown"] is True
+    assert isinstance(note["visible_ms"], int) and note["visible_ms"] >= 200
+
+
+async def test_a_turn_counts_the_bubbles_it_left_on_screen(tmp_path):
+    """Prose sends plus files. Nothing in the record stated this."""
+    from test_agent_ux import invoice_envelope
+
+    log_path = tmp_path / "turns.jsonl"
+    log = TurnLog(TurnLogConfig(path=log_path))
+    recorder = log.recorder(turn_key="t", chat_id="1", owner_id="7", update_id=1,
+                            source="telegram", trigger="message")
+    recorder.note_claim("new", fresh=True, replay=False)
+    recorder.note_sent(ok=True, message_id=11)
+    recorder.note_artifact(kind="invoice_pdf", size=1, caption=True, upload_ms=5, ok=True)
+    recorder.note_artifact(kind="deck", size=1, caption=True, upload_ms=5, ok=False)
+    recorder.emit()
+    assert invoice_envelope  # the import is the fixture's, not this assertion's
+
+    record = read_lines(log_path)[0]
+    assert record["chat"]["sent"] == 1
+    assert record["chat"]["bubbles"] == 2, "one sentence and one file that landed"
+    assert "bubbles left on screen" in render(log_path)
+
+
+async def test_the_record_says_which_message_the_keyboard_landed_on(tmp_path):
+    """Without it, the split-reply risk cannot be checked from the file.
+
+    ``_offer_choices`` attaches the keyboard to ``sink.last_message_id`` — the
+    *last* chunk of the reply — while the question that the buttons answer is in
+    the first. The longest reply of the third run was 2,809 characters against a
+    3,900 limit, so it has never happened; ``on_chunk`` is what would say so.
+    """
+    records, _ = await tap_run(tmp_path)
+    choices = records[0]["chat"]["choices"]
+
+    assert choices["attached"] is True
+    assert isinstance(choices["message_id"], int)
+    assert choices["on_chunk"] == 1, "the keyboard is on the only chunk of the reply"

@@ -52,6 +52,7 @@ from .config import TurnLogConfig
 
 __all__ = [
     "NULL_RECORDER",
+    "READABLE_VERSIONS",
     "RECORD_VERSION",
     "NullTurnRecorder",
     "TurnLog",
@@ -63,7 +64,19 @@ log = logging.getLogger(__name__)
 #: Bumped when a field changes meaning, so a mixed file can still be read. The
 #: report script refuses a version it does not know rather than averaging over
 #: two different definitions of ``ms.first_send``.
-RECORD_VERSION = 1
+#:
+#: **2** — ``outcome.silent`` changed meaning. In version 1 it was "no prose left
+#: the sink", which called a dead tap silent even when the transport had answered
+#: it with a sentence; it is now "the chat shows nothing for this turn", counting
+#: files and Telegram toasts as well as prose. New in 2: ``chat.bubbles``,
+#: ``chat.toasts``, ``chat.progress_note.visible_ms``, ``chat.choices.message_id``
+#: and ``chat.choices.on_chunk``. The report reads version 1 files still — the
+#: third UX round is one — and says out loud which definition it is printing.
+RECORD_VERSION = 2
+
+#: Versions the report can read. A version-1 file predates the ``silent`` fix, so
+#: it is read and flagged rather than silently mixed in.
+READABLE_VERSIONS = (1, 2)
 
 #: Token keys copied out of ``ResultMessage.usage``, and what they are called in
 #: the record. These **are** per turn — measured, not assumed; see the note on
@@ -97,12 +110,16 @@ class NullTurnRecorder:
     def note_claim(self, reason: str, *, fresh: bool, replay: bool) -> None: ...
     def attach_calls(self, calls: list[Any]) -> None: ...
     def note_outcome(self, outcome: Any) -> None: ...
-    def note_sent(self, *, ok: bool, quoted: bool = False) -> None: ...
-    def note_progress_note(self, *, shown: bool, steps: int, deleted: bool) -> None: ...
+    def note_sent(self, *, ok: bool, quoted: bool = False,
+                  message_id: int | None = None) -> None: ...
+    def note_progress_note(self, *, shown: bool, steps: int, deleted: bool,
+                           visible_ms: int | None = None) -> None: ...
     def note_progress_shown(self) -> None: ...
-    def note_choices(self, *, offered: int, attached: bool) -> None: ...
+    def note_choices(self, *, offered: int, attached: bool,
+                     message_id: int | None = None) -> None: ...
     def note_tap(self, *, from_turn: str | None, index: int | None,
                  label: str | None, reason: str) -> None: ...
+    def note_toast(self, kind: str) -> None: ...
     def note_artifact(self, *, kind: str | None, size: int | None, caption: bool,
                       upload_ms: int | None, ok: bool) -> None: ...
     def note_telegram_error(self, exc: BaseException, *, where: str) -> None: ...
@@ -193,9 +210,19 @@ class TurnRecorder(NullTurnRecorder):
         self._sent_ok = 0
         self._sent_failed = 0
         self._quoted = False
-        self._progress: dict[str, Any] = {"shown": False, "steps": 0, "deleted": False}
+        self._progress: dict[str, Any] = {"shown": False, "steps": 0, "deleted": False,
+                                          "visible_ms": None}
         self._choices: dict[str, Any] = {}
         self._tap: dict[str, Any] = {}
+        #: Every message id this turn put in the chat, in order. Ids, never text.
+        #: Held so the record can say *which* of them the choice keyboard landed
+        #: on — the fact that decides whether a split reply put the buttons on a
+        #: chunk that does not contain the question they answer.
+        self._message_ids: list[int] = []
+        #: Telegram's own callback-answer popups. Not messages, and not nothing:
+        #: a tap refused with a toast has told the owner something, and ``silent``
+        #: used to print that turn as a defect.
+        self._toasts: list[str] = []
         self._artifacts: list[dict[str, Any]] = []
         self._tg_errors: list[str] = []
         self._repairs: list[str] = []
@@ -286,13 +313,19 @@ class TurnRecorder(NullTurnRecorder):
     # -- the transport's half ----------------------------------------------
 
     @_guard
-    def note_sent(self, *, ok: bool, quoted: bool = False) -> None:
+    def note_sent(self, *, ok: bool, quoted: bool = False,
+                  message_id: int | None = None) -> None:
         """One piece of prose handed to the chat, and whether it landed.
 
         Called from inside the sink, at the moment the send returns — so
         ``first_send`` is when the owner's phone could first have shown
         something, not when this process decided to speak. Those differ by an
         API round trip, and the round trip is on the owner's side of the wait.
+
+        Also called by the transport for the sentences the *sink* never sees —
+        the stale-button reply above all. That one was the whole of defect I1:
+        the record was written before the send and never told about it, so a tap
+        that put a full sentence on the owner's screen was counted as silence.
         """
         now = time.monotonic()
         if ok:
@@ -301,8 +334,22 @@ class TurnRecorder(NullTurnRecorder):
                 self._first_send = now
             self._last_send = now
             self._quoted = self._quoted or quoted
+            if isinstance(message_id, int):
+                self._message_ids.append(message_id)
         else:
             self._sent_failed += 1
+
+    @_guard
+    def note_toast(self, kind: str) -> None:
+        """A Telegram callback-answer popup. The *kind*, never the words.
+
+        ``choice`` is the chosen sentence echoed back on a live tap;
+        ``already_tapped`` is the refusal on a second tap of the same button.
+        Both are feedback about a tap rather than a turn, which is why they are
+        toasts and not bubbles — and why they are counted separately from
+        ``chat.sent`` while still being enough to make a turn not silent.
+        """
+        self._toasts.append(kind)
 
     @_guard
     def note_progress_shown(self) -> None:
@@ -319,12 +366,34 @@ class TurnRecorder(NullTurnRecorder):
             self._progress_at = time.monotonic()
 
     @_guard
-    def note_progress_note(self, *, shown: bool, steps: int, deleted: bool) -> None:
-        self._progress = {"shown": shown, "steps": steps, "deleted": deleted}
+    def note_progress_note(self, *, shown: bool, steps: int, deleted: bool,
+                           visible_ms: int | None = None) -> None:
+        """The note, at the end of the turn it described.
+
+        ``visible_ms`` is the field the third UX round wanted and did not have.
+        It was reconstructed by hand as ``first_send − progress`` for twenty-one
+        turns in order to decide whether the note was helping or strobing, and
+        the answer — nine of those under 2 s, seven under 1 s, the shortest 0.5 s
+        — was the round's blocking defect. It is one subtraction and
+        :class:`~kirana.telegram.bot._Activity` already holds both ends of it.
+        """
+        self._progress = {"shown": shown, "steps": steps, "deleted": deleted,
+                          "visible_ms": visible_ms}
 
     @_guard
-    def note_choices(self, *, offered: int, attached: bool) -> None:
-        self._choices = {"offered": offered, "attached": attached}
+    def note_choices(self, *, offered: int, attached: bool,
+                     message_id: int | None = None) -> None:
+        """Buttons offered, and which message they were drawn on.
+
+        The message id is the missing half. ``_offer_choices`` attaches the
+        keyboard to the *last* piece of the reply, and a reply long enough to be
+        split puts the question in the first piece and the buttons on the second.
+        It has not happened — the longest reply of the third run was 2,809
+        characters against a 3,900 limit — and without this field there is no way
+        to say so from the file rather than from a screenshot.
+        """
+        self._choices = {"offered": offered, "attached": attached,
+                         "message_id": message_id}
 
     @_guard
     def note_tap(self, *, from_turn: str | None, index: int | None,
@@ -381,6 +450,12 @@ class TurnRecorder(NullTurnRecorder):
         ran = not self._outcome.get("deduped", False)
         calls = [_call_json(call) for call in list(self._calls)]
         codes = [call["code"] for call in calls if call.get("code")]
+        # Everything this turn left standing in the chat: pieces of prose that
+        # Telegram took, plus files that landed. Nothing in the record stated
+        # this, so "how many bubbles did one thought cost" — F7, three rounds
+        # running — was counted off a screenshot every time.
+        files = sum(1 for artifact in self._artifacts if artifact.get("sent"))
+        bubbles = self._sent_ok + files
 
         record: dict[str, Any] = {
             "v": RECORD_VERSION,
@@ -409,10 +484,15 @@ class TurnRecorder(NullTurnRecorder):
                 "subtype": self._model.get("subtype"),
                 "stop_reason": self._model.get("stop_reason"),
                 "permission_denials": self._model.get("permission_denials", 0),
-                # The one field this file exists for. A turn that ran the model
-                # and delivered nothing is the defect the critic could not
-                # distinguish from Telegram Web hiding a message.
-                "silent": bool(ran and self._sent_ok == 0),
+                # The one field this file exists for, and it read falsely for a
+                # whole round. It was `ran and sent_ok == 0`, which is not "the
+                # owner got nothing" but "no prose left the sink" — so a tap on
+                # a dead button, answered with a full sentence sent from the
+                # transport rather than through the sink, was printed under
+                # `turns that ended silent <- every one of these is a defect`.
+                # A turn is silent when the chat shows nothing for it: no
+                # bubble, no file, and not even a toast.
+                "silent": bool(ran and bubbles == 0 and not self._toasts),
             },
             "tools": {
                 "n": len(calls),
@@ -423,11 +503,14 @@ class TurnRecorder(NullTurnRecorder):
             "chat": {
                 "sent": self._sent_ok,
                 "failed": self._sent_failed,
+                # Prose plus files: what the turn actually left on screen.
+                "bubbles": bubbles,
                 "quoted": self._quoted,
                 "progress_note": self._progress,
-                "choices": self._choices or None,
+                "choices": self._choices_json(),
                 "tap": {k: v for k, v in self._tap.items() if not k.startswith("_")}
                        or None,
+                "toasts": self._toasts,
                 "artifacts": self._artifacts,
                 "repairs": self._repairs,
                 "telegram_errors": self._tg_errors,
@@ -449,6 +532,22 @@ class TurnRecorder(NullTurnRecorder):
                 "tapped": self._tap.get("_label"),
             }
         return record
+
+    def _choices_json(self) -> dict[str, Any] | None:
+        """The keyboard, and which piece of the reply it landed on.
+
+        ``on_chunk`` is 1 when the buttons are on the first message the turn
+        sent, 2 when they are on the second, and so on — ``null`` when the id is
+        not one this turn sent, which is itself worth seeing. A value greater
+        than 1 is the split-reply defect happening.
+        """
+        if not self._choices:
+            return None
+        out = dict(self._choices)
+        message_id = out.get("message_id")
+        out["on_chunk"] = (self._message_ids.index(message_id) + 1
+                           if message_id in self._message_ids else None)
+        return out
 
     def emit(self) -> None:
         """Write the record. Idempotent, and never raises."""

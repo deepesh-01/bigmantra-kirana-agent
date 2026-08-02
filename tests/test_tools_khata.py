@@ -236,3 +236,79 @@ class TestLookup:
         data = agent.ok("find_customers")
         assert data["total_outstanding"]["display"] == "₹84.00"
         assert data["customers"][0]["owes_the_shop"] is True
+
+
+class TestCreditWithNoLimit:
+    """L5. ₹6,298 went onto a fresh khata page with no challenge at all.
+
+    That is the design working: ``credit_limit_paise`` is NULL, and NULL means
+    *the owner has not set one*, which cannot mean "refuse" — a shopkeeper who
+    has never typed a number would find his own credit book locked. Nor may the
+    tool invent a threshold: a rupee figure this code chose would be a business
+    rule the shop never agreed to, arriving as a confirmation prompt (D268).
+
+    What was missing is not a guard, it is *visibility*. The result said the new
+    balance and stayed silent about the fact that nothing had checked it.
+    """
+
+    def test_a_credit_sale_with_no_limit_says_nothing_capped_it(self, agent, sku):
+        agent.ok("create_customer", name="Ramesh")
+        agent.turn("tg:7:200")
+        bill_id = agent.ok("open_bill", customer_name="Ramesh")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill_id),
+                 lines=[{"sku_code": sku("maggi"), "quantity": "6"}])
+        agent.turn("tg:7:201")
+        data = agent.ok("finalize_bill", bill_id=str(bill_id),
+                        payments=[{"mode": "khata"}], customer_name="Ramesh")
+        khata = data["khata"]
+        assert khata["credit_limit"] is None
+        assert khata["balance_now"]["display"] == "₹84.00"
+        assert "no credit limit" in khata["_note"].lower()
+        assert "set_credit_limit" in khata["_note"], "say what would change it"
+
+    def test_a_sale_under_an_existing_limit_reports_the_headroom(self, agent, sku):
+        agent.ok("create_customer", name="Suresh", credit_limit_rupees="500")
+        agent.turn("tg:7:210")
+        bill_id = agent.ok("open_bill", customer_name="Suresh")["bill"]["bill_id"]
+        agent.ok("add_bill_lines", bill_id=str(bill_id),
+                 lines=[{"sku_code": sku("maggi"), "quantity": "6"}])
+        agent.turn("tg:7:211")
+        data = agent.ok("finalize_bill", bill_id=str(bill_id),
+                        payments=[{"mode": "khata"}], customer_name="Suresh")
+        khata = data["khata"]
+        assert khata["credit_limit"]["display"] == "₹500.00"
+        assert khata["headroom"]["display"] == "₹416.00"
+
+    def test_a_limit_can_be_set_on_a_page_that_already_exists(self, agent):
+        """Without this, NULL is permanent for every customer already on the
+        books: ``create_customer`` was the only tool that took a limit."""
+        agent.ok("create_customer", name="Ramesh")
+        agent.turn("tg:7:220")
+        data = agent.ok("set_credit_limit", customer_name="Ramesh",
+                        limit_rupees="2000")
+        assert data["credit_limit"]["display"] == "₹2,000.00"
+        assert data["previous_limit"] is None
+        agent.turn("tg:7:221")
+        shown = agent.ok("get_khata_statement", customer_name="Ramesh")
+        assert shown["credit_limit"]["display"] == "₹2,000.00"
+
+    def test_removing_a_limit_is_explicit_and_says_what_it_now_means(self, agent):
+        agent.ok("create_customer", name="Ramesh", credit_limit_rupees="2000")
+        agent.turn("tg:7:230")
+        data = agent.ok("set_credit_limit", customer_name="Ramesh", limit_rupees="0")
+        assert data["credit_limit"] is None
+        assert data["previous_limit"]["display"] == "₹2,000.00"
+        assert "no limit" in data["_note"].lower()
+
+    def test_a_limit_below_what_is_already_owed_is_refused_with_both_figures(
+            self, agent, sku):
+        agent.ok("create_customer", name="Ramesh")
+        agent.turn("tg:7:240")
+        agent.ok("record_khata_charge", customer_name="Ramesh",
+                 amount_rupees="500", reason="pichhle hafte ka udhaar")
+        agent.turn("tg:7:241")
+        r = agent.refusal("set_credit_limit", customer_name="Ramesh",
+                          limit_rupees="200")
+        assert r["code"] == "BAD_AMOUNT"
+        assert r["details"]["balance"]["display"] == "₹500.00"
+        assert r["details"]["limit"]["display"] == "₹200.00"
