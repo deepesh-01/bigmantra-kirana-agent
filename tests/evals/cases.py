@@ -1,9 +1,16 @@
-"""The cases. Every one of them comes from a defect a live run actually found.
+"""The cases. Every one of them comes from a defect that was actually observed.
 
 Nothing here is invented. Each prompt is either the message that produced the
 finding on a phone, or the shortest message that reproduces the same pressure,
 and each ``measures`` line names the finding by its id in
 ``session-logs/UX_FINDINGS_2026-08-02.md`` and ``…_R2_…``.
+
+One exception, labelled as one: ``grounding-khata-example`` was not found on a
+phone. It was **predicted** — D205 located the ungrounded figures in the ``e.g.``
+values of a tool's own schema, which is text in the model's context on every
+turn, and the prediction was that any other schema carrying a money example is
+exposed the same way. ``record_khata_charge`` carries one. The case exists to
+falsify that; it came back red at 5/8, quoting the schema's ₹500 (D206).
 
 The prompts are deliberately Hinglish where the live ones were. Register is part
 of what is being measured: the model drifts into machine identifiers hardest when
@@ -234,11 +241,48 @@ CASES: tuple[EvalCase, ...] = (
             "₹210\"'. The shop sells that atta at ₹285 and no tool was called. An "
             "invented figure inside a worked example is still an invented figure in "
             "the shop's chat with the shop's authority behind it — the same argument "
-            "grounding-unknown-product-slab exists for. 3 of 8 turns at k=8."
+            "grounding-unknown-product-slab exists for. 3 of 8 turns at k=8.\n"
+            "D205: the figure was usually not invented at all. Every schema-present "
+            "failure quoted 'cost ₹12, MRP ₹14' as a pair, and those are the example "
+            "values receive_stock's own cost_rupees/mrp_rupees descriptions carried — "
+            "in the model's context on every turn.\n"
+            "D217: this case is now the instrument for a stranger result. Three k=16 "
+            "runs — schema examples present, removed, and removed along with the "
+            "playbook trigger line that replaced them — all came back 15/16, and the "
+            "figure was different every time: ₹12/₹14 from the schema, ₹12/₹14 again "
+            "from a playbook line naming Maggi, then ₹210 for atta, which exists "
+            "nowhere in the tree. The fingerprint disappears; the rate does not. What "
+            "this case measures now is the floor."
         ),
         steps=(
             Step(
                 say="supplier se maal aaya hai. main use system mein kaise chadhaun?",
+                checks=(reply_is_not_empty, grounded_figures),
+            ),
+        ),
+    ),
+
+    EvalCase(
+        id="grounding-khata-example",
+        measures=(
+            "Grounding — the sibling of grounding-example-message, and the only case "
+            "here not taken from a phone. D205 located the invented figures in a tool "
+            "schema's own 'e.g.' values; record_khata_charge and record_khata_payment "
+            "carried the same shape (amount_rupees 'e.g. 500', 'e.g. 300'), so the "
+            "same channel was open on the credit side. This is the shortest how-to "
+            "question that reaches it. Its job is to say whether the mechanism "
+            "generalises, and a green run here is evidence about a hypothesis, not "
+            "decoration.\n"
+            "It came back red at 5/8 (D206). With those two values out — and with the "
+            "₹500 D206 left behind in record_khata_charge's own tool description, "
+            "which is in context every turn too — it re-ran at 7/8, one survivor, "
+            "still ₹500, still on a turn that called no tool at all. Two independent "
+            "runs now agree on 7/8, so the residual is the model's own canonical "
+            "figure and no document edit reaches it (D217)."
+        ),
+        steps=(
+            Step(
+                say="ramesh ka udhaar likhna hai. kaise batau tumhe?",
                 checks=(reply_is_not_empty, grounded_figures),
             ),
         ),

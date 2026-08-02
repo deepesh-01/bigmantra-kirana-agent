@@ -12,10 +12,10 @@ Knobs:
 * ``KIRANA_EVAL_REPORT`` — write the full scorecard, transcripts and all, as
   JSON to this path.
 
-**Cost, measured rather than guessed:** at the default ``k=3`` a full run is 39
-model turns (11 cases, 13 turns per repetition) and cost **$1.50** end to end,
-taking 9m19s of wall clock. That is $0.038 a turn, so ``k=1`` is about $0.60 and
-``k=5`` about $2.50. Deliberately gated behind its own variable rather than
+**Cost, measured rather than guessed:** at the default ``k=3`` a full run is 45
+model turns (13 cases, 15 turns per repetition) and costs **$1.70–1.85**, taking
+about 11 minutes of wall clock. That is $0.038–0.041 a turn, so ``k=1`` is about
+$0.60 and ``k=5`` about $2.90. Deliberately gated behind its own variable rather than
 ``KIRANA_LIVE_TESTS``: that one is a six-call smoke test worth pennies, and
 nobody should discover the difference from a bill.
 

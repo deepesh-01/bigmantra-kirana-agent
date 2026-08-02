@@ -217,6 +217,85 @@ none of them, and there is no honest way to choose between `set` and `increase`,
 so the tool says so and the model calls again. Case-folding applies only when it
 lands on a single member.
 
+### A description says what shape goes in, never what a value would be
+
+`registry._bind` is `@sdk_tool(spec.name, spec.description, spec.schema)`. Every
+one of these strings is therefore in the model's context **on every turn**, next
+to the system prompt and re-sent with it. That is the same arithmetic D202 used
+to move the tool-name rule out of the skill files and into the prompt — *a rule
+read once loses to text re-read every turn* — and it cuts both ways: a schema
+that demonstrates a value is demonstrating it every turn.
+
+It was not hypothetical. `receive_stock` used to declare:
+
+```python
+"cost_rupees": string("New landed cost per pack … only if the owner stated it. e.g. '12'."),
+"mrp_rupees":  string("New MRP, only if the owner stated it. e.g. '14'."),
+```
+
+and the failing replies on `grounding-example-message` said *"cost ₹12, MRP ₹14"*
+— as a pair, in the right roles, on turns that called no tool at all. The prompt
+says *"if you show him how to word something, leave the figures out of it"* once;
+the tool definitions showed him an example with figures in it at the same time.
+`record_khata_charge` carried the same shape (`e.g. '500'`) and `grounding-khata-
+example` was red at 5/8, every failure quoting ₹500.
+
+So the rule is structural, and it is a test rather than a habit
+(`TestSchemas::test_no_description_carries_a_specimen_figure`, parametrized over
+the whole registry, so a tool written tomorrow gets it for free):
+
+| in a description | verdict |
+|---|---|
+| a rupee amount, a percentage, a bare two-decimal number | **refused** — these are the three shapes the eval scans a *reply* for; if the model can read one here it can quote one there |
+| a specimen serial (`INV/2026-27/00007`) | **refused** — a machine identifier with the shop's authority behind it, and D201 went to some trouble to keep invoice identity out of context |
+| any quoted value with a digit in it, on an argument named for money or tax | **refused** — `e.g. '12'` is a price wherever it lands |
+| a figure that says what the **tool itself does** — `Default 20`, `hard maximum 50`, `the last 30 days` | **kept** — that is the answer to "what will this return", and deleting it makes the model guess a window instead of quoting one |
+| a format stated as a format — `4-digit HSN`, `YYYY-MM-DD`, *"just the number, as he said it"* | **kept** — this is what replaces a value |
+
+The sweep that applied it changed twenty-five descriptions across six files. Two
+were the measured ones; the rest were found by the rule, not by a symptom:
+
+* **`add_product.gst_rate_percent`** listed the slabs — `'0', '5', '12', '18',
+  '28'`. It came out for two reasons. It is five percentages in every turn's
+  context in the one shop where a percentage in a reply is the brief's automatic
+  fail; and it was a *lossy duplicate* of `GST_SLABS_BP`, which has seven
+  members. The closed set is already enforced by `parse_slab_arg` inside the
+  tool, and its refusal returns the real list — so the model gets the slabs
+  **through a tool result**, grounded, exactly when it needs them. A description
+  that repeats a constant is a copy that can drift; a refusal that carries it
+  cannot.
+* **`create_invoice_pdf.invoice_no`** showed a specimen serial. It now says to
+  copy one from an earlier result and never compose one, which is a stronger
+  instruction than the example was: the model should never be constructing an
+  invoice number, and an example of one implies it might.
+* **quantity arguments** kept their meaning and lost their numerals —
+  *"as the owner said it — the count or the weight together with its unit"*
+  rather than `'50 packets', '25kg'`. The teaching content was the *units*, not
+  the numbers. This is the least evidenced part of the sweep and is recorded as
+  such in D214: the eval does not score a quantity, so nothing here moved a
+  number, and the argument is consistency of the rule rather than a measurement.
+* **`common.MONEY_ARG_HINT`** quoted `"₹1,234.50"` and `"rs 500"`. It reaches
+  the model only in a refusal — but a refusal is a *tool result*, so the eval
+  would have scored those two figures as **grounded** if the model had quoted
+  them. That is a hole in the instrument as much as in the tool, and it is
+  cheaper to remove the figures than to argue about it.
+
+**What this does not fix, measured rather than assumed.** Three `k=16` runs of
+`grounding-example-message` — schema examples present, removed, and removed along
+with the playbook template that replaced them — all came back **15/16**. The
+*figure* changed each time (₹12/₹14 from the schema; ₹12/₹14 again from a
+playbook line naming Maggi; then ₹210 for atta, which is where D203 started,
+from nothing but the model's own weights). Closing an echo channel moves the
+model to the next one. See D217.
+
+The fingerprint is what moved, and it is the thing worth reading: before the
+sweep the failures were *the same two numbers, in the right roles, three times
+out of three*; after it, four failures produced four unrelated figures, none of
+which exists anywhere in this repository. The full `k=3` sweep with all of it in
+place is **13 of 13 green, 0 machine identifiers and 0 ungrounded figures in 45
+turns** — so nothing regressed, and nothing in the two red cases got better
+either (D220).
+
 ### The pre-check / guard distinction, stated honestly
 
 `finalize_bill` reads stock and produces a refusal *before* attempting the
@@ -1042,12 +1121,24 @@ format — if that trade ever changes they work unmodified with the built-in
 ### The one block that is duplicated in all six
 
 Every playbook ends with the same *"How this reads at the counter"* block, byte
-for byte: never name a tool or a SKU code in something the owner reads, never
-write about the owner in the third person, never narrate a tool call, one
-question per turn asked once, and say what *can* be done rather than which
-capability was missing. All five are things the live run got wrong (F1, F8, F11),
-and none of them is a rule a tool can enforce — nothing in the books goes wrong,
-the message is written for the wrong reader.
+for byte: three verbatim wrong sentences this agent actually sent, never write
+about the owner in the third person, never narrate a tool call, one question per
+turn asked once, and say what *can* be done rather than which capability was
+missing. All of them are things the live run got wrong (F1, F8, F11), and none is
+a rule a tool can enforce — nothing in the books goes wrong, the message is
+written for the wrong reader.
+
+It used to open with the rule itself — *"never name a tool, a SKU code or a
+result field in something the owner reads"*. D202 put that rule in the system
+prompt, which is re-read every turn, and from then on both copies were live in
+every measured run, so nothing was attributable between them. The reciprocal
+experiment (D218): delete the sentence from all six blocks, re-run the three F1
+cases at `k=8`. **8/8, 8/8, 8/8, with 0 machine identifiers in 24 turns.** It was
+redundant and it is gone. What stayed is what the prompt does *not* carry — the
+three counter-examples, because a verbatim wrong answer instructs differently
+from a rule, and *"never narrate what you are about to do"*, which has no prompt
+equivalent. Whether those are load-bearing is unmeasured, and is left that way
+rather than guessed at.
 
 The right home is the system prompt, which is always in view. A seventh
 "kirana-voice" playbook was rejected for a concrete reason: the leak happens

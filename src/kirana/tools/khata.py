@@ -232,16 +232,17 @@ def create_customer(ctx: ToolContext, conn: sqlite3.Connection, *, name: str,
            "the customer must already exist",
            "no stock moves; the reply must say so"),
     description=(
-        "Put an amount on a customer's credit with no bill behind it — 'put ₹500 on "
-        "Ramesh's credit'. Use this only when the owner states a lump sum. If they are "
-        "listing goods, build a bill and finalize it with mode 'khata' instead, so the "
+        "Put an amount on a customer's credit with no bill behind it — 'put this much "
+        "on Ramesh's credit'. Use this only when the owner states a lump sum. If they "
+        "are listing goods, build a bill and finalize it with mode 'khata' instead, so the "
         "stock moves and the sale is taxed. NOTHING IS DECREMENTED FROM STOCK here; say "
         "that in the reply."
     ),
     schema=obj(
         {
             "customer_name": string("Whose page. Must already exist."),
-            "amount_rupees": string("The amount going on credit, e.g. '500'."),
+            "amount_rupees": string(
+                "The amount going on credit. Just the number, as he said it."),
             "reason": string("What it is for, in the owner's words. Mandatory."),
         },
         required=["customer_name", "amount_rupees", "reason"],
@@ -301,8 +302,9 @@ def record_khata_charge(ctx: ToolContext, conn: sqlite3.Connection, *,
            "the ledger entry is written by a trigger on payments, not by this tool",
            "idempotent: a redelivered 'Ramesh paid 300' does not credit twice"),
     description=(
-        "Record a customer settling their khata — 'Ramesh paid ₹300'. The ledger entry "
-        "is posted by the database from the payment, so the book cannot be missed. "
+        "Record a customer settling their khata — 'Ramesh paid, put it against his "
+        "khata'. The ledger entry is posted by the database from the payment, so the "
+        "book cannot be missed. "
         "Refused if there is no such customer, and separately if that customer owes "
         "nothing. Paying more than is owed is refused until confirmed, then recorded as "
         "an advance."
@@ -310,7 +312,7 @@ def record_khata_charge(ctx: ToolContext, conn: sqlite3.Connection, *,
     schema=obj(
         {
             "customer_name": string("Who paid."),
-            "amount_rupees": string("How much, e.g. '300'."),
+            "amount_rupees": string("How much he paid. Just the number, as he said it."),
             # The sentence matters as much as the list. A refused enum hands the
             # description back to the model in `argument_means`, so the reason
             # 'khata' is missing travels with the refusal instead of leaving it

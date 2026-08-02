@@ -274,8 +274,9 @@ def get_preferences(ctx: ToolContext, conn: sqlite3.Connection, *,
            ("format validation (GSTIN, state code, payment mode) is the schema's, "
            "not duplicated here")),
     description=(
-        "Remember a standing setting — 'always assume UPI unless I say cash', "
-        "'default atta = Aashirvaad 5kg', the shop's GSTIN. Saved against this owner "
+        "Remember a standing setting — 'always assume UPI unless I say cash', which "
+        "brand a bare word like 'atta' should mean, the shop's GSTIN. Saved against "
+        "this owner "
         "and applied in every future chat. Only real preference keys are accepted; an "
         "unknown key is refused with the list of real ones, so do not invent settings. "
         "A 'note_<word>' key stores free text the owner asked you to remember; it is "

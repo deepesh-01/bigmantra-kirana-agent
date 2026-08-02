@@ -68,8 +68,8 @@ __all__: list[str] = []
     schema=obj(
         {
             "queries": arr(
-                "What the owner called the items, one entry each, in their words. "
-                "'2kg sugar' is fine — a leading quantity is peeled off and handed back.",
+                "What the owner called the items, one entry each, in their words. A "
+                "leading quantity is fine — it is peeled off and handed back.",
                 string("an item as the owner said it"), min_items=1,
             ),
             "include_inactive": boolean(
@@ -110,7 +110,7 @@ def find_products(ctx: ToolContext, conn: sqlite3.Connection, *,
     description=(
         "The recent movement history for one SKU — receipts, sales, adjustments — with "
         "the running balance after each. Use it when the owner disputes a quantity "
-        "('sugar can't be down to 8kg') or asks what happened to an item."
+        "('sugar can't be that low, surely') or asks what happened to an item."
     ),
     schema=obj(
         {
@@ -433,8 +433,8 @@ def list_catalogue(ctx: ToolContext, conn: sqlite3.Connection, *, page: int = 1,
         "Book a delivery in. One call per delivery, all lines together, so the whole "
         "delivery lands atomically. Cost/MRP/selling price are optional per line and "
         "update the catalogue only when the owner actually said them — omit them and "
-        "the existing prices stand. Quantities are what the owner said: '50 packets', "
-        "'25 kg', '2 dozen'."
+        "the existing prices stand. Quantities are what the owner said, in his own "
+        "words and units — packets, kilos, dozens, whatever he counted in."
     ),
     schema=obj(
         {
@@ -442,12 +442,15 @@ def list_catalogue(ctx: ToolContext, conn: sqlite3.Connection, *, page: int = 1,
                 "One entry per SKU in the delivery.",
                 obj({
                     "sku_code": string("Exact sku_code from find_products."),
-                    "quantity": string("As the owner said it: '50 packets', '25kg'."),
+                    "quantity": string(
+                        "As the owner said it — the count or the weight together with "
+                        "its unit, in one string."),
                     "cost_rupees": string(
                         "New landed cost per pack (or per kg for loose), tax-inclusive, "
-                        "only if the owner stated it. e.g. '12'."),
+                        "only if the owner stated it. Just the number, as he said it."),
                     "mrp_rupees": string(
-                        "New MRP, only if the owner stated it. e.g. '14'."),
+                        "New MRP, only if the owner stated it. Just the number, as he "
+                        "said it."),
                     "sell_price_rupees": string(
                         "New shelf price if different from MRP. Defaults to the MRP when "
                         "an MRP is given and no shelf price is."),
@@ -645,17 +648,19 @@ ADD_PRODUCT_MUST_HAVE: tuple[str, ...] = (
         + ". Ask for all of them in one breath before calling — asking for some, then "
         "discovering the rest one refusal at a time, costs the owner a message each. "
         "Read what he has already told you first: the pack size is usually inside the "
-        "name he said ('Colgate Strong Teeth 100g' is a 100g pack), and never ask again "
-        "for something he has typed. If he does not know the HSN, call without it and "
+        "name he said, and never ask again for something he has typed. If he does not "
+        "know the HSN, call without it and "
         "the refusal offers codes already used by similar items in this shop — that is "
         "a way to help him choose, not a way to skip it."
     ),
     schema=obj(
         {
-            "name": string("Full product name as it should print on an invoice, "
-                           "e.g. 'Amul Butter 100g'."),
+            "name": string("Full product name as it should print on an invoice: brand, "
+                           "variant and pack size, the way it reads on the packet."),
             "gst_rate_percent": string(
-                "The slab the OWNER stated: '0', '5', '12', '18', '28'. Do not infer one."),
+                "The slab the OWNER stated, as a percentage. Do not infer one. Only a "
+                "real GST slab is accepted; anything else is refused, and the refusal "
+                "comes back with the real slabs so he can pick."),
             "mrp_rupees": string("Maximum retail price, tax-inclusive, as printed on the pack."),
             "cost_rupees": string("What the shop pays the distributor, tax-inclusive."),
             "hsn_code": string(
@@ -664,10 +669,11 @@ ADD_PRODUCT_MUST_HAVE: tuple[str, ...] = (
                 "comes back with codes similar items in this shop already use, so the "
                 "owner can pick rather than being asked to recall one."),
             "pack_size": string(
-                "The sealed pack, e.g. '100g', '5kg', '1l', '12 pc'. Usually already "
-                "inside the name the owner said — 'Colgate Strong Teeth 100g' is a "
-                "100g pack — so read his words before asking. Give this or sold_by; "
-                "without one of the two the shop cannot price the item."),
+                "The sealed pack: a number and its unit in one string, in grams, "
+                "kilos, litres, millilitres or pieces. Usually already inside the name "
+                "the owner said — if he typed the pack size as part of the name, take "
+                "it from there instead of asking again. Give this or sold_by; without "
+                "one of the two the shop cannot price the item."),
             "sold_by": string(
                 "For a LOOSE item only: the unit it is weighed out in. The alternative "
                 "to pack_size, not an extra.",
@@ -676,8 +682,9 @@ ADD_PRODUCT_MUST_HAVE: tuple[str, ...] = (
             "brand": string("Brand, if the owner said one."),
             "category": string("e.g. Staples, Dairy, Home Care."),
             "sell_price_rupees": string("Shelf price if it differs from MRP."),
-            "opening_quantity": string("Stock on hand right now, e.g. '24 packets'."),
-            "reorder_level": string("Reorder trigger, e.g. '6 packets'."),
+            "opening_quantity": string("Stock on hand right now, as a count or a weight "
+                                       "with its unit."),
+            "reorder_level": string("Reorder trigger, in the same units as the stock."),
             "aliases": arr("Other names the owner might use for it.",
                            string("an alias")),
         },
@@ -892,12 +899,12 @@ def _hsn_suggestions(conn: sqlite3.Connection, name: str, category: str | None,
     schema=obj(
         {
             "sku_code": string("Exact sku_code from find_products."),
-            "reason": string("Why. Mandatory — 'water damage', 'expired', "
-                             "'stocktake 1 Aug'. The database refuses a blank reason."),
+            "reason": string("Why. Mandatory — 'water damage', 'expired', 'stocktake'. "
+                             "The database refuses a blank reason."),
             "movement": string("What happened.",
                                enum=["damage", "expiry", "adjustment", "return_in"]),
-            "quantity": string("Amount leaving (or, for return_in, coming back), "
-                               "e.g. '3 packets', '500g'."),
+            "quantity": string("Amount leaving (or, for return_in, coming back), as a "
+                               "count or a weight with its unit."),
             "counted_quantity": string(
                 "For a stocktake: what is physically on the shelf now. The difference "
                 "is posted as the adjustment."),

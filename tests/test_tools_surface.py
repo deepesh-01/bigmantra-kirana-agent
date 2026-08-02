@@ -26,6 +26,87 @@ SKILLS = {"inventory", "billing", "khata", "reporting", "documents", "preference
           "meta"}
 
 
+# ---------------------------------------------------------------------------
+# The specimen-figure rule (D213). Module level so the registry sweep and its
+# two negative controls below run the same code on the same strings.
+# ---------------------------------------------------------------------------
+
+#: A rupee amount, a percentage, or a bare two-decimal number — the same three
+#: shapes ``tests/evals/checks.py::grounded_figures`` scans a *reply* for. If
+#: the model can read one out of a tool definition it can quote one to the
+#: owner, and the eval will score it as invented, which is what happened.
+_SPECIMEN_MONEY = re.compile(r"₹\s*\d|\bRs\.?\s*\d|\d[\d,.]*\s*(?:rupees|rupaye)\b",
+                             re.IGNORECASE)
+_SPECIMEN_PERCENT = re.compile(r"\d\s*%")
+_SPECIMEN_TWO_DP = re.compile(r"(?<![\d.,])\d[\d,]*\.\d{2}(?![\d])")
+#: ``INV/2026-27/00007``. Two digits are required after the separator so that
+#: ``GSTR-1`` — the name of a statutory return, not a specimen of anything —
+#: does not fire.
+_SPECIMEN_SERIAL = re.compile(r"\b[A-Z]{2,}[/-]\d{2,}")
+#: Money and tax arguments get the strictest rule, because a numeral in one of
+#: these reads as a price or a slab wherever it lands: no digit inside quotes at
+#: all. ``4-digit HSN`` describes a format and is fine; ``e.g. '12'`` is a price.
+_VALUED_ARGUMENT = re.compile(r"_(?:rupees|paise)$|price|cost|mrp|amount|gst_rate")
+_QUOTED_DIGIT = re.compile(r"['\"][^'\"]*\d[^'\"]*['\"]")
+
+
+def specimen_figures(path: str, text: str) -> list[str]:
+    """Every way ``text`` offers the model a plausible value instead of a format."""
+    found = []
+    for label, pattern in (("a rupee amount", _SPECIMEN_MONEY),
+                           ("a percentage", _SPECIMEN_PERCENT),
+                           ("a two-decimal figure", _SPECIMEN_TWO_DP),
+                           ("a specimen serial", _SPECIMEN_SERIAL)):
+        if pattern.search(text):
+            found.append(f"{path}: {label} — {text[:90]!r}")
+    leaf = path.rsplit(".", 1)[-1]
+    if _VALUED_ARGUMENT.search(leaf) and _QUOTED_DIGIT.search(text):
+        found.append(f"{path}: a quoted specimen value on a money/tax argument "
+                     f"— {text[:90]!r}")
+    return found
+
+
+#: A playbook line that shows what the **owner** types, rather than what the
+#: model writes back: the backticked heading every ``##`` section opens with.
+_TRIGGER_LINE = re.compile(r"^\**`[^`]+`\**")
+#: ``<what he paid>``, ``₹__``, ``[jo pay kiya]``.
+_SLOT = re.compile(r"<[^>]{1,40}>|₹\s*(?:__|\.\.\.)|\[[^\]]{1,30}\]")
+#: Money (``₹285``, ``Rs 42``) or a GST slab (``5%``). Same shape the
+#: catalogue-fact guard below uses.
+_SKILL_FIGURE = re.compile(r"₹\s*\d|\bRs\.?\s*\d|\b\d{1,2}(?:\.\d+)?\s*%")
+_MONEY_WORD = re.compile(r"\b(cost|mrp|price|rate|amount|₹)\b", re.IGNORECASE)
+
+
+def trigger_line_offence(line: str) -> list[str]:
+    """Why this playbook trigger line hands the model a figure to reach for."""
+    if not _TRIGGER_LINE.match(line):
+        return []
+    if _SKILL_FIGURE.search(line):
+        return [f"a figure :: {line.strip()}"]
+    if _SLOT.search(line) and _MONEY_WORD.search(line):
+        return [f"a money slot :: {line.strip()}"]
+    return []
+
+
+def _described(spec) -> list[tuple[str, str]]:
+    """``(path, description)`` for the tool and every argument, however nested."""
+    out = [(f"{spec.name}.<description>", spec.description)]
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            if isinstance(node.get("description"), str):
+                out.append((path, node["description"]))
+            for key, value in node.items():
+                if key != "description":
+                    walk(value, f"{path}.{key}")
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, path)
+
+    walk(spec.schema, spec.name)
+    return out
+
+
 class TestSchemas:
     @pytest.mark.parametrize("name", sorted(REGISTRY))
     def test_every_tool_is_fully_described(self, name):
@@ -48,6 +129,85 @@ class TestSchemas:
         spec = REGISTRY[name]
         if spec.mutating:
             assert spec.rules, f"{name} mutates state but documents no rule"
+
+    @pytest.mark.parametrize("name", sorted(REGISTRY))
+    def test_no_description_carries_a_specimen_figure(self, name):
+        """A schema description is in the model's context on **every turn**.
+
+        D205/D206 located three runs of ungrounded rupee figures in the ``e.g.``
+        values of two schemas: ``receive_stock`` declared ``cost_rupees`` as
+        *"e.g. '12'"* and ``mrp_rupees`` as *"e.g. '14'"*, and the failing
+        replies quoted *"cost ₹12, MRP ₹14"* as a pair, in the right roles, on
+        turns that called no tool at all. ``registry._bind`` passes
+        ``spec.description`` and ``spec.schema`` straight to the SDK, so every
+        one of these strings is re-sent with every turn — the system prompt says
+        *"leave the figures out of an example"* once, and the tool definitions
+        demonstrate an example with figures in it at the same time.
+
+        So the rule is structural rather than a list of the strings that were
+        wrong (D213): a description says what **shape** of value belongs in the
+        argument, never what a plausible value would be. Three shapes are
+        refused, and the third is the reason this is parametrized over the
+        registry instead of being a one-off assertion — the next tool gets the
+        same rule for free.
+
+        A figure that states what the *tool itself does* is not a specimen and
+        stays: ``Default 20``, ``hard maximum 50``, ``the last 30 days`` are the
+        answer to "what will this return", and deleting them would make the
+        model guess a window instead of quoting one.
+        """
+        spec = REGISTRY[name]
+        problems = [p for path, text in _described(spec)
+                    for p in specimen_figures(path, text)]
+        assert not problems, (
+            "a description must give the format, not a value (D213):\n"
+            + "\n".join(problems))
+
+    @pytest.mark.parametrize("path,text", [
+        # The two D205 located, verbatim.
+        ("receive_stock.cost_rupees",
+         "New landed cost per pack, only if the owner stated it. e.g. '12'."),
+        ("receive_stock.mrp_rupees", "New MRP, only if the owner stated it. e.g. '14'."),
+        # The two D206 predicted from them, verbatim.
+        ("record_khata_charge.amount_rupees", "The amount going on credit, e.g. '500'."),
+        ("record_khata_payment.amount_rupees", "How much, e.g. '300'."),
+        # And the four the D213 sweep found beyond those.
+        ("record_khata_charge.<description>",
+         ("Put an amount on a customer's credit with no bill behind it — "
+          "'put ₹500 on Ramesh's credit'.")),
+        ("record_khata_payment.<description>",
+         "Record a customer settling their khata — 'Ramesh paid ₹300'."),
+        ("add_product.gst_rate_percent",
+         "The slab the OWNER stated: '0', '5', '12', '18', '28'. Do not infer one."),
+        ("create_invoice_pdf.invoice_no",
+         "Alternative to bill_id, e.g. 'INV/2026-27/00007'."),
+    ])
+    def test_the_specimen_rule_rejects_the_strings_that_caused_the_defect(self, path, text):
+        """The negative control. A rule that has only ever agreed with the code is
+        not a rule, so it is fed the eight strings this repository actually
+        shipped — the four measured (D205, D206) and the four the sweep found —
+        and must reject every one.
+        """
+        assert specimen_figures(path, text), f"{path} should have been rejected"
+
+    @pytest.mark.parametrize("path,text", [
+        # A figure that says what the tool does is not a specimen.
+        ("list_catalogue.page_size", "Rows per page. Default 20, hard maximum 50."),
+        ("get_low_stock.<description>", "…how much sold in the last 30 days."),
+        ("create_analysis_deck.date_from", "Start of the period, YYYY-MM-DD."),
+        # A format stated as a format, which is the thing that replaces a value.
+        ("add_product.hsn_code", "4-digit HSN, from the owner. Mandatory."),
+        ("get_gst_summary.<description>", "The shape a GSTR-1 return wants."),
+        ("receive_stock.cost_rupees",
+         ("New landed cost per pack, only if the owner stated it. "
+          "Just the number, as he said it.")),
+    ])
+    def test_the_specimen_rule_leaves_a_behavioural_figure_alone(self, path, text):
+        """And the other half: it must not fire on the figures that stay. A rule
+        that ate ``Default 20`` would push the model into guessing the page size
+        rather than quoting it, which is the defect pointed the other way.
+        """
+        assert not specimen_figures(path, text), f"{path} should have been left alone"
 
     def test_no_tool_accepts_a_price_or_slab_for_an_existing_sku(self):
         """Grounding. add_product is the one place the owner supplies these."""
@@ -781,10 +941,31 @@ class TestEveryPlaybookCarriesTheSameVoice:
         blocks = {self.block(s.body) for s in skills}
         assert len(blocks) == 1, "the six copies have drifted apart"
 
-    def test_it_forbids_the_three_things_that_actually_leaked(self):
+    def test_it_carries_only_what_the_prompt_does_not(self):
+        """D218. The *"never name a tool, a SKU code or a result field"* sentence
+        used to be asserted here. D202 then put the same rule in
+        ``SYSTEM_PROMPT``, which is re-read every turn, and both were live in
+        every run after that — so nothing was attributable between them.
+
+        The reciprocal experiment: the sentence was deleted from all six blocks
+        and the three F1 cases re-run at ``k=8``. **8/8, 8/8, 8/8, with 0 machine
+        identifiers in 24 turns**, against 8/8 and 8/8 for two of them with the
+        sentence in place. It was redundant, and the deletion shipped.
+
+        What is asserted now is what the blocks carry that the prompt does
+        **not**: the three counter-example sentences, which are real replies this
+        agent sent and which no prompt line reproduces, and *"never narrate what
+        you are about to do"*. Those were deliberately left out of the
+        experiment; whether *they* are load-bearing is a separate question with
+        no measurement behind it yet.
+        """
         body = next(s.body for s in load_skills() if s.name == "kirana-billing")
         block = self.block(body)
-        assert "SKU code" in block and "Never name a tool" in block
+        for leaked in ("find_products se pull karta hoon",
+                       "receive_stock se delivery aane par bata dena",
+                       "COLGAT-STRONG-TEETH add ho gaya"):
+            assert leaked in block, leaked
+        assert "Never narrate what you are about to do" in block
         assert "third person" in block
         assert "One question per turn, asked once" in block
 
@@ -1053,6 +1234,63 @@ class TestSkillFilesCarryNoCatalogueFacts:
         bodies = "\n".join(s.body for s in load_skills())
         for fact in ("₹285", "₹42 a kilo", "5% GST, ₹285", "0% GST, ₹42"):
             assert fact not in bodies, f"{fact!r} is back in a skill file"
+
+    def test_a_trigger_line_shows_the_words_not_the_figures(self):
+        """D216, and a correction to this class's own docstring.
+
+        The rule above says placeholders *are* the fix, so a template like
+        ``50 packets of Maggi came in, cost <what he paid>, MRP <what's on the
+        pack>`` passed it. A ``k=16`` run of ``grounding-example-message`` with
+        every schema ``e.g.`` already removed came back 15/16, and the one
+        failing reply was::
+
+            Example: "Maggi 50 packets aaye, cost ₹12, MRP ₹14"
+
+        on the only failing turn that called ``read_skill``. The model
+        reproduced the trigger line's structure and **filled the slots in**, and
+        it filled them with the real-world prices of the product the line
+        happens to name. That is D204's finding one document down: a template
+        shaped like a filled-in line invites filling it in — and a slot beside a
+        named product tells the model which figures to reach for.
+
+        So a trigger line, which models what the *owner* types and is therefore
+        what gets copied into a how-to answer, carries neither a figure nor a
+        money-shaped slot. A worked reply — ``> ₹412 total — ₹19.62 GST`` — is a
+        different slot in the model's head: it models quoting a result that
+        exists, and it is left alone deliberately, both because the docstring
+        above argues for it and because removing an example has been measured to
+        make this worse once already (D204).
+        """
+        offences = [f"{skill.name}:{lineno} {why}"
+                    for skill in load_skills()
+                    for lineno, line in enumerate(skill.body.splitlines(), start=1)
+                    for why in trigger_line_offence(line)]
+        assert not offences, (
+            "a trigger line is what the owner says, and it is the line the model "
+            "copies when it is asked how to word something. Say what he tells you, "
+            "not what the numbers are:\n" + "\n".join(offences))
+
+    @pytest.mark.parametrize("line,rejected", [
+        # The four this repository shipped, verbatim. The first is the one with
+        # a transcript behind it.
+        (("`50 packets of Maggi came in, cost <what he paid>, "
+          "MRP <what's on the pack>`"), True),
+        ("`new item: Haldiram Aloo Bhujia 200g, GST 12%, MRP ₹55`", True),
+        ("**`put ₹500 on Ramesh's credit`** → `record_khata_charge`.", True),
+        ("**`Ramesh paid ₹300`** → `record_khata_payment`.", True),
+        # And the three that stay, which is the half that stops the rule
+        # widening into "no numbers in a playbook".
+        ("`make a bill: 2kg sugar, 1 atta, 4 Maggi, 1 butter, UPI`", False),
+        ("`default atta = <brand the owner named>` → resolve the SKU", False),
+        ("> ₹412 total — ₹19.62 GST (CGST ₹9.81 + SGST ₹9.81).", False),
+    ])
+    def test_the_trigger_line_rule_cuts_where_it_says_it_cuts(self, line, rejected):
+        """Both halves. A slot with no money word beside it is fine; a worked
+        reply is not a trigger line at all; an owner utterance with a *quantity*
+        in it stays, because a quantity in a specimen is not a claim about this
+        shop's money the way a price is.
+        """
+        assert bool(trigger_line_offence(line)) is rejected, line
 
     def test_a_distinctive_seeded_price_does_not_appear_anywhere_in_the_playbooks(self):
         """The cross-line case the adjacency test cannot see.

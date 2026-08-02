@@ -407,7 +407,9 @@ def _record(conn: sqlite3.Connection, kind: str, path: Path, *, bill_id: int | N
         {
             "bill_id": string("The finalized bill. Use the bill_id from finalize_bill, "
                               "or find it by invoice_no."),
-            "invoice_no": string("Alternative to bill_id, e.g. 'INV/2026-27/00007'."),
+            "invoice_no": string(
+                "Alternative to bill_id: the invoice number exactly as an earlier result "
+                "gave it. Copy one; never compose one."),
             "regenerate": string(
                 "'true' to rebuild the file even though one already exists — use it "
                 "when the file has gone missing or arrived damaged. It never draws a "
@@ -596,7 +598,7 @@ def _accept_rebuild(tool: str, conn: sqlite3.Connection, row: sqlite3.Row,
     description=(
         "Build the PPTX business-analysis deck: sales trend, top items, GST collected, "
         "tender mix, stock health and khata exposure, with real charts. Defaults to the "
-        "last 7 business days."
+        "last 7 days, ending today."
     ),
     schema=obj(
         {

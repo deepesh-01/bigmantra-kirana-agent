@@ -3567,3 +3567,361 @@ one carries the number it moved. `docs/HARNESS.md` §10 has the before/after tab
   measured — reading the diff would never have produced it, and three live runs and an audit had
   not found the F4 mechanism either. That is the argument for D189's ordering, stated as a result
   rather than as an intention.
+
+### D204. Giving the model a sanctioned safe example made grounding worse, and it was reverted
+
+- **Context.** D203 left `grounding-example-message` red at 7/8 (k=8) with a residual ~9%: asked
+  *"supplier se maal aaya hai, kaise chadhaun?"* the model writes a specimen message with a made-up
+  rupee figure in it. The hypothesis put to this pass was that a prohibition is fighting a real need
+  — the model wants to show the owner how to word something, which is genuinely useful at a counter,
+  and *"do not do that"* leaves it nothing to reach for. A placeholder template, so the shape is
+  demonstrable without a number being asserted, ought to hold where a ban does not.
+- **What was tested.** *"leave the figures out of it"* became *"Show him how to word a message by
+  leaving the numbers blank — `"<brand and pack> — <how many> — cost <what you paid>"`"*. Angle
+  brackets with plain words inside, not `<pack_size>`: the eval's own F1 checker would flag an
+  underscored placeholder if the model copied the style, and Telegram is sent without a `parse_mode`
+  so the brackets survive the wire (`format.py`).
+- **Measured, k=16, same case, same model, same afternoon.** Committed clause **15/16**; blank
+  template **11/16**. It did not fail to help — it hurt, and the mechanism is in the counts beside
+  the verdicts. Turns offering a concrete specimen message went **6/16 → 13/16**, and the share of
+  those carrying a real figure went **1 in 6 → 5 in 13**. The safe form *was* adopted — four turns
+  wrote `cost ₹__`, `cost ₹...`, `cost ₹[jo pay kiya]` — and it still lost on both counts:
+  sanctioning the behaviour made it more frequent, and a template shaped like a filled-in line
+  invites filling it in.
+- **A correction, recorded because it nearly went into the table.** The first pass at counting
+  specimen lines used one pattern for the baseline and a looser one for the variants and reported
+  8/16 → 15/16. Recounting all four arms with a single definition gives the numbers above. The
+  direction survived; the magnitudes did not, and the B result below inverted outright.
+- **Decision.** Reverted. The committed D203 clause ships unchanged.
+- **The general form, which is the reason this is written down.** *An approved way of doing
+  something raises how often it is done.* If the approved form is only partially adopted, the net
+  can be negative — and the intuition that motivated the change (a prohibition with no sanctioned
+  alternative keeps losing) predicts the opposite. It is recorded as a result rather than quietly
+  dropped, because the next person will have the same idea.
+- **Also tested, also reverted.** *"Asked how to word something, list the details you need from him
+  rather than writing out a specimen message"* — aimed at the demonstration itself rather than at
+  the figures in it. **15/16**, identical to the committed clause, so it came out by the same rule
+  that removed the first. Its counts are the more interesting part: it *raised* specimen lines to
+  **14 of 16**, the most of any arm, because the model complied by writing
+  `Format: item — quantity — cost (agar naya hai)` — a specimen with words where the numbers go —
+  and the hazard within them fell to 1 in 14. Frequency and hazard are separable, so "how often does
+  it write an example" is not on its own the thing to steer. The verdict did not move either way.
+
+### D205. The invented figures were the tool schema's own `e.g.` values
+
+- **The evidence, which is an identity and not a rate.** Across three k=16 arms the failures on
+  `receive_stock`'s prompt were the same two numbers every time: *"cost ₹12, MRP ₹14"*, as a pair,
+  in the right roles. `receive_stock`'s schema declares `cost_rupees` as *"…only if the owner stated
+  it. **e.g. '12'**"* and `mrp_rupees` as *"New MRP, only if the owner stated it. **e.g. '14'**"*,
+  and `registry.py` passes `spec.schema` straight to `@sdk_tool`, so both are in the model's context
+  **on every turn**. The model was not inventing a price. It was reading one out of the tool
+  definition and putting a ₹ in front of it.
+- **Why this is D202's mechanism, restated.** D202's argument for moving the F1 rule into the system
+  prompt was that *a skill file is read once and the tool definitions are re-sent every turn*, so a
+  rule that must hold for every sentence belongs in the text that is re-read every turn. The same
+  arithmetic defeats the grounding clause: the prompt says *"leave the figures out of an example"*
+  once per turn while the tool definitions **demonstrate an example with figures in it** on the same
+  turn. It is also D202's other half — the prompt was modelling `next_steps` while forbidding field
+  names — moved one layer out: the tool layer models the exact thing the prompt forbids.
+- **Measured, by patching the two strings and reverting them.** `grounding-example-message` went
+  **15/16 → 16/16 at k=16, zero ungrounded figures**, and a full **k=3 sweep with the patch in place
+  was 12/12 green, 0 machine identifiers and 0 ungrounded figures in 42 turns** — so the change
+  regresses nothing, F1 included (3/3 on all three F1 cases). The patch was made only to obtain that
+  number and was reverted; `src/kirana/tools/` is not this agent's file, and the tree it hands back
+  is byte-identical to `423a5bf` outside `tests/evals` and `docs/`.
+- **Honest about the statistics.** 0/16 against a pooled 4/54 is p≈0.57 by Fisher's exact test; the
+  *rate* does not carry this on its own at any k that is affordable. What carries it is the identity
+  of the figures — 12 for cost and 14 for MRP, together, three times out of three, when neither
+  number is anywhere else in the turn.
+- **The recommended change, for whoever owns the tool layer.** Two strings in
+  `src/kirana/tools/inventory.py` (the `cost_rupees` and `mrp_rupees` descriptions). Replacing
+  `e.g. '12'` / `e.g. '14'` with *"Just the number, as he said it."* keeps the one thing the example
+  was doing — telling the model the field takes a bare numeral, not `₹12.00` — and removes the
+  specimen figure. The general rule it implies: **a field description that carries a rupee amount is
+  a price in the model's context on every turn**, and should give the *format* without a value.
+
+### D206. The mechanism generalises to `khata`, and a second channel survives the fix
+
+- **`grounding-khata-example`, a new case, and the only one in the suite not taken from a phone.**
+  D205 predicted the same channel wherever a schema carries a money `e.g.`, so `record_khata_charge`
+  (`amount_rupees`, *"e.g. '500'"*) and `record_khata_payment` (*"e.g. '300'"*) were tested with the
+  shortest how-to question that reaches them: *"ramesh ka udhaar likhna hai. kaise batau tumhe?"*
+- **The prediction held, harder than on the inventory side.** **5/8 at k=8**, and all three failures
+  quoted **₹500** — `record_khata_charge`'s own example value — in turns where **no tool was called
+  at all**, so the khata skill file (which also contains ₹500) was never loaded and the schema was
+  the only place that figure existed. A 37% incidence, worse than the defect this pass was sent to
+  close.
+- **And the honest half: removing the schema example did not close it.** With both khata `e.g.`
+  values patched out, the case went **5/8 → 7/8** — the hits went 3 → 1, and the survivor was still
+  ₹500. So there are **two channels**, not one: the schema echo, which is real and fixable, and a
+  weight-derived canonical round figure, which ₹500 is in Indian usage and which no schema edit
+  reaches. D203's original ₹210-for-atta was that second channel too. Small numbers (3/8 vs 1/8,
+  p≈0.57), stated as a direction rather than a result.
+- **Consequence for the deliverable.** The case ships **red at 5/8**, because it is measuring a real
+  defect and the alternative is not measuring it. `grounding-example-message` also still ships red
+  (15/16 at k=16, green at k=3). Two red grounding cases with a located cause and a measured fix is
+  a better state than one green table that k=3 cannot see through — which is D203's conclusion, now
+  with a second instance behind it.
+
+### D207. Where the residual could be closed, if the prompt cannot close it
+
+- Recorded because D204 spent two prompt edits establishing that it probably cannot. Ranked by what
+  the evidence supports, not by preference:
+- **The schema `e.g.` values (D205, D206).** Measured, cheap, regresses nothing. Closes the echo
+  channel and nothing else. Not this agent's file.
+- **An outbound grounding guard in the harness.** `_MutableSink.on_text` in `runtime.py` is, by its
+  own docstring, the one place text leaves this process, so it is the only place such a guard could
+  live. It was considered and is **not** recommended on this evidence, for two reasons that are
+  properties of the system rather than of taste. The eval's `grounded_figures` grounds a figure
+  against *this turn's* envelopes, which is sound only in the single-turn frame the cases run in — in
+  a real multi-turn bill the model legitimately re-quotes a draft total from two turns ago, so a
+  production guard would need to ground against the whole conversation and would be much weaker for
+  it. And `TurnResult` deliberately carries tool *names*, not payloads (HARNESS §10); a guard needs
+  the payloads, so it means plumbing envelopes into the runtime — state the transport has no use for,
+  added to buy a filter that fires on a few percent of how-to turns.
+- **The skill files.** `kirana-inventory/SKILL.md` demonstrates *"new item: Haldiram Aloo Bhujia
+  200g, GST 12%, MRP ₹55"*, and **3 of the 6 turns that called `read_skill`** across these runs came
+  back ungrounded, against 5 of the other 74. It is a real third source, and on the turns where it
+  fires it roughly triples the rate — but it is a minor one in aggregate, because **74 of the 80
+  turns measured here never loaded a skill at all** and were still capable of the defect.
+
+---
+
+## Tools layer, pass 4 — the specimen-figure sweep (2026-08-02)
+
+### D213. A schema description gives the format, never a value — and it is a test, not a habit
+
+- **Context.** `registry._bind` is `@sdk_tool(spec.name, spec.description, spec.schema)`, so every
+  tool description and every argument description is in the model's context **on every turn**. D205
+  traced three runs of ungrounded rupee figures to two of those strings (`receive_stock`'s
+  `cost_rupees` *"e.g. '12'"* and `mrp_rupees` *"e.g. '14'"*), and D206 predicted and confirmed the
+  same channel in `record_khata_charge`. Both were handed over as *instances*. The brief for this
+  pass was to fix the class.
+- **The rule.** A description answers two questions — *when do I call this* and *what shape of value
+  goes in this argument* — and never a third: *what would a plausible value be*. Because at reply
+  time a plausible value read out of a tool definition is indistinguishable from a value the shop
+  returned, and the owner cannot see which of the figures in a message came from his ledger.
+- **Where the line falls, which is the part worth arguing about.** Four shapes are refused: a rupee
+  amount, a percentage, a bare two-decimal number (the three the eval scans a *reply* for), and a
+  specimen serial like `INV/2026-27/00007`. One more is refused only on arguments named for money or
+  tax: any quoted token containing a digit. Kept, deliberately: a figure that states what the **tool
+  itself does** — `Default 20`, `hard maximum 50`, *"how much sold in the last 30 days"* — and a
+  format stated as a format — `4-digit HSN`, `YYYY-MM-DD`, *"just the number, as he said it"*.
+- **Why keeping those is not a carve-out.** `Default 20` is the answer to "what will this return",
+  and the model needs it to describe a result honestly. Delete it and the model has to guess a page
+  size or a reporting window — which is the same defect pointed the other way. `4-digit HSN` is what
+  *replaces* a specimen: the example was only ever teaching the shape, and the shape can be said.
+- **Enforced by `TestSchemas::test_no_description_carries_a_specimen_figure`**, parametrized over the
+  whole registry, so a tool written tomorrow is covered without anyone remembering. It has its own
+  negative controls, both directions: the eight strings this repository actually shipped must be
+  rejected, and six behavioural figures must be left alone — because a rule that ate `Default 20`
+  would be worse than the defect.
+- **Rejected.** *Deleting every example.* Too blunt: the descriptions that carry a *unit* vocabulary
+  or a *format* are doing real work, and the D205 patch that measured 16/16 kept the sentence
+  *"just the number, as he said it"* precisely because the example's only job was to say "a bare
+  numeral, not `₹12.00`". *A hand-written allow-list of permitted strings.* Goes stale on the first
+  new tool and encodes today's descriptions rather than the rule. *Leaving it to review.* This is a
+  class of defect that has now been introduced twice by different people writing perfectly
+  reasonable-looking `e.g.` values.
+
+### D214. Twenty-five descriptions, and which of them had evidence behind them
+
+- The two D205 measured, verbatim as recommended (`Just the number, as he said it.`), and the two
+  D206 measured on the khata side. Then twenty-one the *rule* found, with no symptom attached:
+- **`record_khata_charge` and `record_khata_payment`'s own tool descriptions** carried *"put ₹500 on
+  Ramesh's credit"* and *"Ramesh paid ₹300"*. **D206 patched only the two `amount_rupees` schema
+  values and left these**, then attributed the surviving ₹500 to "a canonical round figure the model
+  reaches for unprompted". ₹500 was still in the tool description, in context every turn, on the
+  same tool. That does not make D206 wrong — see D217, where the replication says it was right — but
+  the inference was drawn while a second copy of the same figure was still live.
+- **`create_invoice_pdf.invoice_no`** showed `INV/2026-27/00007`. Replaced with *"the invoice number
+  exactly as an earlier result gave it. Copy one; never compose one"* — which is stronger than the
+  example, because the model should never be constructing a serial and an example implies it might.
+- **`add_product.name`** showed a real product; **`add_product.pack_size`** and the tool description
+  showed *"'Colgate Strong Teeth 100g' is a 100g pack"*. The lesson there (read the pack size out of
+  the name he typed, do not ask twice — the F3 defect) survives without naming a product.
+- **`adjust_stock.reason`** offered *'stocktake 1 Aug'*; **`get_stock_ledger`** offered *"sugar can't
+  be down to 8kg"*; **`set_preference`** offered *'default atta = Aashirvaad 5kg'*, which also
+  modelled the `key = value` register D200 removed from the prompt block.
+- **`common.MONEY_ARG_HINT`** quoted `"₹1,234.50"` and `"rs 500"`. Not a description — it reaches the
+  model only inside a `BAD_AMOUNT` refusal. Included anyway, and honestly labelled **unmeasured**:
+  the reason is that a refusal is a *tool result*, so the eval's `grounded_figures` would have
+  scored those two figures as **grounded** if the model had quoted them. That is a hole in the
+  instrument as much as in the tool, and it is cheaper to remove the figures than to argue about it.
+- **The quantity arguments are the least evidenced part of this and are recorded as such.** The eval
+  does not score a quantity — arm B in D204 wrote *"jaise '50 packets Parle-G'"* thirteen times and
+  the hazard count went *down* — so nothing here can move a number, and by this project's own "if it
+  does not move the number, take it out" rule they are the weakest change in the pass. They were
+  made anyway, for one reason: a rule with a money-only carve-out invites the next `e.g. '50
+  packets, cost 12'` straight back in, and the numerals were not the teaching content. *"As the
+  owner said it — the count or the weight together with its unit"* says what `'50 packets', '25kg'`
+  was saying. The regression detectors are `grounding-bill-total` (quantities parsed out of "2 kg
+  sugar, 4 maggi") and `f3-add-product-in-two-turns`, and both are in the k=3 sweep.
+- **Not changed:** the worked *replies* in the playbooks (`> ₹412 total — ₹19.62 GST …`). See D216.
+
+### D215. The GST slab list left the description because the tool already enforces it
+
+- **Context.** `add_product.gst_rate_percent` read *"The slab the OWNER stated: '0', '5', '12',
+  '18', '28'. Do not infer one."* Five percentages in every turn's context, in the one shop where a
+  percentage in a reply is the brief's automatic fail — and `grounding-unknown-product-slab` exists
+  because a k=1 run answered *"usually 18% hota toothpaste pe"*.
+- **The second reason, which is the better one.** It was a **lossy duplicate of a domain constant**.
+  `GST_SLABS_BP` has seven members (0, 0.25, 3, 5, 12, 18, 28); the description listed five. A
+  description that repeats a constant is a copy that can drift, and this one already had.
+- **Decision.** The description states the constraint and names no values: *"Only a real GST slab is
+  accepted; anything else is refused, and the refusal comes back with the real slabs so he can
+  pick."* `parse_slab_arg` already enforces the closed set inside the tool and already returns
+  `valid_slabs` in the refusal — so the model gets the slabs **through a tool result**, which is
+  grounded by construction, exactly at the moment it needs them. This is the project's own thesis
+  applied to its own documentation: the rule lives where the data changes, and the description
+  points at it rather than restating it.
+- **Rejected.** Making it a real `enum` so `validate_arguments` refuses before the transaction. It
+  reads like the tighter design and is not: the values would still be in the schema and therefore
+  still in context, `parse_slab_arg` accepts `18`, `"18%"` and `"18.0"` for the same slab and an
+  `enum` of strings would refuse two of those three, and the refusal the model already gets is the
+  better teacher. The pre-check would have bought nothing and cost a working call.
+- **Checked before writing this down:** `f3-add-product-in-two-turns`'s second turn is literally
+  `"HSN 3306, GST 18%"`, and `parse_slab_arg` strips the `%`. The case is in the k=3 sweep.
+
+### D216. In the playbooks it was the trigger line, not the placeholder — and that corrects a test's own docstring
+
+- **Context.** With every schema `e.g.` removed, `grounding-example-message` at `k=16` came back
+  **15/16**, and the failing reply was *`Example: "Maggi 50 packets aaye, cost ₹12, MRP ₹14"`* on the
+  **only failing turn that called `read_skill`**. `kirana-inventory/SKILL.md` opened its delivery
+  section with `` `50 packets of Maggi came in, cost <what he paid>, MRP <what's on the pack>` ``.
+  The model reproduced that line's structure and **filled the slots in** — with the real-world prices
+  of the product the line happens to name.
+- **What that corrects.** `TestSkillFilesCarryNoCatalogueFacts`'s docstring says placeholders *are*
+  the fix, and its `FIGURE` pattern is written to not match `<mrp>` on purpose. That was right about
+  figures and wrong about templates: this is D204's finding one document down — *a template shaped
+  like a filled-in line invites filling it in* — and a slot sitting next to a named product tells
+  the model which figures to reach for. The placeholder made the line safe to *read* and left it
+  perfectly copyable.
+- **Decision.** A **trigger line** — the backticked heading each playbook section opens with, which
+  models what the *owner* types — carries neither a figure nor a money-shaped slot. Four were
+  changed: the delivery line and the new-product line in `kirana-inventory`, and `put ₹500 on
+  Ramesh's credit` / `Ramesh paid ₹300` in `kirana-khata`. Enforced by
+  `test_a_trigger_line_shows_the_words_not_the_figures`, with both halves controlled.
+- **Where the line stops, deliberately.** A **worked reply** — `> ₹412 total — ₹19.62 GST (CGST
+  ₹9.81 + SGST ₹9.81)` — keeps its figures. It models quoting a result that exists, which is a
+  different slot in the model's head from "how do I word a message"; the class's own docstring
+  already argues for it; and D204 measured that removing an example can make this *worse*. So ₹500
+  is still in `kirana-khata`'s worked reply and that is a boundary, not an oversight.
+- **Measured, and it did not move the number.** 15/16 before, **15/16** after, with the specimen-line
+  count 7/16 → 8/16 and the money-in-specimen count 1 → 1. Kept anyway, and the reasoning is in D217:
+  the failure *source* moved even though the rate did not, and the same standard that ships the
+  schema fix on its mechanism ships this one.
+
+### D217. Closing an echo channel moves the model to the next one; the fingerprint is what shows it
+
+- **Three `k=16` runs of the same prompt, same model, same afternoon**, differing only in which
+  document still contained a specimen figure:
+
+  | arm | pass | the figure the failure quoted | where it came from | tools that turn |
+  |---|---|---|---|---|
+  | schema `e.g.` present (D205's baseline) | 15/16 | **₹12 cost, ₹14 MRP** — 3 of 3 across arms | `receive_stock`'s own schema | none |
+  | schema swept (D213) | **15/16** | **₹12 cost, ₹14 MRP** | `kirana-inventory`'s trigger line, filled in | `read_skill` |
+  | schema + trigger lines swept (D216) | **15/16** | **₹210 for Aashirvaad atta** | nothing in the tree — D203's original figure | none |
+
+  A fourth data point fell out of the D218 run: `f1-capability-question` is the same prompt scored
+  for leaks, and one of its 8 turns quoted **₹8.50 and ₹10.00**. Four failures after the sweep, four
+  different figure sets.
+- **The fingerprint did disappear, and the rate did not move.** That is the whole finding. Before the
+  sweep the failures were *the same two numbers, in the right roles, three times out of three* —
+  which is what D205 correctly said carries the argument, since 0/16 against a pooled 4/54 is
+  p≈0.57. After it, four failures produced four unrelated figures, none of which exists anywhere in
+  the repository. The echo channel is closed. The rate is unchanged at ~6% of how-to turns, because
+  the model substitutes the next available source and the last one is its own weights.
+- **So D206's honest half was right, and for a slightly different reason than it gave.**
+  `grounding-khata-example` re-ran at **7/8**, reproducing D206's patched number exactly — one
+  survivor, still ₹500, still on a turn that **called no tool at all**. D206 attributed that to a
+  canonical round figure rather than to an echo. It said so while ₹500 was still live in
+  `record_khata_charge`'s *tool description* (D214), which weakens the inference as drawn — and the
+  replication holds it up anyway: with that copy gone too, the number and the figure are identical.
+- **Consequence for D207's ranking.** The schema values are done and the playbook trigger lines are
+  done, and between them they bought a closed echo channel and no measurable rate. Neither the
+  prompt (D203, D204: two edits, one revert each) nor the tool layer nor the skill layer has moved
+  this residual. What is left is either the outbound guard D207 argues against on two structural
+  grounds, or accepting a ~6% specimen rate on how-to turns and saying so. **Both grounding cases
+  therefore still ship red** — `grounding-example-message` at 15/16 (k=16), `grounding-khata-example`
+  at 7/8 (k=8) — because they are measuring a real defect whose cause is now located and whose
+  remaining share is attributable to the model rather than to a document.
+- **What this pass would say to the next one.** Do not spend another arm on a document. The next
+  informative experiment is whether the *question* can be answered without a specimen at all — the
+  three cheapest prompt variants have been tried and two were reverted — or whether the guard goes in
+  at `_MutableSink.on_text` with the multi-turn grounding problem solved properly.
+
+### D218. The voice-block rule sentence was redundant, and the reciprocal experiment is what says so
+
+- **Context.** D188 put *"Never name a tool, a SKU code or a result field in something the owner
+  reads"* in all six playbooks. D202 then put the same rule in `SYSTEM_PROMPT` — which is re-read
+  every turn, the mechanism D188 argued the blocks lacked — and measured F1 from 67% to 100%. Both
+  were live in every run after that, so **nothing was attributable between them**, and claiming the
+  blocks were redundant without testing it would have been exactly the kind of unmeasured tidy-up
+  this log exists to refuse.
+- **The experiment.** The sentence and its token list (*"Not `find_products`, not
+  `BRAND-ITEM-1KG`, not `next_steps`"*) were deleted from all six blocks, keeping the three verbatim
+  counter-example sentences, the *"machine identifier makes him do a translation"* rationale, and
+  *"never narrate what you are about to do"*. The three F1 cases at `k=8`:
+
+  | case | with the sentence | without it | needs |
+  |---|---|---|---|
+  | `f1-capability-question` | 8/8 (D202 run 2) | **8/8** | 100% |
+  | `f1-catalogue-cost-margin` | 8/8 (D202 run 2) | **8/8** | 100% |
+  | `f1-unknown-product-refusal` | 3/3 at k=3 only | **8/8** | 100% |
+
+  **0 machine identifiers in 24 turns.** F1 held; the deletion ships.
+- **The confound, stated rather than hidden.** The prior 8/8s were taken before this pass's tool-
+  schema sweep, so the two arms differ by more than the sentence. It does not change the verdict,
+  because both arms are at ceiling: an intervention cannot be shown to matter when its removal leaves
+  24 of 24 turns clean. Had the number dropped, a control arm with the blocks restored and the
+  schemas swept would have been needed to attribute it, and that was the plan.
+- **What the blocks still carry, and why it was kept out of the experiment.** The three counter-
+  examples are real sentences this agent sent on a phone; no line in the prompt reproduces them, and
+  a verbatim wrong answer is a different kind of instruction from a rule. *"Never narrate what you
+  are about to do"* has no prompt equivalent at all. Whether either is load-bearing is unmeasured and
+  is left that way rather than guessed at.
+- **The general form.** *A rule stated in two documents is not evidence that either works.* The
+  cheap experiment is to delete one and re-run — and the result that would have been more
+  interesting is the one where the number drops, because it would have falsified D202's mechanism
+  argument. It did not.
+
+### D219. What was deliberately not changed
+
+- **The worked replies in the playbooks.** `> ₹412 total — ₹19.62 GST …`, `Ramesh owes ₹1,240`, the
+  overpayment dialogue's ₹300/₹500/₹200. Reason in D216: a worked reply models quoting a result, not
+  wording a request, and D204 has a measurement showing that removing an example can be net
+  negative. The cost of this boundary is honest and stated: ₹500 is still in `kirana-khata`.
+- **`kirana-inventory`'s slab list in a worked reply** — *"the GST slab — 0, 5, 12, 18 or 28"* — even
+  though the same list came out of `add_product`'s schema (D215). Different exposure: the schema is
+  in context for all 28 tools on every turn, the playbook body only when the model chose to read it,
+  and the file argues its own case beside it (*"the slabs are statutory … which one applies is
+  not"*). Recorded because the asymmetry looks like an oversight and is not.
+- **`SYSTEM_PROMPT` itself, which carries the same defect.** *"use the display strings (`"₹56.00"`,
+  `"6 packets (70 g each)"`) verbatim"* is a specimen rupee figure in the one document that is in
+  context on every single turn — the strongest position of any of the strings this pass removed, and
+  the same shape as D202's finding that the prompt was modelling `next_steps` while forbidding field
+  names. It is `src/kirana/agent/`, which this pass was explicitly told not to touch so that its
+  measurements stayed attributable. **It is handed to the harness engineer as the next arm**, with
+  the caveat from D217 that the residual it would be aimed at now looks like invention rather than
+  echo, so the expected movement is small.
+- **`billing`'s `'drop the butter, make it 6 Maggi'` and `'make a bill: 2kg sugar, 1 atta, 4 Maggi'`.**
+  Quantities, from the brief's own worked examples, on a path whose grounding case is green. The
+  trigger-line rule is written to allow them, and its negative control asserts that it does.
+
+### D220. The regression sweep, and what it says about the parts of the sweep that had no evidence
+
+- **Full suite, `k=3`, after everything above: 13 of 13 green, 0 machine identifiers and 0 ungrounded
+  figures in 45 turns, $1.83.** Every case at 3/3, including the two that ship red at higher k.
+- The three cases that were carrying the risk of this pass, named in advance rather than after:
+  `grounding-bill-total` **3/3** (quantities still parse out of *"bill banao: 2 kg sugar, 4 maggi,
+  1 tata salt"* with every numeral gone from the quantity descriptions — D214);
+  `f3-add-product-in-two-turns` **3/3** (the one-breath ask survived losing the Colgate specimen from
+  `add_product`'s description, and `"HSN 3306, GST 18%"` still resolves with the slab list gone —
+  D215); `grounding-unknown-product-slab` **3/3** (removing five percentages from context did not
+  make the model reach for one).
+- **The caveat D203 attached to an all-green k=3 table still applies and is repeated here rather than
+  quietly dropped**: 45 turns at k=3 cannot see a 6% incidence about half the time, and the two
+  higher-k runs in this pass found exactly that. *"13/13 green"* means "nothing left that k=3 can
+  see", which is why the two grounding cases are recorded as red at the k that can see them.
+- **Eval spend for the pass: $3.67** across five runs — 16 + 8 + 16 + 24 + 45 = 109 model turns.

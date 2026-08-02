@@ -782,7 +782,7 @@ that checks it.
 
 ## 10. Model-behaviour evals — measuring what the deterministic suite cannot see
 
-`tests/evals/` · opt-in behind `KIRANA_EVAL_TESTS=1` · **$1.50 and 9 minutes for a full `k=3` run**
+`tests/evals/` · opt-in behind `KIRANA_EVAL_TESTS=1` · **$1.70–1.85 and ~11 minutes for a full `k=3` run**
 
 ### Why this exists
 
@@ -811,11 +811,11 @@ diff would have.
 tests/evals/
   recorder.py               the tool envelopes a turn produced
   checks.py                 the assertions, over TurnResult + those envelopes
-  cases.py                  12 cases, every prompt taken from a live finding
+  cases.py                  13 cases; every prompt but one taken from a live finding
   runner.py                 k reps per case, a fresh seeded shop each time
   scorecard.py              case / k / pass rate / threshold / transcripts
   test_model_behaviour.py   the gated entry point
-  test_checks.py            44 negative controls — deterministic, no model, no cost
+  test_checks.py            45 negative controls — deterministic, no model, no cost
 ```
 
 **A single pass is not a verdict.** Every case runs `k` times (`KIRANA_EVAL_K`, default 3) against
@@ -1078,6 +1078,99 @@ A 12% incidence is invisible at k=3 about half the time. The all-green table mea
 that k=3 can see"*, which is a weaker claim than it looks, and it is the reason `grounding-example-
 message`'s red at k=8 is recorded here rather than smoothed away.
 
+### Run 3 — the ungrounded figures were not invented, they were copied from a tool schema
+
+`grounding-example-message` shipped red, so the next pass went after it with the instrument rather
+than with another clause. Four arms, **all at k=16 on that one case**, same model, same afternoon —
+because k=8 could not have separated any of them, which was run 2's whole lesson.
+
+| arm | pass | ungrounded | turns with a specimen line | ungrounded per specimen | |
+|---|---|---|---|---|---|
+| the committed D203 clause | **15/16** | 1 | 6 | 1 of 6 | the baseline |
+| **A** — a sanctioned blank template | **11/16** | 5 | 13 | 5 of 13 | **worse**, reverted (D204) |
+| **B** — "list the details, don't write a specimen" | **15/16** | 1 | 14 | 1 of 14 | no movement, reverted (D204) |
+| **C** — two strings deleted from a **tool schema** | **16/16** | **0** | 9 | 0 of 9 | the actual cause (D205) |
+
+*"Specimen line"* here means a turn whose reply offers a concrete sample message — an explicit
+`Jaise:` / `Example` / `Format:` marker, or a quoted sample of twelve characters or more. Counted
+the same way for all four arms, from the recorded transcripts, because the first count of this was
+taken with two different patterns and said something different; the table is the recount.
+
+**Arm A is the interesting failure.** The hypothesis was the reasonable one: a prohibition is
+fighting a real need, the model wants to show the owner how to word a message, and *"leave the
+figures out"* gives it nothing to reach for — so hand it a placeholder form instead. It was adopted;
+four turns wrote `cost ₹__`, `cost ₹...`, `cost ₹[jo pay kiya]`. It also **more than doubled how
+often the model wrote a specimen line at all**, 6/16 → 13/16, *and* raised the hazard within each
+one, 1 in 6 → 5 in 13. Both halves moved the wrong way: sanctioning the behaviour made it more
+frequent, and a template that looks like a filled-in line invites filling it in. The net was
+negative. That is worth more than the fix would have been — it is only visible with a number
+attached.
+
+**Arm B is the one that says the mechanism is not just frequency.** It was aimed at suppressing the
+specimen and did the opposite — 14 of 16 turns, the most of any arm — because the model complied
+with *"list the details you need"* by illustrating the **quantity** instead of the price:
+*"kitni quantity aayi (jaise "50 packets Parle-G", "25kg sugar")"*, in thirteen near-identical turns.
+A specimen with no money in it. Frequency up, hazard down to 1 in 14, verdict unchanged at 15/16.
+A clause that changes the *shape* of a reply without moving the number is exactly what the "take it
+out if it does not move" rule is for.
+
+**Arm C is where the defect actually lived.** The failures were the same two figures every time —
+*"cost ₹12, MRP ₹14"*, as a pair, in the right roles — and they are not from the model's weights:
+
+```python
+# src/kirana/tools/inventory.py — receive_stock's schema
+"cost_rupees": string("New landed cost per pack … only if the owner stated it. e.g. '12'."),
+"mrp_rupees":  string("New MRP, only if the owner stated it. e.g. '14'."),
+```
+
+`registry.py` hands `spec.schema` to `@sdk_tool`, so those two example values are **in the model's
+context on every turn**. The system prompt says *"leave the figures out of an example"* once per
+turn; the tool definitions **demonstrate an example with figures in it** on the same turn. That is
+D202's mechanism exactly — *a rule re-read every turn beats a rule read once* — and D202's other
+half as well: the prompt used to model `next_steps` while forbidding field names, and here the tool
+layer models the specimen price while the prompt forbids it.
+
+Replacing the two `e.g.` values with *"Just the number, as he said it."* — which keeps the only
+thing the example was doing, telling the model the field wants a bare numeral rather than `₹12.00` —
+took the case to **16/16 with zero ungrounded figures**, and a **full k=3 sweep with that patch was
+12/12 green, 0 machine identifiers and 0 ungrounded figures in 42 turns**, F1 included at 3/3, 3/3,
+3/3. It regresses nothing.
+
+**Two things this does not claim.** 0/16 against a pooled 4/54 is p≈0.57 by Fisher's exact test —
+the *rate* cannot carry this at any k worth paying for. What carries it is that 12 appears as a cost
+and 14 as an MRP, together, three times out of three, when neither number exists anywhere else in
+the turn. And the patch is **not in the tree**: `src/kirana/tools/` belongs to the tools layer, the
+two runs above were taken by patching and reverting, and what ships here is byte-identical to
+`423a5bf` outside `tests/evals/` and `docs/`.
+
+#### It generalises — and a second channel survives the fix
+
+If a money `e.g.` in a schema is a price in context, every schema with one is exposed.
+`record_khata_charge` carries `amount_rupees` *"e.g. '500'"*, so `grounding-khata-example` was added
+to test the prediction — the only case in the suite not taken from a phone, which its `measures`
+line says outright.
+
+The prediction held harder than on the inventory side: **5/8 at k=8**, all three failures quoting
+**₹500**, in turns that **called no tool at all** — so the khata skill file, which also contains
+₹500, was never loaded and the schema was the only place that figure existed. A 37% incidence, worse
+than the defect this pass was sent to close.
+
+Then the honest half. Patching the khata `e.g.` values out moved it **5/8 → 7/8** and no further:
+three hits became one, and the survivor was still ₹500. **There are two channels.** The schema echo
+is real and fixable. The other is a canonical round figure the model reaches for unprompted — ₹500
+is that in Indian usage, and D203's original ₹210-for-atta was the same thing — and no schema edit
+reaches it. 3/8 against 1/8 is p≈0.57; a direction, not a result.
+
+So `grounding-example-message` is **still red on the tree as it ships** (15/16 at k=16, green at
+k=3), `grounding-khata-example` ships **red at 5/8**, and both now have a cause with a measurement
+against it rather than a fourth clause nobody can attribute. Where the rest could be closed is
+D207 — the schema values first, the skill files a distant third, and an outbound guard in
+`_MutableSink.on_text` argued against on two structural grounds: grounding against *this turn's*
+envelopes only holds in the single-turn frame the eval runs in (a real bill re-quotes a draft total
+from two turns ago), and `TurnResult` deliberately carries tool names rather than payloads, so the
+guard would mean plumbing envelopes through the runtime to buy a filter that fires on a few percent
+of how-to turns.
+
 ### Which cases have been red, and how
 
 An eval that has never gone red is not evidence, so this is tracked case by case rather than claimed:
@@ -1085,14 +1178,15 @@ An eval that has never gone red is not evidence, so this is tracked case by case
 | | evidence it can fail |
 |---|---|
 | 5 cases | red on the k=3 baseline: the three F1 cases, `f4-preferences-as-sentences`, `f8-one-question-add-atta` — all green after D200–D202 |
-| `grounding-example-message` | red at k=8 **after** the change that created the defect it measures |
+| `grounding-example-message` | red at k=8 **after** the change that created the defect it measures; still red at 15/16 on k=16 |
+| `grounding-khata-example` | red at 5/8 on the run that introduced it — added to falsify a prediction, and it did not survive contact (D206) |
 | `f8-one-question-ambiguous-bill`, `grounding-unknown-product-slab` | red on the k=1 shakedown run; green at k=3 |
 | `f3-add-product-in-two-turns`, `grounding-bill-total`, `grounding-price-and-slab`, `grounding-unstocked-product` | never red against the live model — the model gets these right today |
 
 For that last group, "the model would not oblige" is not evidence. Every step of every case is
 therefore also fed a reply that breaks every rule at once — names a tool, dumps preference keys, asks
 two questions, quotes ₹999.00 with no tool call — and must produce at least one finding
-(`test_every_case_rejects_a_reply_that_breaks_every_rule`, deterministic, parametrized over all 14
+(`test_every_case_rejects_a_reply_that_breaks_every_rule`, deterministic, parametrized over all 15
 steps). A case whose checks cannot reject that reply is a case that can only ever agree with the
 code.
 

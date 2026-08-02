@@ -266,7 +266,8 @@ def open_bill(ctx: ToolContext, conn: sqlite3.Connection, *,
     description=(
         "Read a draft bill: every line with its quantity, price and tax, plus the "
         "provisional total. Call this before amending a bill you did not build in this "
-        "same message — 'drop the butter, make it 6 Maggi' needs to know what is on it. "
+        "same message — 'drop the butter, make it six of those' needs to know what is on "
+        "it. "
         "With no bill_id it lists the owner's open drafts."
     ),
     schema=obj(
@@ -327,12 +328,13 @@ def get_draft_bill(ctx: ToolContext, conn: sqlite3.Connection, *,
                 "The items.",
                 obj({
                     "sku_code": string("Exact sku_code from find_products."),
-                    "quantity": string("As the owner said it: '4', '2kg', '500g', "
-                                       "'1 dozen'."),
+                    "quantity": string(
+                        "As the owner said it — a bare count for something packaged, a "
+                        "weight or a volume with its unit for something loose."),
                     "mode": string(
                         "'set' (default) makes the line exactly this quantity — use it "
-                        "for 'make it 6 Maggi'. 'increase' adds to what is already on "
-                        "the line — use it for 'two more'.",
+                        "when he restates the number, 'make it six'. 'increase' adds to "
+                        "what is already on the line — use it for 'two more'.",
                         enum=["set", "increase"], default="set"),
                     "discount_rupees": string(
                         "A discount on this line, only if the owner gave one."),

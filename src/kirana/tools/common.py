@@ -56,8 +56,9 @@ __all__ = [
 ]
 
 MONEY_ARG_HINT = (
-    "Money arguments are rupee strings as the owner says them: \"62\", \"₹1,234.50\", "
-    "\"rs 500\". Results always carry integer paise plus a formatted ₹ string."
+    "Money arguments are rupee strings as the owner says them: the bare number, with "
+    "or without a ₹ sign, commas and paise allowed. Results always carry integer paise "
+    "plus a formatted ₹ string."
 )
 
 
