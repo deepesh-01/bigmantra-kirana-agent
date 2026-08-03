@@ -198,9 +198,6 @@ is the one moment where the trade is clearly worth taking.
 
 ### From the artifacts layer (2026-08-01)
 
-*Numbered Q15+ because the tool-layer block above reuses Q10–Q14; the duplication is worth fixing
-when someone next tidies this file.*
-
 **Q22 — Which copy marking do you expect on a counter sale?**
 Rule 48(1) prescribes triplicate for a supply of goods — ORIGINAL FOR RECIPIENT / DUPLICATE FOR
 TRANSPORTER / TRIPLICATE FOR SUPPLIER. In practice a kirana hands over one slip and the triplicate
