@@ -178,9 +178,24 @@ not 0%** (HSN 1701 has no pre-packaged carve-out) and **packaged Tata Salt is 0%
 is nil for all types). Loose and branded atta share HSN 1101 at *different* slabs — which is exactly
 why the slab lives on the SKU and is never derived from the HSN.
 
+## How this was built
+
+Worth saying, because the documents read as if several people wrote them: they did. The work was
+split across specialised agents under a coordinator — a domain modeller, a tools architect, a harness
+engineer, an artifacts engineer, a read-only adversarial auditor, and a UX critic that drove the live
+bot through Telegram and judged it as a shopkeeper would. Their briefs are in `.claude/agents/`, and
+`CLAUDE.md` is the standing instruction they all worked from.
+
+So `docs/DECISIONS.md` names who decided what, and where one of them overruled another. That is
+deliberate: several of the sharpest corrections in this repository came from one agent refusing
+another's conclusion — the tool-name leak was misdiagnosed twice before it was measured, the button
+mechanism the UX report proposed was refuted against the code, and a fix I asked for was reverted
+because the number it was meant to move did not move. Keeping the attribution keeps the reasoning
+checkable.
+
 ## Reading order
 
 `docs/DECISIONS.md` — every architectural call with the alternatives rejected · `docs/DOMAIN.md` —
 schema, GST, units · `docs/TOOLS.md` — the capability surface · `docs/HARNESS.md` — control loop,
 evals, deployment · `docs/ARTIFACTS.md` — invoice anatomy · `docs/samples/` — a real invoice and deck
-· `session-logs/` — the live runs and what they found.
+· `session-logs/` — the live runs and what they found · `.claude/agents/` — who built which part.
