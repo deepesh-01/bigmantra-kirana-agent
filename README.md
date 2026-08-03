@@ -18,9 +18,21 @@ uv pip install -e . --group dev && pytest -q   # the 1,229 tests, ~30s, no API c
 The database is not in the repository — the first run creates and seeds it. Test tooling lives in a
 PEP 735 dependency group, so it needs `--group dev`; the bot itself does not.
 
-> **Deployment status, plainly:** the bot is registered and starts with one command, but it is **not
-> currently hosted**. `Dockerfile`, `fly.toml` and a volume layout are committed and host-agnostic;
-> the image has never been built. `docs/HARNESS.md` §8 says what is and is not verified.
+> **Deployment status, plainly:** the bot is **live during review** — message
+> [@gupta_kirana_bot](https://t.me/gupta_kirana_bot) and drive the scenarios yourself. It runs as a
+> `launchd` job on a dedicated always-on Mac rather than in a container: Telegram long-polls, so the
+> process dials out and needs no public IP, no port forwarding and no TLS. `Dockerfile`, `fly.toml`
+> and a volume layout are committed and host-agnostic, but **the image has never been built** — the
+> hosted instance is not running it. `docs/HARNESS.md` §8 says what is and is not verified.
+>
+> It is **open to anyone with the handle**, so reviewers share one shop: you may see bills someone
+> else cut. If anyone runs `close the day`, the books lock until tomorrow — that is the guard working,
+> not a fault.
+>
+> **The chat is empty; the shop is not.** The conversation from the recording was cleared, but every
+> bill, khata entry and stock movement from it is still there — ask `today's sales?` or
+> `Ramesh's balance?` and you are reading the video's transactions back out of SQLite. That is hard
+> part 9 in one gesture: the conversation is disposable, the books are not.
 
 ---
 

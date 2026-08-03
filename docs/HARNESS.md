@@ -783,6 +783,19 @@ Nothing in the application code knows about a host. The database path, the artif
 agent's working directory and the CLI's config directory are all environment variables, and the
 process is a plain long-polling worker with no HTTP port.
 
+**What is actually running during review.** A `launchd` job on a dedicated always-on Mac, not a
+container: `KeepAlive` restarts it on any exit, and the process inherits its configuration from a
+local `.env`. Telegram long-polls, so the worker dials out — no public IP, no port forwarding, no
+TLS, no inbound rule. The `Dockerfile` and `fly.toml` below are committed and host-agnostic, but
+**the image has never been built**, and the hosted instance is not running it. That distinction is
+kept explicit here because everything after this paragraph describes the container path.
+
+One consequence worth knowing when checking whether the bot is up: **`getUpdates` against a live
+token is not a read-only probe.** It takes the polling slot, terminating the running long-poll, which
+reconnects immediately. So a single call returning `ok` does not mean nothing is polling — it means
+the caller won the race. Repeated probes returning an intermittent `409 Conflict` are the actual
+signature of a healthy poller. Read `data/bot.log` instead.
+
 **`Dockerfile`** — `python:3.12-slim-bookworm`, non-root, `/data` as the volume.
 **`fly.toml`** — one always-on machine in `bom`, a 1 GB volume at `/data`.
 **`docker-compose.yml`** — the same thing on any box with Docker; `docker compose restart` is the
