@@ -1,10 +1,3 @@
-# Questions for BigMantra
-
-The brief says: "Ping us with questions — knowing *what* to ask is part of the signal."
-So these are graded. Ask sharp ones that show domain thinking, not clarifications the brief answers.
-
-## Open
-
 ### From the domain model (2026-08-01)
 
 **Q1 — Which GST rate regime should the seed data reflect?**
