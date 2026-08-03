@@ -173,23 +173,34 @@ than a missing one the owner can ask about. **Would you rather the bot re-sent
 the stored reply, marked as a repeat?**
 
 **Q20 — What is the acceptable per-message cost, and should the bot say when it is thinking?**
-Measured on this build against the live model: a one-tool stock question came to
-**$0.15** and 4 seconds; a three-tool "add 1 atta to a new bill" to **$0.09** and
-11 seconds. Call it ₹8–13 a message. We show a typing indicator and, past 12
-seconds, one "working on it" line. For a shop cutting sixty bills a day that
-arithmetic is real. **Is there a per-message or per-day budget we should design
-to?** `max_budget_usd`, a cheaper model, and prompt caching across turns are all
-available; which to reach for depends on whether you care more about latency or
-spend.
+Measured over a full live Telegram session on `claude-sonnet-5` — 37 model turns,
+instrumented per turn rather than estimated: **$1.75 in total, so about $0.047 a
+message**, call it ₹4. Latency p50 **7.2 s** to the first word, p90 19 s. Prompt
+caching is already doing most of the work (cache reads p50 85k tokens a turn
+against 4 tokens of fresh input), so the remaining spend is output, and output
+length is the *only* thing that moves latency: tool execution is p50 **33 ms**,
+and the slowest turns are simply the longest replies at roughly 110 tokens a
+second. We show a typing indicator throughout and, past 11 seconds, one line
+naming the current step. For a shop cutting sixty bills a day, at three or four
+messages a bill, that is roughly **$10–12 a day**. **Is there a per-message or
+per-day budget we should design to?** A cheaper model for lookups, a hard
+`max_budget_usd`, and shorter default replies are the levers; which to reach for
+depends on whether you care more about latency or spend.
 
 **Q21 — How long should a conversation live before it is worth starting fresh?**
 We persist the conversation session per chat indefinitely and only `/new` clears
 it. A shopkeeper who never types `/new` accumulates a very long context, which
-gets slower and more expensive and eventually compacts. Durable state is
-unaffected either way — the books are in SQLite — so this is purely about cost
-and latency. **Would you want an automatic fresh conversation at, say, each day's
-close?** It would pair naturally with `close_day`, and it is the sort of thing
-that should be the owner's habit rather than our surprise.
+gets slower and more expensive and eventually compacts — measured, the context
+reached **184k cached tokens** inside a single twenty-turn session. But `/new` is
+not free either, and this surprised us: the **first turn after a reset is the
+slowest turn in the run** — 16.5 s and 18.3 s of model time on two resets,
+against 5–10 s for everything around them — because the CLI subprocess respawns
+and re-primes the whole context. So resetting often trades a slowly-worsening
+cost for a reliably bad turn at a moment the owner did not choose. Durable state
+is unaffected either way — the books are in SQLite. **Would you want an automatic
+fresh conversation at, say, each day's close?** It pairs naturally with
+`close_day`, when the owner is not mid-sale and a slow turn costs nothing, which
+is the one moment where the trade is clearly worth taking.
 
 
 ### From the artifacts layer (2026-08-01)
