@@ -8,9 +8,15 @@ bills, running khata credit, closing the day, and producing GST invoices and ana
 
 ```bash
 uv venv --python 3.12 && uv pip install -e . && cp .env.example .env   # add TELEGRAM_BOT_TOKEN
+python -m kirana --check      # migrates, seeds 15 products, prints the resolved config
 python -m kirana --console    # talk to the shop in a terminal
 python -m kirana              # poll Telegram
+
+uv pip install -e . --group dev && pytest -q   # the 1,229 tests, ~30s, no API calls
 ```
+
+The database is not in the repository — the first run creates and seeds it. Test tooling lives in a
+PEP 735 dependency group, so it needs `--group dev`; the bot itself does not.
 
 > **Deployment status, plainly:** the bot is registered and starts with one command, but it is **not
 > currently hosted**. `Dockerfile`, `fly.toml` and a volume layout are committed and host-agnostic;
